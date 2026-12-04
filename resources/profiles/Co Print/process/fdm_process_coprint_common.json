@@ -77,7 +77,7 @@
 	"top_surface_speed": "80",
 	"travel_speed": "350",
 	"enable_prime_tower": "1",
-	"prime_tower_width": "150",
+	"prime_tower_width": "30",
 	"xy_hole_compensation": "0",
 	"xy_contour_compensation": "0",
 	"resolution": "0.012",
@@ -110,5 +110,8 @@
 	"infill_anchor": "400%",
 	"infill_anchor_max": "20",
 	"top_shell_thickness": "1",
-	"initial_layer_acceleration": "1500"
+	"initial_layer_acceleration": "1500",
+	"ironing_spacing": "0.15",
+	"ironing_speed": "30",
+	"adaptive_layer_height": "0"
 }

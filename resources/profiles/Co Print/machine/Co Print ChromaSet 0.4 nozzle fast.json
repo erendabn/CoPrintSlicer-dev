@@ -7,6 +7,8 @@
 	"instantiation": "true",
 	"printer_model": "Co Print ChromaSet",
 	"default_print_profile": "0.2mm Fast @Co Print ChromaSet 0.4",
+	"printer_agent": "moonraker",
+	"host_type": "moonraker",
 	"printer_variant": "0.4",
 	"nozzle_diameter": [
 		"0.4"
@@ -123,7 +125,7 @@
 	"machine_end_gcode": "end_print",
 	"change_filament_gcode": "FILAMENT_CHANGE LAYER_NUM=[layer_num] NEXT_EXTRUDER=[next_extruder]",
 	"default_filament_profile": [
-		"Generic PLA @CoPrint"
+		"Co Print PLA (ChromaSet)"
 	],
 	"extruder_clearance_radius": [
 		"65"

@@ -1,12 +1,16 @@
 {
 	"name": "Co Print",
-	"version": "02.04.00.04",
+	"version": "02.04.00.54",
 	"force_update": "0",
 	"description": "CoPrint configurations",
 	"machine_model_list": [
 		{
 			"name": "Co Print ChromaSet",
 			"sub_path": "machine/Co Print ChromaSet.json"
+		},
+		{
+			"name": "Co Print Quadro",
+			"sub_path": "machine/Co Print Quadro.json"
 		}
 	],
 	"process_list": [
@@ -25,6 +29,94 @@
 		{
 			"name": "0.2mm Standard @Co Print ChromaSet 0.4",
 			"sub_path": "process/0.2mm Standard @Co Print ChromaSet 0.4.json"
+		},
+		{
+			"name": "0.06mm Fine @CP Quadro 0.2",
+			"sub_path": "process/0.06mm Fine @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.06mm High Quality @CP Quadro 0.2",
+			"sub_path": "process/0.06mm High Quality @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.08mm High Quality @CP Quadro 0.2",
+			"sub_path": "process/0.08mm High Quality @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.08mm Optimal @CP Quadro 0.2",
+			"sub_path": "process/0.08mm Optimal @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.10mm High Quality @CP Quadro 0.2",
+			"sub_path": "process/0.10mm High Quality @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.10mm Standard @CP Quadro 0.2",
+			"sub_path": "process/0.10mm Standard @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.12mm Draft @CP Quadro 0.2",
+			"sub_path": "process/0.12mm Draft @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.14mm Extra Draft @CP Quadro 0.2",
+			"sub_path": "process/0.14mm Extra Draft @CP Quadro 0.2.json"
+		},
+		{
+			"name": "0.08mm Extra Fine @CP Quadro",
+			"sub_path": "process/0.08mm Extra Fine @CP Quadro.json"
+		},
+		{
+			"name": "0.08mm High Quality @CP Quadro",
+			"sub_path": "process/0.08mm High Quality @CP Quadro.json"
+		},
+		{
+			"name": "0.12mm Fine @CP Quadro",
+			"sub_path": "process/0.12mm Fine @CP Quadro.json"
+		},
+		{
+			"name": "0.12mm High Quality @CP Quadro",
+			"sub_path": "process/0.12mm High Quality @CP Quadro.json"
+		},
+		{
+			"name": "0.16mm High Quality @CP Quadro",
+			"sub_path": "process/0.16mm High Quality @CP Quadro.json"
+		},
+		{
+			"name": "0.16mm Optimal @CP Quadro",
+			"sub_path": "process/0.16mm Optimal @CP Quadro.json"
+		},
+		{
+			"name": "0.2mm Standard @CP Quadro",
+			"sub_path": "process/0.2mm Standard @CP Quadro.json"
+		},
+		{
+			"name": "0.20mm Strength @CP Quadro",
+			"sub_path": "process/0.20mm Strength @CP Quadro.json"
+		},
+		{
+			"name": "0.24mm Draft @CP Quadro",
+			"sub_path": "process/0.24mm Draft @CP Quadro.json"
+		},
+		{
+			"name": "0.28mm Extra Draft @CP Quadro",
+			"sub_path": "process/0.28mm Extra Draft @CP Quadro.json"
+		},
+		{
+			"name": "0.18mm Fine @CP Quadro 0.6",
+			"sub_path": "process/0.18mm Fine @CP Quadro 0.6.json"
+		},
+		{
+			"name": "0.24mm Standard @CP Quadro 0.6",
+			"sub_path": "process/0.24mm Standard @CP Quadro 0.6.json"
+		},
+		{
+			"name": "0.30mm Strength @CP Quadro 0.6",
+			"sub_path": "process/0.30mm Strength @CP Quadro 0.6.json"
+		},
+		{
+			"name": "0.42mm Draft @CP Quadro 0.6",
+			"sub_path": "process/0.42mm Draft @CP Quadro 0.6.json"
 		}
 	],
 	"filament_list": [
@@ -51,6 +143,58 @@
 		{
 			"name": "Generic TPU @CoPrint",
 			"sub_path": "filament/Generic TPU @CoPrint.json"
+		},
+		{
+			"name": "Co Print PLA (ChromaSet)",
+			"sub_path": "filament/Co Print PLA (ChromaSet).json"
+		},
+		{
+			"name": "Co Print PLA (Quadro)",
+			"sub_path": "filament/Co Print PLA (Quadro).json"
+		},
+		{
+			"name": "Co Print PLA-HF (ChromaSet)",
+			"sub_path": "filament/Co Print PLA-HF (ChromaSet).json"
+		},
+		{
+			"name": "Co Print PLA-HF (Quadro)",
+			"sub_path": "filament/Co Print PLA-HF (Quadro).json"
+		},
+		{
+			"name": "Co Print PLA-CF (ChromaSet)",
+			"sub_path": "filament/Co Print PLA-CF (ChromaSet).json"
+		},
+		{
+			"name": "Co Print PLA-CF (Quadro)",
+			"sub_path": "filament/Co Print PLA-CF (Quadro).json"
+		},
+		{
+			"name": "Co Print ABS (ChromaSet)",
+			"sub_path": "filament/Co Print ABS (ChromaSet).json"
+		},
+		{
+			"name": "Co Print ABS (Quadro)",
+			"sub_path": "filament/Co Print ABS (Quadro).json"
+		},
+		{
+			"name": "Co Print PETG (ChromaSet)",
+			"sub_path": "filament/Co Print PETG (ChromaSet).json"
+		},
+		{
+			"name": "Co Print PETG (Quadro)",
+			"sub_path": "filament/Co Print PETG (Quadro).json"
+		},
+		{
+			"name": "Co Print TPU (ChromaSet)",
+			"sub_path": "filament/Co Print TPU (ChromaSet).json"
+		},
+		{
+			"name": "Co Print TPU (Quadro)",
+			"sub_path": "filament/Co Print TPU (Quadro).json"
+		},
+		{
+			"name": "Co Print ASA (ChromaSet)",
+			"sub_path": "filament/Co Print ASA (ChromaSet).json"
 		}
 	],
 	"machine_list": [
@@ -77,6 +221,18 @@
 		{
 			"name": "fdm_coprint_common",
 			"sub_path": "machine/fdm_coprint_common.json"
+		},
+		{
+			"name": "Co Print Quadro 0.4 nozzle",
+			"sub_path": "machine/Co Print Quadro 0.4 nozzle.json"
+		},
+		{
+			"name": "Co Print Quadro 0.2 nozzle",
+			"sub_path": "machine/Co Print Quadro 0.2 nozzle.json"
+		},
+		{
+			"name": "Co Print Quadro 0.6 nozzle",
+			"sub_path": "machine/Co Print Quadro 0.6 nozzle.json"
 		}
 	]
 }

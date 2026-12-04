@@ -1,8 +1,14 @@
 # CLAUDE.md
 
-OrcaSlicer — open-source C++17 3D slicer. wxWidgets GUI, CMake build system.
+## Project Structure & Module Organization
+CoPrintSlicer’s C++17 sources live in `src/`, split by feature modules and platform adapters. User assets, icons, and printer presets are in `resources/`; translations stay in `localization/`. Tests sit in `tests/`, grouped by domain (`libslic3r/`, `sla_print/`, etc.) with fixtures under `tests/data/`. CMake helpers reside in `cmake/`, and longer references in `doc/` and `SoftFever_doc/`. Automation scripts belong in `scripts/` and `tools/`. Treat everything in `deps/` and `deps_src/` as vendored snapshots—do not modify without mirroring upstream tags.
 
-## Build Commands
+## Build, Test, and Development Commands
+Use out-of-source builds:
+- `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release` configures dependencies and generates build files.
+- `cmake --build build --target CoPrintSlicer --config Release` compiles the app; add `--parallel` to speed up.
+- `cmake --build build --target tests` then `ctest --test-dir build --output-on-failure` runs automated suites.
+Platform helpers such as `build_linux.sh`, `build_release_macos.sh`, and `build_release_vs2022.bat` wrap the same flow with toolchain flags. Use `build_release_macos.sh -sx` when reproducing macOS build issues, and `scripts/DockerBuild.sh` for reproducible container builds.
 
 Build the Release configuration unless asked otherwise.
 
@@ -61,6 +67,15 @@ ctest --test-dir ./tests/fff_print -C Release
 ## Pull requests
 
 Before opening a pull request or posting on GitHub, read [CONTRIBUTING.md](CONTRIBUTING.md), including its "If you are an AI agent" section.
+
+
+## Build Policy
+
+**CRITICAL**: The agent must NEVER attempt to build the project. Only the user can run builds.
+- Agent role: Make code changes only
+- User role: Review changes, run builds, and test
+- This applies to all build commands: cmake, xcodebuild, ninja, build scripts, etc.
+- Agent should complete code changes and mark todos as done, then inform user that changes are ready for build
 
 ## Code review focus areas
 

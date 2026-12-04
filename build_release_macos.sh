@@ -118,8 +118,24 @@ if [ -z "$OSX_DEPLOYMENT_TARGET" ]; then
   export OSX_DEPLOYMENT_TARGET="12.0"
 fi
 
+# Keep compile and link on the Xcode macosx SDK. CommandLineTools MacOSX.sdk
+# may be a newer (e.g. 27) tree whose TBD files Xcode 26 ld cannot parse.
+if [ -z "$OSX_SYSROOT" ]; then
+  OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+  export OSX_SYSROOT
+fi
+if [ -n "$OSX_SYSROOT" ]; then
+  export SDKROOT="$OSX_SYSROOT"
+  # xcrun and find_library follow DEVELOPER_DIR. Leave it on Command Line Tools
+  # and they resolve MacOSX.sdk to the 27 SDK, whose TBD files Xcode 26 ld rejects.
+  _xcode_dev="${OSX_SYSROOT%/Platforms/*}"
+  if [ -d "$_xcode_dev" ]; then
+    export DEVELOPER_DIR="$_xcode_dev"
+  fi
+fi
+
 if [ -z "$CMAKE_IGNORE_PREFIX_PATH" ]; then
-  export CMAKE_IGNORE_PREFIX_PATH="/opt/local:/usr/local:/opt/homebrew"
+  export CMAKE_IGNORE_PREFIX_PATH="/opt/local;/usr/local;/opt/homebrew"
 fi
 
 if [[ "$SLICER_CMAKE_GENERATOR" == Ninja* || "$DEPS_CMAKE_GENERATOR" == Ninja* ]] && ! command -v ninja >/dev/null 2>&1; then
@@ -191,6 +207,7 @@ echo " - BUILD_CONFIG: $BUILD_CONFIG"
 echo " - BUILD_TARGET: $BUILD_TARGET"
 echo " - CMAKE_GENERATOR: $SLICER_CMAKE_GENERATOR for Slicer, $DEPS_CMAKE_GENERATOR for deps"
 echo " - OSX_DEPLOYMENT_TARGET: $OSX_DEPLOYMENT_TARGET"
+echo " - OSX_SYSROOT: $OSX_SYSROOT"
 echo " - CMAKE_IGNORE_PREFIX_PATH: $CMAKE_IGNORE_PREFIX_PATH"
 echo
 
@@ -222,7 +239,7 @@ function build_deps() {
 
             PROJECT_BUILD_DIR="$PROJECT_DIR/build/$_ARCH"
             DEPS_BUILD_DIR="$DEPS_DIR/build/$_ARCH"
-            DEPS="$DEPS_BUILD_DIR/OrcaSlicer_dep"
+            DEPS="$DEPS_BUILD_DIR/CoPrintSlicer_dep"
 
             echo "Building deps..."
             (
@@ -235,7 +252,9 @@ function build_deps() {
                         -DCMAKE_BUILD_TYPE="$BUILD_CONFIG" \
                         -DCMAKE_OSX_ARCHITECTURES:STRING="${_ARCH}" \
                         -DCMAKE_OSX_DEPLOYMENT_TARGET="${OSX_DEPLOYMENT_TARGET}" \
+                        ${OSX_SYSROOT:+-DCMAKE_OSX_SYSROOT="$OSX_SYSROOT"} \
                         -DCMAKE_IGNORE_PREFIX_PATH="${CMAKE_IGNORE_PREFIX_PATH}" \
+                        -DCMAKE_IGNORE_PATH=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
                         "${CMAKE_CCACHE_ARGS[@]}" \
                         ${CMAKE_POLICY_COMPAT} \
                         "${EXTRA_CMAKE_ARGS[@]}"
@@ -251,7 +270,7 @@ function pack_deps() {
     (
         set -x
         cd "$DEPS_DIR"
-        tar -zcvf "OrcaSlicer_dep_mac_${ARCH}_$(date +"%Y%m%d").tar.gz" "build"
+        tar -zcvf "CoPrintSlicer_dep_mac_${ARCH}_$(date +"%Y%m%d").tar.gz" "build"
     )
 }
 
@@ -295,8 +314,9 @@ function verify_python_runtime() {
         exit 1
     fi
     echo "  Verifying bundled Python runtime in $(basename "$app")..."
+    local bin="$app/Contents/MacOS/$(basename "$app" .app)"
     local bad
-    bad=$(otool -arch all -L "$pybin" "$app/Contents/MacOS/OrcaSlicer" | grep "libpython" | grep -v "@rpath/" || true)
+    bad=$(otool -arch all -L "$pybin" "$bin" | grep "libpython" | grep -v "@rpath/" || true)
     if [ -n "$bad" ]; then
         echo "ERROR: a bundled binary references libpython by absolute path (relocation regression):" >&2
         echo "$bad" >&2
@@ -304,8 +324,8 @@ function verify_python_runtime() {
     fi
     # otool -L shows load commands only; assert the consumer rpath separately.
     # Its loss is masked on the build host by CMake's absolute build-tree rpath.
-    if ! otool -arch all -l "$app/Contents/MacOS/OrcaSlicer" | grep -q "path @executable_path/python/lib "; then
-        echo "ERROR: OrcaSlicer lacks the @executable_path/python/lib rpath (relocation regression)" >&2
+    if ! otool -arch all -l "$bin" | grep -q "path @executable_path/python/lib "; then
+        echo "ERROR: $(basename "$bin") lacks the @executable_path/python/lib rpath (relocation regression)" >&2
         exit 1
     fi
     if ! "$pybin" -c "import ssl"; then
@@ -323,7 +343,7 @@ function build_slicer() {
 
             PROJECT_BUILD_DIR="$PROJECT_DIR/build/$_ARCH"
             DEPS_BUILD_DIR="$DEPS_DIR/build/$_ARCH"
-            DEPS="$DEPS_BUILD_DIR/OrcaSlicer_dep"
+            DEPS="$DEPS_BUILD_DIR/CoPrintSlicer_dep"
 
             echo "Building slicer for $_ARCH..."
             (
@@ -334,12 +354,16 @@ function build_slicer() {
                 cmake "${PROJECT_DIR}" \
                     -G "${SLICER_CMAKE_GENERATOR}" \
                     -DORCA_TOOLS=ON \
+                    -DDEP_BUILD_DIR="$DEPS_BUILD_DIR" \
+                    -DCMAKE_PREFIX_PATH="$DEPS/usr/local" \
                     ${ORCA_UPDATER_SIG_KEY:+-DORCA_UPDATER_SIG_KEY="$ORCA_UPDATER_SIG_KEY"} \
                     ${BUILD_TESTS:+-DBUILD_TESTS=ON} \
                     -DCMAKE_BUILD_TYPE="$BUILD_CONFIG" \
                     -DCMAKE_OSX_ARCHITECTURES="${_ARCH}" \
                     -DCMAKE_OSX_DEPLOYMENT_TARGET="${OSX_DEPLOYMENT_TARGET}" \
+                    ${OSX_SYSROOT:+-DCMAKE_OSX_SYSROOT="$OSX_SYSROOT"} \
                     -DCMAKE_IGNORE_PREFIX_PATH="${CMAKE_IGNORE_PREFIX_PATH}" \
+                    -DCMAKE_IGNORE_PATH=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
                     "${CMAKE_CCACHE_ARGS[@]}" \
                     ${CMAKE_POLICY_COMPAT} \
                     "${EXTRA_CMAKE_ARGS[@]}"
@@ -357,35 +381,35 @@ function build_slicer() {
         (
             cd "$PROJECT_DIR"
             ./scripts/run_gettext.sh
-        )
+        ) || echo "WARNING: gettext failed; packaging the app anyway so Finder can launch it."
 
         echo "Fix macOS app package..."
         (
             cd "$PROJECT_BUILD_DIR"
-            mkdir -p OrcaSlicer
-            cd OrcaSlicer
+            mkdir -p CoPrintSlicer
+            cd CoPrintSlicer
             # remove previously built app
-            rm -rf ./OrcaSlicer.app
+            rm -rf ./CoPrintSlicer.app
             # fully copy newly built app
-            cp -pR "../src$BUILD_DIR_CONFIG_SUBDIR/OrcaSlicer.app" ./OrcaSlicer.app
+            cp -pR "../src$BUILD_DIR_CONFIG_SUBDIR/CoPrintSlicer.app" ./CoPrintSlicer.app
             # fix resources
-            resources_path=$(readlink ./OrcaSlicer.app/Contents/Resources)
-            rm ./OrcaSlicer.app/Contents/Resources
-            cp -R "$resources_path" ./OrcaSlicer.app/Contents/Resources
-            relocate_python_runtime ./OrcaSlicer.app
+            resources_path=$(readlink ./CoPrintSlicer.app/Contents/Resources)
+            rm ./CoPrintSlicer.app/Contents/Resources
+            cp -R "$resources_path" ./CoPrintSlicer.app/Contents/Resources
+            relocate_python_runtime ./CoPrintSlicer.app
             # delete .DS_Store file
-            find ./OrcaSlicer.app/ -name '.DS_Store' -delete
+            find ./CoPrintSlicer.app/ -name '.DS_Store' -delete
 
-            verify_python_runtime ./OrcaSlicer.app
+            verify_python_runtime ./CoPrintSlicer.app
             
-            # Copy OrcaSlicer_profile_validator.app if it exists
-            if [ -f "../src$BUILD_DIR_CONFIG_SUBDIR/OrcaSlicer_profile_validator.app/Contents/MacOS/OrcaSlicer_profile_validator" ]; then
-                echo "Copying OrcaSlicer_profile_validator.app..."
-                rm -rf ./OrcaSlicer_profile_validator.app
-                cp -pR "../src$BUILD_DIR_CONFIG_SUBDIR/OrcaSlicer_profile_validator.app" ./OrcaSlicer_profile_validator.app
+            # Copy CoPrintSlicer_profile_validator.app if it exists
+            if [ -f "../src$BUILD_DIR_CONFIG_SUBDIR/CoPrintSlicer_profile_validator.app/Contents/MacOS/CoPrintSlicer_profile_validator" ]; then
+                echo "Copying CoPrintSlicer_profile_validator.app..."
+                rm -rf ./CoPrintSlicer_profile_validator.app
+                cp -pR "../src$BUILD_DIR_CONFIG_SUBDIR/CoPrintSlicer_profile_validator.app" ./CoPrintSlicer_profile_validator.app
                 # delete .DS_Store file
-                find ./OrcaSlicer_profile_validator.app/ -name '.DS_Store' -delete
-                verify_python_runtime ./OrcaSlicer_profile_validator.app
+                find ./CoPrintSlicer_profile_validator.app/ -name '.DS_Store' -delete
+                verify_python_runtime ./CoPrintSlicer_profile_validator.app
             fi
         )
 
@@ -398,7 +422,7 @@ function build_slicer() {
         #     ver=${ver}_dev
         # fi
 
-        # zip -FSr OrcaSlicer${ver}_Mac_${_ARCH}.zip OrcaSlicer.app
+        # zip -FSr CoPrintSlicer${ver}_Mac_${_ARCH}.zip CoPrintSlicer.app
 
     fi
     done
@@ -430,29 +454,29 @@ function build_universal() {
     echo "Building universal binary..."
 
     PROJECT_BUILD_DIR="$PROJECT_DIR/build/$ARCH"
-    ARM64_APP="$PROJECT_DIR/build/arm64/OrcaSlicer/OrcaSlicer.app"
-    X86_64_APP="$PROJECT_DIR/build/x86_64/OrcaSlicer/OrcaSlicer.app"
+    ARM64_APP="$PROJECT_DIR/build/arm64/CoPrintSlicer/CoPrintSlicer.app"
+    X86_64_APP="$PROJECT_DIR/build/x86_64/CoPrintSlicer/CoPrintSlicer.app"
 
-    mkdir -p "$PROJECT_BUILD_DIR/OrcaSlicer"
-    UNIVERSAL_APP="$PROJECT_BUILD_DIR/OrcaSlicer/OrcaSlicer.app"
+    mkdir -p "$PROJECT_BUILD_DIR/CoPrintSlicer"
+    UNIVERSAL_APP="$PROJECT_BUILD_DIR/CoPrintSlicer/CoPrintSlicer.app"
     rm -rf "$UNIVERSAL_APP"
     cp -R "$ARM64_APP" "$UNIVERSAL_APP"
 
-    echo "Creating universal binaries for OrcaSlicer.app..."
+    echo "Creating universal binaries for CoPrintSlicer.app..."
     lipo_dir "$UNIVERSAL_APP" "$X86_64_APP"
-    echo "Universal OrcaSlicer.app created at $UNIVERSAL_APP"
+    echo "Universal CoPrintSlicer.app created at $UNIVERSAL_APP"
     verify_python_runtime "$UNIVERSAL_APP"
 
     # Create universal binary for profile validator if it exists
-    ARM64_VALIDATOR="$PROJECT_DIR/build/arm64/OrcaSlicer/OrcaSlicer_profile_validator.app"
-    X86_64_VALIDATOR="$PROJECT_DIR/build/x86_64/OrcaSlicer/OrcaSlicer_profile_validator.app"
+    ARM64_VALIDATOR="$PROJECT_DIR/build/arm64/CoPrintSlicer/CoPrintSlicer_profile_validator.app"
+    X86_64_VALIDATOR="$PROJECT_DIR/build/x86_64/CoPrintSlicer/CoPrintSlicer_profile_validator.app"
     if [ -d "$ARM64_VALIDATOR" ] && [ -d "$X86_64_VALIDATOR" ]; then
-        echo "Creating universal binaries for OrcaSlicer_profile_validator.app..."
-        UNIVERSAL_VALIDATOR_APP="$PROJECT_BUILD_DIR/OrcaSlicer/OrcaSlicer_profile_validator.app"
+        echo "Creating universal binaries for CoPrintSlicer_profile_validator.app..."
+        UNIVERSAL_VALIDATOR_APP="$PROJECT_BUILD_DIR/CoPrintSlicer/CoPrintSlicer_profile_validator.app"
         rm -rf "$UNIVERSAL_VALIDATOR_APP"
         cp -R "$ARM64_VALIDATOR" "$UNIVERSAL_VALIDATOR_APP"
         lipo_dir "$UNIVERSAL_VALIDATOR_APP" "$X86_64_VALIDATOR"
-        echo "Universal OrcaSlicer_profile_validator.app created at $UNIVERSAL_VALIDATOR_APP"
+        echo "Universal CoPrintSlicer_profile_validator.app created at $UNIVERSAL_VALIDATOR_APP"
     fi
 }
 

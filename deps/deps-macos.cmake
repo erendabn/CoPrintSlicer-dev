@@ -11,6 +11,7 @@ set(DEP_CMAKE_OPTS
     "-DCMAKE_C_FLAGS=${DEP_WERRORS_SDK}"
     "-DCMAKE_FIND_FRAMEWORK=LAST"
     "-DCMAKE_FIND_APPBUNDLE=LAST"
+    "-DCMAKE_IGNORE_PATH=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
 )
 
 include("deps-unix-common.cmake")

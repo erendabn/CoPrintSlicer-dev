@@ -4,7 +4,7 @@
 	"inherits": "fdm_machine_common",
 	"from": "system",
 	"instantiation": "false",
-	"default_print_profile": "0.20mm Standard @Co Print ChromaSet 0.4",
+	"default_print_profile": "0.2mm Standard @Co Print ChromaSet 0.4",
 	"printer_variant": "0.4",
 	"nozzle_diameter": [
 		"0.4"
@@ -13,10 +13,35 @@
 		"0%"
 	],
 	"printable_area": [
-		"0x0",
-		"225x0",
-		"225x225",
-		"0x225"
+		"285.59x293.08",
+		"200.91x292.10",
+		"191.54x300.58",
+		"189.80x301.20",
+		"185.31x300.88",
+		"178.73x295.03",
+		"171.14x301.19",
+		"128.88x301.19",
+		"121.16x295.04",
+		"114.71x300.88",
+		"110.22x301.20",
+		"108.48x300.58",
+		"99.10x292.10",
+		"16.42x292.08",
+		"12.55x290.48",
+		"10.94x285.41",
+		"10.94x18.24",
+		"12.55x14.37",
+		"16.42x12.76",
+		"100.03x12.73",
+		"112.82x0.71",
+		"114.66x0.00",
+		"185.61x0.01",
+		"199.97x12.73",
+		"284.38x12.76",
+		"288.25x14.37",
+		"289.86x18.24",
+		"289.86x285.41",
+		"289.45x290.28"
 	],
 	"printable_height": "250",
 	"gcode_flavor": "klipper",
@@ -100,7 +125,7 @@
 	"machine_start_gcode": "start_print  EXTRUDER=[initial_extruder] EXTRUDER_TEMP=[nozzle_temperature_initial_layer] BED_TEMP=[bed_temperature_initial_layer_single]",
 	"machine_end_gcode": "end_print",
 	"default_filament_profile": [
-		"Generic PLA @CoPrint"
+		"Co Print PLA (ChromaSet)"
 	],
 	"extruder_clearance_radius": [
 		"65"

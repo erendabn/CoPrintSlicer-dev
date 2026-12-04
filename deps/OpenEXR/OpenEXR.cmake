@@ -26,6 +26,7 @@ if (APPLE AND IS_CROSS_COMPILE)
             -DPYILMBASE_ENABLE:BOOL=OFF 
             -DOPENEXR_VIEWERS_ENABLE:BOOL=OFF
             -DOPENEXR_BUILD_UTILS:BOOL=OFF
+            -DINSTALL_OPENEXR_EXAMPLES:BOOL=OFF
             ${_cmake_openexr_arch}
     )
 else()
@@ -60,6 +61,7 @@ orcaslicer_add_cmake_project(OpenEXR
         -DPYILMBASE_ENABLE:BOOL=OFF
         -DOPENEXR_VIEWERS_ENABLE:BOOL=OFF
         -DOPENEXR_BUILD_UTILS:BOOL=OFF
+        -DINSTALL_OPENEXR_EXAMPLES:BOOL=OFF
         ${_openexr_arm64_args}
 )
 endif()

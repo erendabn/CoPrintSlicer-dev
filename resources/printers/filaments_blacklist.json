@@ -8,31 +8,6 @@
 			"description": "TPU is not supported by AMS."
 		},
 		{
-			"vendor": "Bambu Lab",
-			"type": "PET-CF",
-			"action": "prohibition",
-			"slot": "ams",
-			"description": "AMS does not support 'Bambu Lab PET-CF'."
-		},
-		{
-			"type": "TPU",
-			"action": "warning",
-			"model_id": [
-				"N6"
-			],
-			"description": "How to feed TPU filament on X2D.",
-			"wiki": "https://e.bambulab.com/t?c=PAxXqQu2zBgvN3ea"
-		},
-		{
-			"type": "TPU-AMS",
-			"action": "warning",
-			"model_id": [
-				"N6"
-			],
-			"description": "How to feed TPU filament on X2D.",
-			"wiki": "https://e.bambulab.com/t?c=PAxXqQu2zBgvN3ea"
-		},
-		{
 			"type": "TPU",
 			"action": "warning",
 			"description": "Please cold pull before printing TPU to avoid clogging. You may use cold pull maintenance on the printer."
@@ -53,24 +28,6 @@
 			"action": "warning",
 			"slot": "ext",
 			"description": "Damp PVA is flexible and may get stuck in extruder. Dry it before use."
-		},
-		{
-			"type": "PPS-CF",
-			"model_id": [
-				"O1S"
-			],
-			"action": "warning",
-			"description": "PPS-CF is brittle and could break in bended PTFE tube above Toolhead.",
-			"wiki": "https://e.bambulab.com/t?c=UC64kdlpHxN3Mb15"
-		},
-		{
-			"type": "PPA-CF",
-			"model_id": [
-				"O1S"
-			],
-			"action": "warning",
-			"description": "PPA-CF is brittle and could break in bended PTFE tube above Toolhead.",
-			"wiki": "https://e.bambulab.com/t?c=UC64kdlpHxN3Mb15"
 		},
 		{
 			"type_suffix": "CF",

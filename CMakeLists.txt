@@ -1,11 +1,16 @@
 if(${CMAKE_VERSION} VERSION_GREATER_EQUAL "4.0")
-    set(CMAKE_POLICY_VERSION_MINIMUM 3.13 CACHE STRING "" FORCE)
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 endif()
 
 cmake_minimum_required(VERSION 3.13)
 
 if(POLICY CMP0177)
     cmake_policy(SET CMP0177 NEW)
+endif()
+
+# Verify that your CMake version is exactly 3.5 series or higher on windows
+if ( (MSVC OR WIN32) AND (${CMAKE_VERSION} VERSION_LESS "3.5") )
+    message(FATAL_ERROR "CMake current version ${CMAKE_VERSION} is too old. Minimum required is 3.5.")
 endif()
 
 
@@ -73,7 +78,7 @@ endif ()
 # project() reads this, so set it first.
 set(CMAKE_USER_MAKE_RULES_OVERRIDE "${CMAKE_CURRENT_LIST_DIR}/cmake/modules/ClangClShowIncludes.cmake")
 
-project(OrcaSlicer)
+project(CoPrintSlicer)
 
 # Backward compatibility for old CMake versions
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_VERSION VERSION_LESS "3.25")
@@ -108,11 +113,12 @@ else()
     set(SLIC3R_STATIC_INITIAL 1)
 endif()
 
-option(SLIC3R_STATIC            "Compile OrcaSlicer with static libraries (Boost, TBB)" ${SLIC3R_STATIC_INITIAL})
-option(SLIC3R_GUI               "Compile OrcaSlicer with GUI components (OpenGL, wxWidgets)" 1)
-option(SLIC3R_CAD               "Compile OrcaSlicer with the parametric Design/CAD tab (needs OCCT ModelingAlgorithms)" 1)
-option(SLIC3R_FHS               "Assume OrcaSlicer is to be installed in a FHS directory structure" 0)
-option(SLIC3R_PROFILE           "Compile OrcaSlicer with an invasive Shiny profiler" 0)
+option(SLIC3R_STATIC 			"Compile CoPrintSlicer with static libraries (Boost, TBB, glew)" ${SLIC3R_STATIC_INITIAL})
+option(SLIC3R_GUI    			"Compile CoPrintSlicer with GUI components (OpenGL, wxWidgets)" 1)
+option(SLIC3R_CAD               "Compile CoPrintSlicer with the parametric Design/CAD tab (needs OCCT ModelingAlgorithms)" 1)
+option(SLIC3R_FHS               "Assume CoPrintSlicer is to be installed in a FHS directory structure" 0)
+option(SLIC3R_WX_STABLE         "Build against wxWidgets stable (3.0) as oppsed to dev (3.1) on Linux" 0)
+option(SLIC3R_PROFILE 			"Compile CoPrintSlicer with an invasive Shiny profiler" 0)
 option(SLIC3R_PCH               "Use precompiled headers" 1)
 option(SLIC3R_WARNINGS          "Emit compiler warnings for OrcaSlicer sources" 1)
 option(SLIC3R_BUNDLED_WARNINGS  "Emit compiler warnings for bundled third-party sources" 0)
@@ -279,7 +285,7 @@ endif ()
 if (APPLE)
     list(LENGTH CMAKE_OSX_ARCHITECTURES _arch_len)
     if (_arch_len GREATER 1)
-        message(FATAL_ERROR "OrcaSlicer only supports building for one architecture at a time. Please make sure only one architecture is specified in CMAKE_OSX_ARCHITECTURES")
+        message(FATAL_ERROR "CoPrintSlicer only supports building for one architecture at a time. Please make sure only one architecture is specified in CMAKE_OSX_ARCHITECTURES")
     endif ()
     set(CMAKE_FIND_FRAMEWORK LAST)
     set(CMAKE_FIND_APPBUNDLE LAST)
@@ -290,7 +296,7 @@ if (APPLE)
     if (CMAKE_MACOSX_BUNDLE)
         set(CMAKE_INSTALL_RPATH @executable_path/../Frameworks)
     endif()
-    SET(CMAKE_XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.orcaslicer.OrcaSlicer")
+    SET(CMAKE_XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.softfever3d.coprintslicer")
 
     # The macOS CI jobs build with Ninja (build_release_macos.sh -x), so the Xcode generator
     # is not covered. Xcode adds -Wshorten-64-to-32 by default ("Implicit Conversion to 32 Bit
@@ -310,7 +316,7 @@ if (APPLE)
         endif ()
     endif ()
 
-    message(STATUS "Orca: IS_CROSS_COMPILE: ${IS_CROSS_COMPILE}")
+    message(STATUS "CoPrintSlicer: IS_CROSS_COMPILE: ${IS_CROSS_COMPILE}")
 elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CMAKE_INSTALL_RPATH "$ORIGIN")
 endif ()
@@ -318,10 +324,13 @@ endif ()
 # Proposal for C++ unit tests and sandboxes
 option(SLIC3R_BUILD_SANDBOXES   "Build development sandboxes" OFF)
 option(BUILD_TESTS       "Build unit tests" OFF)
-option(ORCA_TOOLS       "Build Orca tools" OFF)
+option(ORCA_TOOLS       "Build Co Print Slicer extra tools (profile validator)" OFF)
 
 if (FLATPAK)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=gnu++20")
+    set(SLIC3R_PCH OFF CACHE BOOL "" FORCE)
     set(SLIC3R_FHS ON CACHE BOOL "" FORCE)
+    set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(SLIC3R_DESKTOP_INTEGRATION OFF CACHE BOOL "" FORCE)
 endif ()
 
@@ -361,7 +370,7 @@ endif ()
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     message(STATUS "Automatically setting CMAKE_INSTALL_PREFIX")
-    set_property(CACHE CMAKE_INSTALL_PREFIX PROPERTY VALUE "${CMAKE_BINARY_DIR}/OrcaSlicer")
+    set_property(CACHE CMAKE_INSTALL_PREFIX PROPERTY VALUE "${CMAKE_BINARY_DIR}/CoPrintSlicer")
 endif()
 
 message(STATUS "CMAKE_INSTALL_PREFIX: ${CMAKE_INSTALL_PREFIX}")
@@ -422,11 +431,6 @@ if (MSVC)
     # Disable warnings on comparison of unsigned and signed
     # C4018: signed/unsigned mismatch
     add_compile_options(/wd4018)
-    # Prevent linker restart when TBB (or other deps) built with /GL are linked
-	# Make your full (clean) build slower because it enables link-time code generation across all translation units.
-	# helps incremental builds by preventing the double-link restart from TBB
-    set(CMAKE_EXE_LINKER_FLAGS    "${CMAKE_EXE_LINKER_FLAGS} /LTCG")
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} /LTCG")
 endif ()
 
 # Without this every object names its build directory and two worktrees never
@@ -448,7 +452,7 @@ if (MINGW)
 endif ()
 
 if (NOT MSVC)
-    # ARMs (Raspberry PI) use an unsigned char by default. Let's make it consistent for OrcaSlicer on all platforms.
+    # ARMs (Raspberry PI) use an unsigned char by default. Let's make it consistent for CoPrintSlicer on all platforms.
     add_compile_options(-fsigned-char)
 endif ()
 
@@ -476,7 +480,7 @@ endif ()
 
 # Display and check CMAKE_PREFIX_PATH
 if ("${CMAKE_PREFIX_PATH}" STREQUAL "" OR REGEN_DESTDIR)
-    set(CMAKE_PREFIX_PATH "${DEP_BUILD_DIR}/OrcaSlicer_dep/usr/local" CACHE PATH "Path to dependencies install directory" FORCE)
+    set(CMAKE_PREFIX_PATH "${DEP_BUILD_DIR}/CoPrintSlicer_dep/usr/local" CACHE PATH "Path to dependencies install directory" FORCE)
     message(STATUS "CMAKE_PREFIX_PATH: ${CMAKE_PREFIX_PATH} (generated automatically and saved to cache)")
     set(AUTOGENERATED_PREFIX_PATH ${CMAKE_PREFIX_PATH} CACHE STRING "Provides the last autogenerated CMAKE_PREFIX_PATH" FORCE)
     unset(REGEN_DESTDIR CACHE)
@@ -538,6 +542,11 @@ endif ()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig REQUIRED)
+
+    if (CMAKE_VERSION VERSION_LESS "3.1")
+        # Workaround for an old CMake, which does not understand CMAKE_CXX_STANDARD.
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
+    endif()
 
     # Boost on Raspberry-Pi does not link to pthreads.
     set(THREADS_PREFER_PTHREAD_FLAG ON)
@@ -650,12 +659,9 @@ if ((NOT MSVC OR IS_CLANG_CL) AND ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" OR 
         endif ()
     endforeach ()
 
-    # Compress the debug info with zstd to save space in Flatpak CI builds
-    if(FLATPAK)
-        if(("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 13.0) OR
-           ("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15.0))
-            add_compile_options(-gz=zstd)
-        endif()
+    # Bit of a hack for flatpak building: compress the debug info with zstd to save space in CI
+    if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 13.0)
+        add_compile_options(-gz=zstd)
     endif()
 
 endif()
@@ -680,13 +686,12 @@ if (SLIC3R_ASAN)
 endif ()
 
 if (APPLE)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror=partial-availability -Werror=unguarded-availability -Werror=unguarded-availability-new")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror=partial-availability -Werror=unguarded-availability -Werror=unguarded-availability-new")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-error=partial-availability -Wno-error=unguarded-availability -Wno-error=unguarded-availability-new")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-error=partial-availability -Wno-error=unguarded-availability -Wno-error=unguarded-availability-new")
 endif ()
 
 if(MSVC)
-# Ignore truncating casts in initializers & constructors
-# https://learn.microsoft.com/en-us/cpp/error-messages/compiler-warnings/compiler-warning-level-1-c4305
+# 添加编译选项，忽略警告 C4305 （格式转换截断）
 add_compile_options(/wd4305)
 endif()
 
@@ -708,7 +713,7 @@ if(WIN32)
     if(MSVC)
         # BOOST_ALL_NO_LIB: Avoid the automatic linking of Boost libraries on Windows. Rather rely on explicit linking.
         add_definitions(-DBOOST_ALL_NO_LIB -DBOOST_USE_WINAPI_VERSION=0x602 -DBOOST_SYSTEM_USE_UTF8 )
-        # Force the source code encoding to UTF-8. See OrcaSlicer GH pull request #5583
+        # Force the source code encoding to UTF-8. See CoPrintSlicer GH pull request #5583
         add_compile_options("$<$<C_COMPILER_ID:MSVC>:/utf-8>")
         add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
     endif(MSVC)
@@ -720,7 +725,7 @@ add_definitions(-DwxUSE_UNICODE -D_UNICODE -DUNICODE -DWXINTL_NO_GETTEXT_MACRO)
 add_definitions(-DwxNO_UNSAFE_WXSTRING_CONV)
 
 if (SLIC3R_PROFILE)
-    message("OrcaSlicer will be built with a Shiny invasive profiler")
+    message("CoPrintSlicer will be built with a Shiny invasive profiler")
     add_definitions(-DSLIC3R_PROFILE)
 endif ()
 
@@ -772,13 +777,30 @@ endif()
 # boost::process was introduced first in version 1.64.0,
 # boost::beast::detail::base64 was introduced first in version 1.66.0
 if(POLICY CMP0167)
-  cmake_policy(SET CMP0167 NEW)
+  cmake_policy(SET CMP0167 OLD)
 endif()
 set(Boost_NO_SYSTEM_PATHS TRUE)
-find_package(Boost 1.83.0 REQUIRED COMPONENTS system filesystem thread log log_setup locale regex chrono atomic date_time iostreams program_options nowide)
 
-# Find and configure Eigen3
-find_package(Eigen3 5.0.1 REQUIRED)
+# Workaround: CMake's bundled FindBoost.cmake (Module mode) fails to locate these
+# specific Boost 1.84 component libraries against newer MSVC toolset tags (e.g. vc145),
+# even though the compiled .lib files are present under CMAKE_PREFIX_PATH/lib and are
+# trivially found by a plain find_library() call. Pre-resolve them so FindBoost's own
+# (buggy) search is skipped for just these components. boost_system and boost_regex are
+# intentionally NOT requested below: nothing in this codebase links against them, and no
+# compiled library for either exists in the deps build.
+foreach(_boost_comp CHRONO ATOMIC IOSTREAMS PROGRAM_OPTIONS)
+  string(TOLOWER ${_boost_comp} _boost_comp_lower)
+  file(GLOB _boost_probe_lib "${CMAKE_PREFIX_PATH}/lib/libboost_${_boost_comp_lower}-vc*-mt-x64-1_84.lib")
+  if(_boost_probe_lib)
+    list(GET _boost_probe_lib 0 _boost_probe_lib)
+    get_filename_component(_boost_probe_name "${_boost_probe_lib}" NAME_WE)
+    string(REGEX MATCH "vc[0-9]+" _boost_vc_tag "${_boost_probe_name}")
+    find_library(Boost_${_boost_comp}_LIBRARY_RELEASE NAMES libboost_${_boost_comp_lower}-${_boost_vc_tag}-mt-x64-1_84 PATHS "${CMAKE_PREFIX_PATH}/lib" NO_DEFAULT_PATH)
+    set(Boost_${_boost_comp}_FOUND TRUE)
+  endif()
+endforeach()
+
+find_package(Boost 1.83.0 REQUIRED COMPONENTS filesystem thread log log_setup locale chrono atomic date_time iostreams program_options nowide)
 
 add_library(boost_libs INTERFACE)
 add_library(boost_headeronly INTERFACE)
@@ -815,7 +837,33 @@ set(TBB_DEBUG 1)
 if ("${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo" OR MSVC)
     set(CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO RelWithDebInfo Release "")
 endif()
-find_package(TBB REQUIRED)
+
+# Workaround: the deps build's lib/cmake/TBB package config directory is empty (likely
+# pruned locally, same as the Boost one above), so CONFIG-mode find_package(TBB) fails
+# and falls back to this project's legacy FindTBB.cmake.in module, which expects a
+# pre-oneTBB header (tbb_stddef.h) that no longer exists in the oneTBB headers actually
+# installed under CMAKE_PREFIX_PATH/include/tbb. The compiled static libraries and
+# headers are present and valid, so define the TBB::tbb / TBB::tbbmalloc imported
+# targets directly and skip find_package(TBB) entirely when we can.
+if(WIN32 AND NOT TARGET TBB::tbb AND EXISTS "${CMAKE_PREFIX_PATH}/include/tbb/tbb.h")
+  add_library(TBB::tbb STATIC IMPORTED)
+  set_target_properties(TBB::tbb PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_PREFIX_PATH}/lib/tbb12.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_PREFIX_PATH}/include"
+  )
+  if(EXISTS "${CMAKE_PREFIX_PATH}/lib/tbbmalloc.lib")
+    add_library(TBB::tbbmalloc STATIC IMPORTED)
+    set_target_properties(TBB::tbbmalloc PROPERTIES
+      IMPORTED_LOCATION "${CMAKE_PREFIX_PATH}/lib/tbbmalloc.lib"
+      INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_PREFIX_PATH}/include"
+    )
+  endif()
+  set(TBB_FOUND TRUE)
+endif()
+
+if(NOT TARGET TBB::tbb)
+  find_package(TBB REQUIRED)
+endif()
 # include_directories(SYSTEM ${TBB_INCLUDE_DIRS})
 # add_definitions(${TBB_DEFINITIONS})
 # if(MSVC)
@@ -896,10 +944,44 @@ endif()
 
 ## OPTIONAL packages
 
+# Find eigen3 or use bundled version
+if (NOT Eigen3_DIR OR Eigen3_DIR MATCHES "NOTFOUND")
+    set(Eigen3_DIR "${CMAKE_PREFIX_PATH}/share/eigen3/cmake" CACHE PATH "Path to Eigen3 config package" FORCE)
+endif ()
+find_package(Eigen3 3.3 CONFIG QUIET)
+if (NOT TARGET Eigen3::Eigen AND EXISTS "${Eigen3_DIR}/Eigen3Config.cmake")
+    include("${Eigen3_DIR}/Eigen3Config.cmake")
+endif ()
+if (NOT EIGEN3_FOUND AND NOT TARGET Eigen3::Eigen)
+    set(EIGEN3_FOUND 1)
+    if (EXISTS "${CMAKE_PREFIX_PATH}/include/eigen3")
+        set(EIGEN3_INCLUDE_DIR ${CMAKE_PREFIX_PATH}/include/eigen3)
+    elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps_src/eigen/Eigen")
+        set(EIGEN3_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps_src/eigen)
+    else ()
+        set(EIGEN3_INCLUDE_DIR ${LIBDIR}/eigen/)
+    endif ()
+endif ()
+if (NOT TARGET Eigen3::Eigen)
+    add_library(Eigen3::Eigen INTERFACE IMPORTED)
+    set_target_properties(Eigen3::Eigen PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${EIGEN3_INCLUDE_DIR}")
+endif ()
+if (TARGET Eigen3::Eigen)
+    get_target_property(EIGEN3_INCLUDE_DIR Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+endif ()
+include_directories(BEFORE SYSTEM ${EIGEN3_INCLUDE_DIR})
+
 # Linux links the system libexpat when it is the pinned version; every other case
 # builds that version in the deps project, so all platforms link the same parser.
 # Requiring 2.10.0 rather than the 2.4.0 security floor keeps distro packages that
 # are missing later fixes from slipping in.
+# The macOS SDK ships an older libexpat.tbd, and FindEXPAT stops at it.
+if(EXISTS "${CMAKE_PREFIX_PATH}/lib/libexpat.a")
+    set(EXPAT_USE_STATIC_LIBS TRUE)
+    set(EXPAT_INCLUDE_DIR "${CMAKE_PREFIX_PATH}/include" CACHE PATH "deps expat headers" FORCE)
+    set(EXPAT_LIBRARY "${CMAKE_PREFIX_PATH}/lib/libexpat.a" CACHE FILEPATH "deps expat" FORCE)
+    set(EXPAT_LIBRARY_RELEASE "${EXPAT_LIBRARY}" CACHE FILEPATH "deps expat" FORCE)
+endif()
 find_package(EXPAT 2.10.0 REQUIRED)
 
 find_package(PNG REQUIRED)
@@ -911,12 +993,47 @@ if(APPLE AND CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
     set(OPENGL_LIBRARIES "-framework OpenGL" CACHE STRING "OpenGL framework" FORCE)
 endif()
 
-find_package(glfw3 REQUIRED)
+set(GLEW_ROOT "${CMAKE_PREFIX_PATH}")
+message("GLEW_ROOT: ${GLEW_ROOT}")
+# Find glew or use bundled version
+if (SLIC3R_STATIC AND NOT SLIC3R_STATIC_EXCLUDE_GLEW)
+    set(GLEW_USE_STATIC_LIBS ON)
+    set(GLEW_VERBOSE ON)
+endif()
+
+find_package(GLEW REQUIRED)
+
+# Workaround: same class of issue as Boost/TBB above - the deps build's
+# lib/cmake/glfw3 package config directory is empty even though the compiled
+# library and headers are present, so CONFIG-mode find_package(glfw3) fails.
+# Define the glfw imported target directly in that case.
+if(NOT TARGET glfw AND EXISTS "${CMAKE_PREFIX_PATH}/include/GLFW/glfw3.h" AND EXISTS "${CMAKE_PREFIX_PATH}/lib/glfw3.lib")
+  add_library(glfw STATIC IMPORTED)
+  set_target_properties(glfw PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_PREFIX_PATH}/lib/glfw3.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_PREFIX_PATH}/include"
+  )
+endif()
+
+if(NOT TARGET glfw)
+  find_package(glfw3 REQUIRED)
+endif()
 
 # Find the Cereal serialization library
+# Workaround: Findcereal.cmake's fallback path uses CHECK_INCLUDE_FILE_CXX, which only
+# looks in CMAKE_REQUIRED_INCLUDES, not CMAKE_PREFIX_PATH, so it misses the header even
+# though it is present under CMAKE_PREFIX_PATH/include.
+list(APPEND CMAKE_REQUIRED_INCLUDES "${CMAKE_PREFIX_PATH}/include")
 find_package(cereal REQUIRED)
 if (NOT TARGET cereal::cereal)
-    set_target_properties(cereal PROPERTIES IMPORTED_GLOBAL TRUE)
+    # cereal's Findcereal.cmake fallback path (used when no cereal-config.cmake package
+    # is available) creates a plain, non-imported INTERFACE target, which does not
+    # support the IMPORTED_GLOBAL property - only apply it if the target really is imported.
+    get_target_property(_cereal_is_imported cereal IMPORTED)
+    if (_cereal_is_imported)
+        set_target_properties(cereal PROPERTIES IMPORTED_GLOBAL TRUE)
+    endif ()
+    unset(_cereal_is_imported)
     add_library(cereal::cereal ALIAS cereal)
 else ()
     set_target_properties(cereal::cereal PROPERTIES IMPORTED_GLOBAL TRUE)
@@ -928,8 +1045,8 @@ set(BBL_L18N_DIR "${CMAKE_CURRENT_SOURCE_DIR}/localization/i18n")
 add_custom_target(gettext_make_pot
     COMMAND xgettext --keyword=L --keyword=_L --keyword=_u8L --keyword=L_CONTEXT:1,2c --keyword=_L_CONTEXT:1,2c --keyword=_u8L_CONTEXT:1,2c --keyword=_L_PLURAL:1,2 --add-comments=TRN --from-code=UTF-8 --no-location --debug --boost
         -f "${BBL_L18N_DIR}/list.txt"
-        -o "${BBL_L18N_DIR}/OrcaSlicer.pot"
-    COMMAND hintsToPot ${SLIC3R_RESOURCES_DIR} ${BBL_L18N_DIR}
+        -o "${BBL_L18N_DIR}/CoPrintSlicer.pot"
+	COMMAND hintsToPot ${SLIC3R_RESOURCES_DIR} ${BBL_L18N_DIR}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     COMMENT "Generate pot file from strings in the source tree"
 )
@@ -940,10 +1057,10 @@ add_custom_target(gettext_merge_po_with_pot
 file(GLOB BBL_L10N_PO_FILES "${BBL_L18N_DIR}/*/OrcaSlicer*.po")
 foreach(po_file ${BBL_L10N_PO_FILES})
     GET_FILENAME_COMPONENT(po_dir "${po_file}" DIRECTORY)
-    SET(po_new_file "${po_dir}/OrcaSlicer_.po")
+    SET(po_new_file "${po_dir}/CoPrintSlicer_.po")
     add_custom_command(
         TARGET gettext_merge_po_with_pot PRE_BUILD
-        COMMAND msgmerge -N -o ${po_file} ${po_file} "${BBL_L18N_DIR}/OrcaSlicer.pot"
+        COMMAND msgmerge -N -o ${po_file} ${po_file} "${BBL_L18N_DIR}/CoPrintSlicer.pot"
     )
 endforeach()
 add_custom_target(gettext_po_to_mo
@@ -954,7 +1071,7 @@ file(GLOB L10N_PO_FILES "${BBL_L18N_DIR}/*/OrcaSlicer*.po")
 foreach(po_file ${BBL_L10N_PO_FILES})
     GET_FILENAME_COMPONENT(SECOND_FOLDER_ABSOLUTE ${po_file} DIRECTORY)
     string(REGEX REPLACE ".*/(.*)" "\\1" po_dir "${SECOND_FOLDER_ABSOLUTE}" )
-    SET(mo_file "${L10N_DIR}/${po_dir}/OrcaSlicer.mo")
+    SET(mo_file "${L10N_DIR}/${po_dir}/CoPrintSlicer.mo")
     add_custom_command(
         TARGET gettext_po_to_mo PRE_BUILD
         COMMAND msgfmt ARGS --check-format -o ${mo_file} ${po_file}
@@ -962,7 +1079,19 @@ foreach(po_file ${BBL_L10N_PO_FILES})
     )
 endforeach()
 
-find_package(NLopt 1.4 REQUIRED)
+# Workaround: same class of issue as Boost/TBB/glfw3 above - lib/cmake/nlopt is empty
+# even though the compiled library and headers are present.
+if(NOT TARGET NLopt::nlopt AND EXISTS "${CMAKE_PREFIX_PATH}/include/nlopt.hpp" AND EXISTS "${CMAKE_PREFIX_PATH}/lib/nlopt.lib")
+  add_library(NLopt::nlopt STATIC IMPORTED)
+  set_target_properties(NLopt::nlopt PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_PREFIX_PATH}/lib/nlopt.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_PREFIX_PATH}/include"
+  )
+endif()
+
+if(NOT TARGET NLopt::nlopt)
+  find_package(NLopt 1.4 REQUIRED)
+endif()
 
 # Use bundled Python from deps instead of system Python
 set(_bundled_python_version "3.12.13")
@@ -1074,7 +1203,7 @@ else()
 endif()
 
 set(TOP_LEVEL_PROJECT_DIR ${PROJECT_SOURCE_DIR})
-function(orcaslicer_copy_dlls target config postfix output_dlls)
+function(coprintslicer_copy_dlls target config postfix output_dlls)
     if ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "AMD64")
         set(_arch "x64")
     elseif ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "X86")
@@ -1082,7 +1211,7 @@ function(orcaslicer_copy_dlls target config postfix output_dlls)
     elseif ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "ARM64")
         set(_arch "arm64")
     else ()
-        message(FATAL_ERROR "Unable to detect architecture: ${CMAKE_SYSTEM_PROCESSOR}")
+        message(FATAL_ERROR "Unable to detect architecture")
     endif ()
 
     get_property(_is_multi GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
@@ -1235,7 +1364,7 @@ function(orcaslicer_silence_third_party_warnings _dir)
 endfunction()
 
 
-# libslic3r, OrcaSlicer GUI and the OrcaSlicer executable.
+# libslic3r, CoPrintSlicer GUI and the CoPrintSlicer executable.
 add_subdirectory(deps_src)
 
 if (NOT SLIC3R_BUNDLED_WARNINGS)
@@ -1255,7 +1384,44 @@ elseif (MSVC AND NOT IS_CLANG_CL)
 endif ()
 
 add_subdirectory(src)
-set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT OrcaSlicer_app_gui)
+set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT CoPrintSlicer_app_gui)
+
+# Deps may bake CommandLineTools SDK TBD paths (often a newer MacOSX.sdk than
+# the Xcode in use). Xcode 26 ld rejects macOS 27 TBD files that list
+# arm64e.x1-macos. Point those links at the active Xcode SDK instead.
+# Runtime deployment target is unchanged.
+if(APPLE)
+    if(CMAKE_OSX_SYSROOT)
+        set(_coprint_macos_sysroot "${CMAKE_OSX_SYSROOT}")
+    else()
+        execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+            OUTPUT_VARIABLE _coprint_macos_sysroot
+            OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+    function(coprint_remap_clt_sdk_libs dir)
+        get_property(_imported DIRECTORY "${dir}" PROPERTY IMPORTED_TARGETS)
+        foreach(_tgt IN LISTS _imported)
+            if(NOT TARGET "${_tgt}")
+                continue()
+            endif()
+            get_property(_libs TARGET "${_tgt}" PROPERTY INTERFACE_LINK_LIBRARIES)
+            if(NOT _libs)
+                continue()
+            endif()
+            set(_new "${_libs}")
+            string(REGEX REPLACE "/Library/Developer/CommandLineTools/SDKs/MacOSX[^/;]*\\.sdk"
+                "${_coprint_macos_sysroot}" _new "${_new}")
+            if(NOT _new STREQUAL _libs)
+                set_property(TARGET "${_tgt}" PROPERTY INTERFACE_LINK_LIBRARIES "${_new}")
+            endif()
+        endforeach()
+        get_property(_subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+        foreach(_sd IN LISTS _subdirs)
+            coprint_remap_clt_sdk_libs("${_sd}")
+        endforeach()
+    endfunction()
+    coprint_remap_clt_sdk_libs("${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
 
 add_dependencies(gettext_make_pot hintsToPot)
 
@@ -1272,7 +1438,7 @@ if(BUILD_TESTS)
 endif()
 
 if (NOT WIN32 AND NOT APPLE)
-    set(SLIC3R_APP_CMD "orca-slicer")
+    set(SLIC3R_APP_CMD "coprintslicer")
     configure_file(${LIBDIR}/dev-utils/platform/unix/build_appimage.sh.in ${CMAKE_CURRENT_BINARY_DIR}/build_appimage.sh USE_SOURCE_PERMISSIONS @ONLY)
 endif()
 
@@ -1295,7 +1461,7 @@ if (WIN32)
     install (PROGRAMS ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} DESTINATION ".")
 elseif (SLIC3R_FHS)
     # CMAKE_INSTALL_FULL_DATAROOTDIR: read-only architecture-independent data root (share)
-    set(SLIC3R_FHS_RESOURCES "${CMAKE_INSTALL_FULL_DATAROOTDIR}/OrcaSlicer")
+    set(SLIC3R_FHS_RESOURCES "${CMAKE_INSTALL_FULL_DATAROOTDIR}/CoPrintSlicer")
     install(DIRECTORY ${SLIC3R_RESOURCES_DIR}/ DESTINATION ${SLIC3R_FHS_RESOURCES}
         PATTERN "*/udev" EXCLUDE
     )
@@ -1308,19 +1474,19 @@ elseif (SLIC3R_FHS)
             install(PROGRAMS "${ORCA_BUNDLED_UV_EXECUTABLE}" DESTINATION "${SLIC3R_FHS_RESOURCES}/tools/uv" RENAME "${ORCA_BUNDLED_UV_FILENAME}")
         endif()
     endif()
-    install(FILES src/dev-utils/platform/unix/com.orcaslicer.OrcaSlicer.desktop DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications)
+    install(FILES src/dev-utils/platform/unix/CoPrintSlicer.desktop DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/applications)
     foreach(SIZE 32 128 192)
-        install(FILES ${SLIC3R_RESOURCES_DIR}/images/OrcaSlicer_${SIZE}px.png
-            DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/${SIZE}x${SIZE}/apps RENAME OrcaSlicer.png
+        install(FILES ${SLIC3R_RESOURCES_DIR}/images/CoPrintSlicer_${SIZE}px.png
+            DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/${SIZE}x${SIZE}/apps RENAME CoPrintSlicer.png
         )
     endforeach()
 elseif (CMAKE_MACOSX_BUNDLE)
-    # install(DIRECTORY "${SLIC3R_RESOURCES_DIR}/" DESTINATION "${CMAKE_INSTALL_PREFIX}/OrcaSlicer.app/Contents/resources")
+    # install(DIRECTORY "${SLIC3R_RESOURCES_DIR}/" DESTINATION "${CMAKE_INSTALL_PREFIX}/CoPrintSlicer.app/Contents/resources")
     if(ORCA_BUNDLED_UV_EXECUTABLE)
-        install(PROGRAMS "${ORCA_BUNDLED_UV_EXECUTABLE}" DESTINATION "${CMAKE_INSTALL_PREFIX}/OrcaSlicer.app/Contents/Resources/tools/uv" RENAME "${ORCA_BUNDLED_UV_FILENAME}")
+        install(PROGRAMS "${ORCA_BUNDLED_UV_EXECUTABLE}" DESTINATION "${CMAKE_INSTALL_PREFIX}/CoPrintSlicer.app/Contents/Resources/tools/uv" RENAME "${ORCA_BUNDLED_UV_FILENAME}")
     endif()
 else ()
-    install(FILES src/dev-utils/platform/unix/com.orcaslicer.OrcaSlicer.desktop DESTINATION ${CMAKE_INSTALL_PREFIX}/resources/applications)
+    install(FILES src/dev-utils/platform/unix/CoPrintSlicer.desktop DESTINATION ${CMAKE_INSTALL_PREFIX}/resources/applications)
     install(DIRECTORY "${SLIC3R_RESOURCES_DIR}/" DESTINATION "${CMAKE_INSTALL_PREFIX}/resources")
     if(ORCA_BUNDLED_UV_EXECUTABLE)
         install(PROGRAMS "${ORCA_BUNDLED_UV_EXECUTABLE}" DESTINATION "${CMAKE_INSTALL_PREFIX}/resources/tools/uv" RENAME "${ORCA_BUNDLED_UV_FILENAME}")
@@ -1346,37 +1512,30 @@ endif ()
 install(FILES ${CMAKE_SOURCE_DIR}/LICENSE.txt DESTINATION ".")
 configure_file(${LIBDIR}/dev-utils/platform/unix/fhs.hpp.in ${LIBDIR_BIN}/dev-utils/platform/unix/fhs.hpp)
 
-set (CPACK_PACKAGE_NAME "OrcaSlicer")
+set (CPACK_PACKAGE_NAME "CoPrintSlicer")
 set (CPACK_PACKAGE_VENDOR "SoftFever")
 set (CPACK_PACKAGE_VERSION_MAJOR "${ORCA_VERSION_MAJOR}")
 set (CPACK_PACKAGE_VERSION_MINOR "${ORCA_VERSION_MINOR}")
 set (CPACK_PACKAGE_VERSION_PATCH "${ORCA_VERSION_PATCH}")
-set (CPACK_PACKAGE_FILE_NAME "OrcaSlicer_Windows_Installer_V${SoftFever_VERSION}")
-# Suffix the Windows installer with its target arch so the x64 and arm64 builds
-# produce distinct filenames (matches ARCH_SUFFIX in build_orca.yml). Same
-# CMAKE_SYSTEM_PROCESSOR mapping used by orcaslicer_copy_dlls() above.
-if (WIN32)
-    if (CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64")
-        string (APPEND CPACK_PACKAGE_FILE_NAME "_arm64")
-    else ()
-        string (APPEND CPACK_PACKAGE_FILE_NAME "_x64")
-    endif ()
-endif ()
-set (CPACK_PACKAGE_DESCRIPTION_SUMMARY "Orca Slicer is an open source slicer for FDM printers")
-set (CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/OrcaSlicer/OrcaSlicer")
+set (CPACK_PACKAGE_FILE_NAME "CoPrintSlicer_Windows_Installer_V${SoftFever_VERSION}")
+set (CPACK_PACKAGE_DESCRIPTION_SUMMARY "CoPrintSlicer is an open source slicer for FDM printers")
+set (CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/coprint/CoPrintSlicer")
 set (CPACK_PACKAGE_INSTALL_DIRECTORY ${CPACK_PACKAGE_NAME})
-set (CPACK_PACKAGE_ICON "${CMAKE_SOURCE_DIR}/resources/images\\\\OrcaSlicer.ico")
+set (CPACK_PACKAGE_ICON "${CMAKE_SOURCE_DIR}/resources/images\\\\CoPrintSlicer.ico")
 set (CPACK_NSIS_MUI_ICON "${CPACK_PACKAGE_ICON}")
 set (CPACK_NSIS_MUI_UNIICON "${CPACK_PACKAGE_ICON}")
 # Relative to the install dir: CPack's NSIS template prefixes $INSTDIR itself.
-set (CPACK_NSIS_INSTALLED_ICON_NAME "orca-slicer.exe")
+set (CPACK_NSIS_INSTALLED_ICON_NAME "coprintslicer.exe")
+set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS "
+    CreateShortCut \"$DESKTOP\\CoPrintSlicer.lnk\" \"$INSTDIR\\coprintslicer.exe\"
+")
 set (CPACK_PACKAGE_CHECKSUM SHA256)
-set (CPACK_PACKAGE_INSTALL_REGISTRY_KEY "OrcaSlicer")
+set (CPACK_PACKAGE_INSTALL_REGISTRY_KEY "CoPrintSlicer")
 set (CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
 set (CPACK_NSIS_EXECUTABLES_DIRECTORY ".")
 # set (CPACK_NSIS_MODIFY_PATH "ON")
-set(CPACK_PACKAGE_EXECUTABLES "orca-slicer;OrcaSlicer")
-set(CPACK_CREATE_DESKTOP_LINKS "orca-slicer")
+set(CPACK_PACKAGE_EXECUTABLES "coprintslicer;CoPrintSlicer")
+set(CPACK_CREATE_DESKTOP_LINKS "coprintslicer")
 set (CPACK_RESOURCE_FILE_LICENSE ${CMAKE_SOURCE_DIR}/LICENSE.txt) # must also include in install command
 
 # CI release builds Authenticode-sign the installer as makensis builds it: the payload before it is

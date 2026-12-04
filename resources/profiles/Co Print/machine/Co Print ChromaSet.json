@@ -5,8 +5,8 @@
 	"nozzle_diameter": "0.4",
 	"machine_tech": "FFF",
 	"family": "Co Print",
-	"bed_model": "",
+	"bed_model": "Co_Print_ChromaSet_buildplate_model.stl",
 	"bed_texture": "Co_Print_ChromaSet_buildplate_texture.svg",
 	"hotend_model": "",
-	"default_materials": "Generic PLA @CoPrint"
+	"default_materials": "Co Print PLA (ChromaSet)"
 }
