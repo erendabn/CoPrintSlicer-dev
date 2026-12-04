@@ -318,10 +318,12 @@ public:
     // ========================================================================
     // ICloudServiceAgent Interface Implementation - Callbacks
     // ========================================================================
+    int set_on_user_login_fn(OnUserLoginFn fn);
     int set_on_server_connected_fn(AppOnServerConnectedFn fn) override;
     int set_on_http_error_fn(AppOnHttpErrorFn fn) override;
     int set_get_country_code_fn(GetCountryCodeFn fn) override;
     int set_queue_on_main_fn(QueueOnMainFn fn) override;
+    int set_extra_http_header(std::map<std::string, std::string> headers);
 
     // Sync state management
     void load_sync_state();
@@ -370,15 +372,18 @@ public:
     RefreshResult refresh_from_storage(const std::string& reason, bool async = false);
     RefreshResult refresh_now(const std::string& refresh_token, const std::string& reason, bool async = false);
     RefreshResult refresh_session_with_token(const std::string& refresh_token, const std::string& reason = "");
+    void persist_refresh_token(const std::string& token);
+    bool load_refresh_token(std::string& out_token);
+    void clear_refresh_token();
 
     // Session state helpers. nickname is the human-facing UI label after provider fallback resolution.
     bool set_user_session(const std::string& token,
                           const std::string& user_id,
                           const std::string& username,
+                          const std::string& name,
                           const std::string& nickname,
                           const std::string& avatar,
-                          const std::string& refresh_token = "",
-                          bool persist = true);
+                          const std::string& refresh_token = "");
     // Accepts either nested Orca cloud / GoTrue session JSON or flat WebView token JSON.
     bool set_user_session(const nlohmann::json& session_json, bool notify_login = true);
     void clear_session(bool all_backends = false);
@@ -434,6 +439,7 @@ private:
     bool run_health_check(const std::atomic_bool* cancel);
 
     // Callback invocation
+    void invoke_user_login_callback(int online_login, bool login);
     void invoke_server_connected_callback(int return_code, int reason_code);
     void invoke_http_error_callback(unsigned http_code, const std::string& http_body);
 
@@ -495,6 +501,7 @@ private:
     std::string sync_state_path;
 
     // Callbacks
+    OnUserLoginFn on_user_login_fn;
     AppOnServerConnectedFn on_server_connected_fn;
     AppOnHttpErrorFn on_http_error_fn;
     GetCountryCodeFn get_country_code_fn;

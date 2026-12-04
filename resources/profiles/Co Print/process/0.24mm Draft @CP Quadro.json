@@ -1,0 +1,50 @@
+﻿{
+	"ironing_spacing": "0.15",
+	"ironing_speed": "30",
+	"type": "process",
+	"name": "0.24mm Draft @CP Quadro",
+	"inherits": "fdm_process_coprint_common",
+	"from": "system",
+	"setting_id": "CoPrintQuadroDraft02404",
+	"instantiation": "false",
+	"skirt_loops": "0",
+	"bridge_flow": "1",
+	"elefant_foot_compensation": "0.075",
+	"gap_infill_speed": [
+		"230"
+	],
+	"initial_layer_infill_speed": [
+		"105"
+	],
+	"initial_layer_speed": [
+		"50"
+	],
+	"inner_wall_speed": [
+		"230"
+	],
+	"internal_solid_infill_speed": [
+		"230"
+	],
+	"layer_height": "0.24",
+	"default_acceleration": [
+		"6000"
+	],
+	"outer_wall_speed": [
+		"200"
+	],
+	"sparse_infill_speed": [
+		"230"
+	],
+	"support_threshold_angle": "35",
+	"top_shell_layers": "4",
+	"top_color_penetration_layers": "4",
+	"top_shell_thickness": "1.0",
+	"top_surface_line_width": "0.45",
+	"travel_speed": [
+		"700"
+	],
+	"wipe_tower_extra_spacing": "120%",
+	"compatible_printers": [
+		"Co Print Quadro 0.4 nozzle"
+	]
+}

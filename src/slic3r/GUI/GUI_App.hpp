@@ -164,9 +164,9 @@ enum ConfigMenuIDs {
     ConfigMenuCnt,
 };
 
-enum OrcaSlicerMenuIDs {
-  OrcaSlicerMenuAbout,
-  OrcaSlicerMenuPreferences,
+enum CoPrintSlicerMenuIDs {
+  CoPrintSlicerMenuAbout,
+  CoPrintSlicerMenuPreferences,
 };
 
 enum CameraMenuIDs {
@@ -440,7 +440,7 @@ public:
     int  FilterEvent(wxEvent& event) override;
     // The Preferences "Default page" choice, stored as its index: 0 Home, 1 Prepare.
     bool starts_on_prepare() const;
-    std::string logo_name() const { return is_editor() ? "OrcaSlicer" : "OrcaSlicer-gcodeviewer"; }
+    std::string logo_name() const { return is_editor() ? "CoPrintSlicer" : "CoPrintSlicer-gcodeviewer"; }
 
     bool is_closing() const { return m_is_closing.load(std::memory_order_acquire); }
     void set_closing(bool closing) { m_is_closing.store(closing, std::memory_order_release); }
@@ -626,6 +626,9 @@ public:
     void            push_notification(const MachineObject* obj, wxString msg, wxString title = wxEmptyString, UserNotificationStyle style = UserNotificationStyle::UNS_NORMAL);
     // Returns false when the cloud presets could not be fetched, so nothing was reloaded.
     bool            reload_settings();
+    std::map<std::string, std::string> get_extra_header();
+    void            init_http_extra_header();
+    void            update_http_extra_header();
     void            remove_user_presets();
 
     bool            maybe_migrate_user_presets_on_login();

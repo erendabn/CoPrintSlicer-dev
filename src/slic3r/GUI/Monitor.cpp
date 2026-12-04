@@ -1,6 +1,9 @@
 #include "Tab.hpp"
+
+#include <boost/algorithm/string/predicate.hpp>
 #include "libslic3r/Model.hpp"
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include "slic3r/Utils/bambu_networking.hpp"
 #include "slic3r/Utils/NetworkAgent.hpp"
 
@@ -39,6 +42,7 @@
 #include <wx/tglbtn.h>
 
 #include "wxExtensions.hpp"
+#include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "GUI_ObjectList.hpp"
 #include "Plater.hpp"
@@ -46,6 +50,10 @@
 #include "MediaPlayCtrl.h"
 #include "MediaFilePanel.h"
 #include "BindDialog.hpp"
+#include "PrinterWebView.hpp"
+#include "CoPrintPrinterPicker.hpp"
+#include "MultiTaskManagerPage.hpp"
+#include "DeviceDashboard/PrinterOfflineOverlay.hpp"
 
 #include "DeviceCore/DevManager.h"
 
@@ -62,6 +70,24 @@ namespace Slic3r {
 namespace GUI {
 
 #define REFRESH_INTERVAL       1000
+
+namespace {
+void rehost_expand(wxWindow *win, wxWindow *new_parent, wxSizer *new_sizer)
+{
+    if (win == nullptr || new_parent == nullptr || new_sizer == nullptr)
+        return;
+    if (win->GetParent() == new_parent && win->GetContainingSizer() == new_sizer)
+        return;
+    if (wxSizer *old = win->GetContainingSizer())
+        old->Detach(win);
+    if (win->GetParent() != new_parent)
+        win->Reparent(new_parent);
+    if (new_sizer->GetItem(win) == nullptr)
+        new_sizer->Add(win, 1, wxEXPAND);
+    win->Show();
+    new_parent->Layout();
+}
+} // namespace
 
 AddMachinePanel::AddMachinePanel(wxWindow* parent, wxWindowID id, const wxPoint& pos, const wxSize& size, long style, const wxString& name)
     : wxPanel(parent, id, pos, size, style)
@@ -144,6 +170,14 @@ MonitorPanel::MonitorPanel(wxWindow* parent, wxWindowID id, const wxPoint& pos, 
 
     m_side_tools->get_panel()->Connect(wxEVT_LEFT_DOWN, wxMouseEventHandler(MonitorPanel::on_printer_clicked), NULL, this);
 
+    // Built the first time the Monitor page is shown. Quadro uses the printer picker.
+    // ChromaSet's Device tab is the standalone PrinterWebView, not this panel.
+    if (wxGetApp().preset_bundle) {
+        const std::string model = wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_string("printer_model");
+        if (boost::icontains(model, "Quadro"))
+            configure_device_ui(DeviceUiMode::CoPrint);
+    }
+
     Bind(wxEVT_TIMER, &MonitorPanel::on_timer, this);
     Bind(wxEVT_SIZE, &MonitorPanel::on_size, this);
     Bind(wxEVT_COMMAND_CHOICE_SELECTED, &MonitorPanel::on_select_printer, this);
@@ -204,6 +238,14 @@ void MonitorPanel::init_tabpanel()
         if (page == m_media_file_panel) {
             auto title = m_tabpanel->GetPageText(m_tabpanel->GetSelection());
             m_media_file_panel->SwitchStorage(title == _L("Storage"));
+        } else if (is_quadro_device_ui()) {
+            if (m_coprint_printer_picker != nullptr)
+                m_coprint_printer_picker->set_status_page_active(page == m_coprint_status_panel);
+            if (page == m_coprint_print_models_page)
+                m_coprint_print_models_page->reload_media_models();
+            else if (page == m_coprint_update_page && m_coprint_backend != nullptr) {
+                m_coprint_backend->refresh_update_page_from_selected_machine();
+            }
         }
         // The first page is selected while the panel is built off screen.
         if (page->IsShownOnScreen())
@@ -216,25 +258,347 @@ void MonitorPanel::init_tabpanel()
     // where built() must already be false.
     add_build_steps_of(*m_status_info_panel);
     m_tabpanel->AddPage(m_status_info_panel, _L("Status"), true);
-    add_build_step([this] {
+    // These pages are added after configure_device_ui has already run, so hide them here.
+    auto hide_bbl_tab = [this](wxWindow* page) {
+        if (!is_coprint_device_ui() || m_tabpanel == nullptr || page == nullptr)
+            return;
+        const int idx = m_tabpanel->FindPage(page);
+        if (idx != wxNOT_FOUND)
+            m_tabpanel->GetBtnsListCtrl()->showPage(static_cast<size_t>(idx), false);
+    };
+    add_build_step([this, hide_bbl_tab] {
         m_media_file_panel = new MediaFilePanel(m_tabpanel);
         m_tabpanel->AddPage(m_media_file_panel, _L("Storage"), false);
+        hide_bbl_tab(m_media_file_panel);
     });
-    add_build_step([this] {
+    add_build_step([this, hide_bbl_tab] {
         m_upgrade_panel = new UpgradePanel(m_tabpanel);
         m_tabpanel->AddPage(m_upgrade_panel, _L_CONTEXT(L_CONTEXT("Update", "Firmware"), "Firmware"), false);
+        hide_bbl_tab(m_upgrade_panel);
     });
-    add_build_step([this] {
+    add_build_step([this, hide_bbl_tab] {
         m_hms_panel = new HMSPanel(m_tabpanel);
         m_tabpanel->AddPage(m_hms_panel, _L("Assistant(HMS)"), false);
+        m_bbl_hms_tab_index = static_cast<int>(m_tabpanel->GetPageCount()) - 1;
+        hide_bbl_tab(m_hms_panel);
 
-        std::string network_ver = Slic3r::NetworkAgent::get_version();
-        if (!network_ver.empty()) {
-            m_tabpanel->SetFooterText(wxString::Format(_L("Network plug-in v%s"), network_ver));
+        if (!is_coprint_device_ui()) {
+            std::string network_ver = Slic3r::NetworkAgent::get_version();
+            if (!network_ver.empty())
+                m_tabpanel->SetFooterText(wxString::Format(_L("Network plug-in v%s"), network_ver));
         }
 
         show_status((int)MonitorStatus::MONITOR_NO_PRINTER);
     });
+
+    m_coprint_status_panel = new wxPanel(m_tabpanel, wxID_ANY);
+    m_coprint_status_panel->SetBackgroundColour(wxColour("#EEEEEF"));
+    m_coprint_status_panel->Hide();
+    m_tabpanel->AddPage(m_coprint_status_panel, _L("Status"), false);
+    m_coprint_status_tab_index = static_cast<int>(m_tabpanel->GetPageCount()) - 1;
+
+    m_coprint_storage_page = new CloudTaskManagerPage(m_tabpanel, CloudTaskManagerPage::MediaPresentation::TimelapseOnly);
+    m_coprint_storage_page->Hide();
+    m_tabpanel->AddPage(m_coprint_storage_page, _L("Timelapse"), false);
+    m_coprint_storage_tab_index = static_cast<int>(m_tabpanel->GetPageCount()) - 1;
+
+    m_coprint_print_models_page = new CloudTaskManagerPage(m_tabpanel, CloudTaskManagerPage::MediaPresentation::Combined);
+    m_coprint_print_models_page->Hide();
+    m_tabpanel->AddPage(m_coprint_print_models_page, _L("Media"), false);
+    m_coprint_models_tab_index = static_cast<int>(m_tabpanel->GetPageCount()) - 1;
+
+    m_coprint_update_page = new wxPanel(m_tabpanel, wxID_ANY);
+    m_coprint_update_page->SetBackgroundColour(wxColour("#EEEEEF"));
+    m_coprint_update_page->Hide();
+    m_tabpanel->AddPage(m_coprint_update_page, _L("System"), false);
+    m_coprint_update_tab_index = static_cast<int>(m_tabpanel->GetPageCount()) - 1;
+    m_initialized = true;
+}
+
+void MonitorPanel::ensure_coprint_backend()
+{
+    if (m_coprint_backend != nullptr)
+        return;
+
+    m_coprint_backend = new PrinterWebView(this);
+    m_coprint_backend->Hide();
+    if (m_main_sizer != nullptr && m_main_sizer->GetItem(m_coprint_backend) == nullptr)
+        m_main_sizer->Add(m_coprint_backend, 1, wxEXPAND);
+
+    m_coprint_controller = std::make_unique<DeviceDashboard::MoonrakerDeviceController>(m_coprint_backend);
+
+    if (m_coprint_session_overlay == nullptr) {
+        m_coprint_session_overlay = new DeviceDashboard::PrinterOfflineOverlay(this);
+        m_coprint_session_overlay->set_ok_handler([this]() {
+            if (m_coprint_backend != nullptr)
+                m_coprint_backend->acknowledge_device_connect_failure();
+        });
+        m_coprint_backend->set_device_session_ui_handler(
+            [this](PrinterWebView::DeviceSessionUi ui, const wxString &message, const wxString &hint) {
+                if (m_coprint_session_overlay == nullptr)
+                    return;
+                using Kind = DeviceDashboard::PrinterOfflineOverlay::Kind;
+                if (ui == PrinterWebView::DeviceSessionUi::Connecting)
+                    m_coprint_session_overlay->set_kind(Kind::Connecting, message);
+                else if (ui == PrinterWebView::DeviceSessionUi::Failed)
+                    m_coprint_session_overlay->set_kind(Kind::Failed, message,
+                        hint.empty()
+                            ? _L("Check that the printer is powered on and on the same network.")
+                            : hint);
+                else
+                    m_coprint_session_overlay->set_kind(Kind::Hidden);
+            });
+    }
+
+    m_coprint_backend->attach_media_pages(m_coprint_storage_page, m_coprint_print_models_page);
+    m_coprint_backend->set_open_media_timelapse_handler([this]() { show_coprint_media_timelapse_page(); });
+}
+
+void MonitorPanel::sync_coprint_page_hosting(bool embedded)
+{
+    if (m_coprint_backend == nullptr)
+        return;
+
+    m_coprint_backend->set_embedded_in_monitor(embedded);
+
+    wxPanel *status = m_coprint_backend->coprint_status_host();
+    wxPanel *update = m_coprint_backend->coprint_update_page();
+    wxPanel *content = m_coprint_backend->content_host();
+
+    if (embedded) {
+        if (status != nullptr && m_coprint_status_panel != nullptr) {
+            wxSizer *host_sizer = m_coprint_status_panel->GetSizer();
+            if (host_sizer == nullptr) {
+                host_sizer = new wxBoxSizer(wxVERTICAL);
+                m_coprint_status_panel->SetSizer(host_sizer);
+            }
+            rehost_expand(status, m_coprint_status_panel, host_sizer);
+        }
+        if (update != nullptr && m_coprint_update_page != nullptr) {
+            wxSizer *sizer = m_coprint_update_page->GetSizer();
+            if (sizer == nullptr) {
+                sizer = new wxBoxSizer(wxVERTICAL);
+                m_coprint_update_page->SetSizer(sizer);
+            }
+            rehost_expand(update, m_coprint_update_page, sizer);
+        }
+        return;
+    }
+
+    if (content == nullptr)
+        return;
+    if (wxSizer *cs = content->GetSizer()) {
+        if (status != nullptr)
+            rehost_expand(status, content, cs);
+        if (update != nullptr)
+            rehost_expand(update, content, cs);
+    }
+    m_coprint_backend->select_tab(PrinterWebViewTab::Status);
+}
+
+void MonitorPanel::load_host_webui(const wxString &url, const wxString &apikey)
+{
+    ensure_coprint_backend();
+    if (m_coprint_backend == nullptr)
+        return;
+    m_coprint_backend->set_webui_mode(true);
+    wxString mutable_url = url;
+    m_coprint_backend->load_url(mutable_url, apikey);
+}
+
+void MonitorPanel::load_host_webui()
+{
+    if (wxGetApp().preset_bundle == nullptr)
+        return;
+
+    const auto &cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    wxString url = cfg.opt_string("print_host_webui").empty() ? cfg.opt_string("print_host") : cfg.opt_string("print_host_webui");
+    wxString apikey;
+    if (url.empty()) {
+        url = wxString::Format("file://%s/web/orca/missing_connection.html", from_u8(resources_dir()));
+    } else {
+        if (!url.Lower().starts_with("http"))
+            url = wxString::Format("http://%s", url);
+        if (cfg.has("host_type") && cfg.has("printhost_apikey")) {
+            const auto host_type = cfg.option<ConfigOptionEnum<PrintHostType>>("host_type")->value;
+            if (host_type != htSimplyPrint)
+                apikey = cfg.opt_string("printhost_apikey");
+        }
+    }
+    load_host_webui(url, apikey);
+}
+
+void MonitorPanel::configure_device_ui(DeviceUiMode mode)
+{
+    if (!m_initialized)
+        return;
+    if (mode == DeviceUiMode::CoPrint || mode == DeviceUiMode::CoPrintLegacy)
+        ensure_coprint_backend();
+
+    if (mode == m_device_ui_mode) {
+        if (mode == DeviceUiMode::CoPrintLegacy)
+            load_host_webui();
+        else if (mode == DeviceUiMode::CoPrint)
+            restore_quadro_device_shell();
+        return;
+    }
+
+    m_device_ui_mode = mode;
+    const bool quadro = mode == DeviceUiMode::CoPrint;
+    const bool legacy = mode == DeviceUiMode::CoPrintLegacy;
+    const bool coprint = quadro || legacy;
+
+    if (coprint)
+        sync_coprint_page_hosting(quadro);
+    else if (m_coprint_session_overlay != nullptr)
+        m_coprint_session_overlay->set_kind(DeviceDashboard::PrinterOfflineOverlay::Kind::Hidden);
+
+    auto show_tab = [this](int index, bool show) {
+        if (index < 0)
+            return;
+        if (wxWindow* page = m_tabpanel->GetPage(index))
+            page->Show(show);
+        m_tabpanel->GetBtnsListCtrl()->showPage(static_cast<size_t>(index), show);
+    };
+
+    show_tab(0, !coprint); // BBL Status
+    show_tab(1, !coprint); // BBL Storage
+    show_tab(2, !coprint); // BBL Update
+    show_tab(m_bbl_hms_tab_index, !coprint);
+
+    if (m_coprint_status_tab_index >= 0)
+        m_tabpanel->GetBtnsListCtrl()->showPage(static_cast<size_t>(m_coprint_status_tab_index), false);
+    if (!quadro)
+        show_tab(m_coprint_status_tab_index, false);
+    show_tab(m_coprint_storage_tab_index, false);
+    show_tab(m_coprint_models_tab_index, quadro);
+    show_tab(m_coprint_update_tab_index, quadro);
+
+    if (m_coprint_printer_picker == nullptr && quadro) {
+        wxWindow* side_parent = m_side_tools->GetParent();
+        if (side_parent != nullptr) {
+            wxSizer* side_sizer = side_parent->GetSizer();
+            if (side_sizer != nullptr) {
+                m_coprint_printer_picker = new CoPrintPrinterPicker(side_parent, m_coprint_backend);
+                m_coprint_printer_picker->set_open_status_handler([this]() { show_coprint_status_page(); });
+                side_sizer->Insert(0, m_coprint_printer_picker, 0, wxEXPAND);
+            }
+        }
+    }
+    if (m_coprint_printer_picker != nullptr)
+        m_coprint_printer_picker->Show(quadro);
+
+    if (m_side_tools != nullptr)
+        m_side_tools->Show(mode == DeviceUiMode::Bambu);
+
+    if (m_main_sizer != nullptr) {
+        if (m_tabpanel != nullptr)
+            m_main_sizer->Show(m_tabpanel, !legacy);
+        if (m_coprint_backend != nullptr)
+            m_main_sizer->Show(m_coprint_backend, legacy);
+    } else {
+        if (m_tabpanel != nullptr)
+            m_tabpanel->Show(!legacy);
+        if (m_coprint_backend != nullptr)
+            m_coprint_backend->Show(legacy);
+    }
+
+    if (quadro && m_coprint_status_tab_index >= 0) {
+        m_tabpanel->SetSelection(m_coprint_status_tab_index);
+        if (m_coprint_printer_picker != nullptr)
+            m_coprint_printer_picker->set_status_page_active(true);
+    }
+
+    if (legacy) {
+        load_host_webui();
+    } else if (quadro) {
+        restore_quadro_device_shell();
+    } else if (m_coprint_backend != nullptr) {
+        m_coprint_backend->set_webui_mode(false);
+    }
+
+    if (coprint) {
+        if (auto* dev = wxGetApp().getDeviceManager()) {
+            if (dev->get_selected_machine() == nullptr)
+                dev->load_last_machine();
+        }
+    }
+
+    {
+        wxWindowUpdateLocker freeze(this);
+        Layout();
+    }
+    if (m_coprint_session_overlay != nullptr)
+        m_coprint_session_overlay->layout_over_parent();
+    update_all();
+}
+
+void MonitorPanel::restore_quadro_device_shell()
+{
+    if (!m_initialized)
+        return;
+    ensure_coprint_backend();
+    if (m_coprint_backend == nullptr)
+        return;
+
+    m_coprint_backend->set_webui_mode(false);
+    sync_coprint_page_hosting(true);
+    m_coprint_backend->show_native_status_page();
+
+    if (m_main_sizer != nullptr) {
+        if (m_tabpanel != nullptr)
+            m_main_sizer->Show(m_tabpanel, true);
+        m_main_sizer->Show(m_coprint_backend, false);
+    } else {
+        if (m_tabpanel != nullptr)
+            m_tabpanel->Show(true);
+        m_coprint_backend->Show(false);
+    }
+
+    if (m_coprint_printer_picker != nullptr)
+        m_coprint_printer_picker->Show(true);
+    if (m_coprint_status_panel != nullptr)
+        m_coprint_status_panel->Show(true);
+
+    if (m_tabpanel != nullptr && m_coprint_status_tab_index >= 0) {
+        m_tabpanel->SetSelection(m_coprint_status_tab_index);
+        if (m_coprint_printer_picker != nullptr)
+            m_coprint_printer_picker->set_status_page_active(true);
+    }
+
+    {
+        wxWindowUpdateLocker freeze(this);
+        Layout();
+    }
+    if (m_coprint_status_panel != nullptr)
+        m_coprint_status_panel->Layout();
+    if (m_coprint_session_overlay != nullptr)
+        m_coprint_session_overlay->layout_over_parent();
+    refresh_coprint_printer_names();
+}
+
+void MonitorPanel::show_coprint_status_page()
+{
+    if (m_tabpanel == nullptr || m_coprint_status_tab_index < 0)
+        return;
+    m_tabpanel->SetSelection(m_coprint_status_tab_index);
+    if (m_coprint_backend != nullptr)
+        m_coprint_backend->refresh_layer_info_from_selected_machine();
+    if (m_coprint_printer_picker != nullptr)
+        m_coprint_printer_picker->set_status_page_active(true);
+    Layout();
+}
+
+void MonitorPanel::show_coprint_media_timelapse_page()
+{
+    if (m_tabpanel == nullptr || m_coprint_models_tab_index < 0)
+        return;
+    m_tabpanel->SetSelection(m_coprint_models_tab_index);
+    if (m_coprint_print_models_page != nullptr)
+        m_coprint_print_models_page->show_timelapse();
+    if (m_coprint_printer_picker != nullptr)
+        m_coprint_printer_picker->set_status_page_active(false);
+    Layout();
 }
 
 void MonitorPanel::set_default()
@@ -277,14 +641,29 @@ void MonitorPanel::msw_rescale()
     /* side_tool rescale */
     m_side_tools->msw_rescale();
     m_tabpanel->Rescale();
+    if (m_coprint_printer_picker != nullptr) {
+        const int sidebar_w = FromDIP(DEVICE_SIDEBAR_DIP_WIDTH);
+        m_coprint_printer_picker->SetMinSize(wxSize(sidebar_w, -1));
+#ifdef __WXMSW__
+        m_coprint_printer_picker->SetSize(wxSize(sidebar_w, m_coprint_printer_picker->GetSize().GetHeight()));
+#endif
+    }
     //m_status_add_machine_panel->msw_rescale();
     m_status_info_panel->msw_rescale();
     m_media_file_panel->Rescale();
     m_upgrade_panel->msw_rescale();
     m_hms_panel->msw_rescale();
+    if (m_coprint_backend != nullptr)
+        m_coprint_backend->msw_rescale();
 
     Layout();
     Refresh();
+}
+
+void MonitorPanel::sync_session_overlay()
+{
+    if (m_coprint_session_overlay != nullptr)
+        m_coprint_session_overlay->layout_over_parent();
 }
 
 void MonitorPanel::select_machine(std::string machine_sn)
@@ -326,6 +705,15 @@ void MonitorPanel::on_select_printer(wxCommandEvent& event)
     if (!selected)
         return;
 
+    if (is_coprint_device_ui()) {
+        if (is_quadro_device_ui() && m_coprint_printer_picker != nullptr)
+            m_coprint_printer_picker->update_selection();
+        if (m_coprint_controller)
+            m_coprint_controller->refresh();
+        Layout();
+        return;
+    }
+
     set_default();
     update_all();
 
@@ -348,6 +736,12 @@ void MonitorPanel::on_machine_selected(MachineObject* obj)
 
 void MonitorPanel::on_printer_clicked(wxMouseEvent &event)
 {
+    if (is_quadro_device_ui()) {
+        if (m_coprint_backend != nullptr)
+            m_coprint_backend->toggle_printers_popup_at(m_side_tools);
+        return;
+    }
+
     auto mouse_pos = ClientToScreen(event.GetPosition());
     wxPoint rect = m_side_tools->ClientToScreen(wxPoint(0, 0));
 
@@ -369,9 +763,54 @@ void MonitorPanel::on_printer_clicked(wxMouseEvent &event)
 
 void MonitorPanel::on_size(wxSizeEvent &event)
 {
+    event.Skip();
+    if (m_in_on_size)
+        return;
+    m_in_on_size = true;
     Layout();
-    //event.Skip();
-    //Refresh();
+    m_in_on_size = false;
+}
+
+void MonitorPanel::refresh_coprint_printer_names()
+{
+    if (!is_coprint_device_ui() || m_coprint_backend == nullptr)
+        return;
+
+    m_coprint_backend->refresh_coprint_device_names([this]() {
+        if (m_coprint_printer_picker == nullptr)
+            return;
+        m_coprint_printer_picker->refresh_list(true);
+        m_coprint_printer_picker->update_selection();
+    });
+}
+
+void MonitorPanel::force_refresh_device()
+{
+    if (!m_initialized)
+        return;
+
+    if (is_coprint_device_ui()) {
+        if (is_quadro_device_ui())
+            restore_quadro_device_shell();
+        if (m_coprint_backend != nullptr) {
+            m_coprint_backend->invalidate_device_cache_and_refresh();
+            if (!is_quadro_device_ui())
+                m_coprint_backend->reload();
+        }
+        if (is_quadro_device_ui()) {
+            if (m_coprint_print_models_page != nullptr)
+                m_coprint_print_models_page->invalidate_media_cache_and_reload();
+            if (m_coprint_storage_page != nullptr)
+                m_coprint_storage_page->invalidate_media_cache_and_reload();
+            if (m_coprint_printer_picker != nullptr) {
+                m_coprint_printer_picker->refresh_list(true);
+                m_coprint_printer_picker->update_selection();
+            }
+        }
+        return;
+    }
+
+    update_all();
 }
 
 void MonitorPanel::update_all()
@@ -388,8 +827,14 @@ void MonitorPanel::update_all()
     if (!obj) {
         show_status((int)MONITOR_NO_PRINTER);
         m_hms_panel->clear_hms_tag();
-        m_tabpanel->GetBtnsListCtrl()->showNewTag(3, false);
-        if (m_status_info_panel->IsShown()) {
+        m_tabpanel->GetBtnsListCtrl()->showNewTag(PT_HMS, false);
+        if (is_coprint_device_ui() && m_coprint_controller &&
+            (is_quadro_device_ui() ? (m_tabpanel != nullptr && m_tabpanel->GetCurrentPage() == m_coprint_status_panel)
+                                   : true))
+            m_coprint_controller->refresh();
+        if (is_quadro_device_ui() && m_coprint_printer_picker != nullptr)
+            m_coprint_printer_picker->update_selection();
+        else if (!is_coprint_device_ui() && m_status_info_panel->IsShown()) {
             m_status_info_panel->m_media_play_ctrl->SetMachineObject(obj);
             m_status_info_panel->update(obj);
         }
@@ -399,6 +844,37 @@ void MonitorPanel::update_all()
     if (obj->connection_type() != last_conn_type) { last_conn_type = obj->connection_type(); }
 
     m_side_tools->update_status(obj);
+
+    // CoPrint dashboard talks to Moonraker over HTTP, not Bambu push_status.
+    // is_connecting()/is_connected() stay stuck after a picker click (reset()
+    // zeroes m_push_count), so those gates must not skip the Status refresh.
+    if (is_coprint_device_ui()) {
+        if (is_quadro_device_ui()) {
+            auto current_page = m_tabpanel->GetCurrentPage();
+            // Media/System tab switches must not layout the Device dashboard.
+            // That re-entered wxSizer::Layout until CalcMin crashed, and cancelled
+            // in-flight wxWebRequest objects on the NSURLSession thread.
+            if (current_page == m_coprint_status_panel && m_coprint_controller)
+                m_coprint_controller->refresh();
+            if (m_coprint_printer_picker != nullptr)
+                m_coprint_printer_picker->update_selection();
+            if (current_page == m_coprint_storage_page)
+                m_coprint_storage_page->update_page();
+            else if (current_page == m_coprint_print_models_page) {
+                m_coprint_print_models_page->update_page();
+                m_coprint_print_models_page->ensure_media_models_for_selected_machine();
+            }
+        } else if (m_coprint_controller) {
+            m_coprint_controller->refresh();
+        }
+        if (obj->is_connecting())
+            show_status(MONITOR_CONNECTING);
+        else if (!obj->is_connected())
+            show_status((int) MONITOR_DISCONNECTED);
+        else
+            show_status(MONITOR_NORMAL);
+        return;
+    }
 
     if (obj->is_connecting()) {
         show_status(MONITOR_CONNECTING);
@@ -448,12 +924,12 @@ void MonitorPanel::update_hms_tag()
 
         if (!hmsitem.second.has_read()) {
             //show HMS new tag
-            m_tabpanel->GetBtnsListCtrl()->showNewTag(3, true);
+            m_tabpanel->GetBtnsListCtrl()->showNewTag(PT_HMS, true);
             return;
         }
     }
 
-    m_tabpanel->GetBtnsListCtrl()->showNewTag(3, false);
+    m_tabpanel->GetBtnsListCtrl()->showNewTag(PT_HMS, false);
 }
 
 bool MonitorPanel::Show(bool show)
@@ -467,20 +943,40 @@ bool MonitorPanel::Show(bool show)
         start_update();
         update_network_version_footer();
 
+        if (dev) {
+            obj = dev->get_selected_machine();
+            if (obj == nullptr)
+                dev->load_last_machine();
+            obj = dev->get_selected_machine();
+            if (obj != nullptr)
+                obj->reset_update_time();
+        }
+
         m_refresh_timer->Stop();
         m_refresh_timer->SetOwner(this);
         m_refresh_timer->Start(REFRESH_INTERVAL);
         if (update_flag) { update_all(); }
-
-        if (dev) {
-            //set a default machine when obj is null
-            obj = dev->get_selected_machine();
-            if (obj == nullptr) {
-                dev->load_last_machine();
-            } else {
-                obj->reset_update_time();
+        if (is_quadro_device_ui()) {
+            wxPanel *host = m_coprint_backend != nullptr ? m_coprint_backend->coprint_status_host() : nullptr;
+            const bool tabpanel_hidden = m_tabpanel != nullptr && !m_tabpanel->IsShown();
+            const bool host_hidden = host == nullptr || !host->IsShown();
+            const bool host_empty = host != nullptr && host->GetClientSize().GetWidth() <= 1;
+            const bool on_media = m_tabpanel != nullptr && m_tabpanel->GetCurrentPage() == m_coprint_print_models_page;
+            const bool on_system = m_tabpanel != nullptr && m_tabpanel->GetCurrentPage() == m_coprint_update_page;
+            if (tabpanel_hidden || host_hidden || (host_empty && !on_media && !on_system))
+                restore_quadro_device_shell();
+            else {
+                Layout();
+                if (m_coprint_status_panel != nullptr)
+                    m_coprint_status_panel->Layout();
             }
         }
+        if (is_coprint_device_ui() && m_coprint_controller &&
+            (is_quadro_device_ui() ? (m_tabpanel != nullptr && m_tabpanel->GetCurrentPage() == m_coprint_status_panel)
+                                   : true))
+            m_coprint_controller->refresh();
+        if (is_coprint_device_ui())
+            refresh_coprint_printer_names();
     } else {
         stop_update();
         m_refresh_timer->Stop();
@@ -506,6 +1002,19 @@ void MonitorPanel::show_status(int status)
     last_status = status;
 
     BOOST_LOG_TRIVIAL(info) << "monitor: show_status = " << status;
+
+    if (is_coprint_device_ui()) {
+        if (is_quadro_device_ui() && m_coprint_printer_picker != nullptr) {
+            m_coprint_printer_picker->refresh_list();
+            m_coprint_printer_picker->update_selection();
+        }
+        if ((status & (int)MonitorStatus::MONITOR_NO_PRINTER) != 0) {
+            set_default();
+            if (m_tabpanel != nullptr && m_tabpanel->IsShown())
+                m_tabpanel->Layout();
+        }
+        return;
+    }
 
     //Freeze();
     // update panels
@@ -602,22 +1111,6 @@ void MonitorPanel::jump_to_Rack()
 
 void MonitorPanel::update_network_version_footer()
 {
-    std::string binary_version = Slic3r::NetworkAgent::get_version();
-    if (binary_version.empty())
-        return;
-
-    std::string configured_version = wxGetApp().app_config->get_network_plugin_version();
-    std::string suffix = extract_suffix(configured_version);
-    std::string configured_base = extract_base_version(configured_version);
-
-    wxString footer_text;
-    if (!suffix.empty() && configured_base == binary_version) {
-        footer_text = wxString::Format(_L("Network plug-in v%s (%s)"), binary_version, suffix);
-    } else {
-        footer_text = wxString::Format(_L("Network plug-in v%s"), binary_version);
-    }
-
-    m_tabpanel->SetFooterText(footer_text);
 }
 
 } // GUI

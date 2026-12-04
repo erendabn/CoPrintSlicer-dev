@@ -51,10 +51,13 @@
 #include "slic3r/GUI/ParamsPanel.hpp"
 #include "slic3r/GUI/UnsavedChangesDialog.hpp"
 #include "slic3r/GUI/Widgets/SideButton.hpp"
+#include "DeviceDashboard/MoonrakerDeviceController.hpp"
+
 #include <wx/panel.h>
 #include <wx/settings.h>
 #include <wx/textentry.h>
 #include <wx/spinctrl.h>
+#include <wx/dcclient.h>
 #include <wx/notebook.h>
 #include <wx/listbook.h>
 #include <wx/simplebook.h>
@@ -119,6 +122,7 @@
 #include "PublishSettingsDialog.hpp"
 #include "MsgDialog.hpp"
 #include "Notebook.hpp"
+#include "Widgets/Label.hpp"
 #include "GUI_Factories.hpp"
 #include "NotificationManager.hpp"
 #include "MarkdownTip.hpp"
@@ -183,11 +187,40 @@ wxDEFINE_EVENT(EVT_BACKUP_POST, wxCommandEvent);
 wxDEFINE_EVENT(EVT_LOAD_URL, wxCommandEvent);
 wxDEFINE_EVENT(EVT_LOAD_PRINTER_URL, LoadPrinterViewEvent);
 
-enum class ERescaleTarget
+namespace {
+std::string current_printer_model()
 {
-    Mainframe,
-    SettingsDialog
-};
+    if (!wxGetApp().preset_bundle)
+        return {};
+    return wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_string("printer_model");
+}
+
+bool is_chromaset_printer()
+{
+    return boost::algorithm::icontains(current_printer_model(), "ChromaSet");
+}
+
+bool is_quadro_printer()
+{
+    // Edited preset: the selected one can still be Quadro while the combo has moved to ChromaSet.
+    return boost::algorithm::icontains(current_printer_model(), "Quadro");
+}
+
+bool show_print_plate_action()
+{
+    return !is_chromaset_printer();
+}
+
+bool show_remote_print_action()
+{
+    return !is_quadro_printer();
+}
+
+wxString chromaset_remote_print_label()
+{
+    return _L("Remote print");
+}
+} // namespace
 
 namespace {
 
@@ -334,11 +367,17 @@ private:
 };
 #endif // __WXGTK__
 
+enum class ERescaleTarget
+{
+    Mainframe,
+    SettingsDialog
+};
+
 #ifdef __APPLE__
-class OrcaSlicerTaskBarIcon : public wxTaskBarIcon
+class CoPrintSlicerTaskBarIcon : public wxTaskBarIcon
 {
 public:
-    OrcaSlicerTaskBarIcon(wxTaskBarIconType iconType = wxTBI_DEFAULT_TYPE) : wxTaskBarIcon(iconType) {}
+    CoPrintSlicerTaskBarIcon(wxTaskBarIconType iconType = wxTBI_DEFAULT_TYPE) : wxTaskBarIcon(iconType) {}
     wxMenu *CreatePopupMenu() override {
         wxMenu *menu = new wxMenu;
         if (wxGetApp().app_config->get("single_instance") == "false") {
@@ -389,7 +428,7 @@ static wxIcon main_frame_icon(GUI_App::EAppMode app_mode)
     }
     return wxIcon(path, wxBITMAP_TYPE_ICO);
 #else // _WIN32
-    return wxIcon(Slic3r::var("OrcaSlicer_128px.png"), wxBITMAP_TYPE_PNG);
+    return wxIcon(Slic3r::var("CoPrintSlicer_128px.png"), wxBITMAP_TYPE_PNG);
 #endif // _WIN32
 }
 
@@ -398,6 +437,10 @@ static wxIcon main_frame_icon(GUI_App::EAppMode app_mode)
 #define BORDERLESS_FRAME_STYLE (wxRESIZE_BORDER | wxMINIMIZE_BOX | wxMAXIMIZE_BOX | wxCLOSE_BOX)
 #else
 #define BORDERLESS_FRAME_STYLE (wxMINIMIZE_BOX | wxMAXIMIZE_BOX | wxCLOSE_BOX)
+#endif
+
+#if defined(_WIN32) || defined(__WXMSW__)
+static void ForceRemoveNativeCaption(HWND hWnd);
 #endif
 
 wxDEFINE_EVENT(EVT_SYNC_CLOUD_PRESET,     SimpleEvent);
@@ -418,22 +461,9 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
 #endif
 
 #ifdef __WXGTK__
-    m_gdkDecor = 0;
-
     m_edge_bottom = new ResizeEdgePanel(this, ResizeEdgePanel::Bottom);
     m_edge_left   = new ResizeEdgePanel(this, ResizeEdgePanel::Left);
     m_edge_right  = new ResizeEdgePanel(this, ResizeEdgePanel::Right);
-#endif
-
-#ifdef __WXMSW__
-    if (HWND hWnd = GetHandle(); hWnd != nullptr) {
-        LONG_PTR style = GetWindowLongPtr(hWnd, GWL_STYLE);
-        if ((style & WS_CAPTION) != 0) {
-            SetWindowLongPtr(hWnd, GWL_STYLE, style & ~WS_CAPTION);
-            SetWindowPos(hWnd, nullptr, 0, 0, 0, 0,
-                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-        }
-    }
 #endif
 
     if (!wxGetApp().app_config->has("user_mode")) {
@@ -507,8 +537,8 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
     switch (wxGetApp().get_app_mode()) {
     default:
     case GUI_App::EAppMode::Editor:
-        m_taskbar_icon = std::make_unique<OrcaSlicerTaskBarIcon>(wxTBI_DOCK);
-        m_taskbar_icon->SetIcon(wxIcon(Slic3r::var("OrcaSlicer-mac_256px.ico"), wxBITMAP_TYPE_ICO), "OrcaSlicer");
+        m_taskbar_icon = std::make_unique<CoPrintSlicerTaskBarIcon>(wxTBI_DOCK);
+        m_taskbar_icon->SetIcon(wxIcon(Slic3r::var("CoPrintSlicer-mac_256px.ico"), wxBITMAP_TYPE_ICO), "CoPrintSlicer");
         break;
     case GUI_App::EAppMode::GCodeViewer:
         break;
@@ -652,28 +682,6 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
     update_layout();
     sizer->SetSizeHints(this);
 
-    #ifdef __WXMSW__
-    // SetMaximize causes the window to overlap the taskbar, due to the fact this window has wxMAXIMIZE_BOX off
-    // https://forums.wxwidgets.org/viewtopic.php?t=50634
-    // Fix it here
-    this->Bind(wxEVT_MAXIMIZE, [this](auto &e) {
-        wxDisplay display(this);
-        auto      size = display.GetClientArea().GetSize();
-        auto      pos  = display.GetClientArea().GetPosition();
-        HWND      hWnd = GetHandle();
-        RECT      borderThickness;
-        SetRectEmpty(&borderThickness);
-        AdjustWindowRectEx(&borderThickness, GetWindowLongPtr(hWnd, GWL_STYLE), FALSE, 0);
-        const auto max_size = size + wxSize{-borderThickness.left + borderThickness.right, -borderThickness.top + borderThickness.bottom};
-        const auto current_size = GetSize();
-        SetSize({std::min(max_size.x, current_size.x), std::min(max_size.y, current_size.y)});
-        Move(pos + wxPoint{borderThickness.left, borderThickness.top});
-        e.Skip();
-    });
-
-#endif // __WXMSW__
- 
-
     // BBS
     Fit();
 
@@ -754,6 +762,17 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
     Bind(wxEVT_ACTIVATE, [this](wxActivateEvent& event) {
         if (m_plater != nullptr && event.GetActive())
             m_plater->on_activate();
+        if (event.GetActive()) {
+            for (wxWindowList::compatibility_iterator node = wxTopLevelWindows.GetFirst();
+                 node;
+                 node = node->GetNext()) {
+                wxDialog *dlg = dynamic_cast<wxDialog *>(node->GetData());
+                if (dlg != nullptr && dlg->IsShown())
+                    dlg->Raise();
+            }
+            if (!dialogStack.empty() && dialogStack.front() != nullptr)
+                dialogStack.front()->Raise();
+        }
         event.Skip();
     });
 
@@ -826,6 +845,10 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
         if (manger) {
             evt.IsShown() ? manger->start_refresher() : manger->stop_refresher();
         }
+#if defined(_WIN32) || defined(__WXMSW__)
+        if (evt.IsShown())
+            ForceRemoveNativeCaption(GetHandle());
+#endif
     });
 
 #ifdef _MSW_DARK_MODE
@@ -901,7 +924,8 @@ bool MainFrame::handle_global_shortcut(const KeyChord& chord)
         m_print_enable = get_enable_print_status();
         m_print_btn->Enable(m_print_enable);
         if (m_print_enable) {
-            if (wxGetApp().preset_bundle->use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents"))
+            if (wxGetApp().preset_bundle->use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents")
+                || wxGetApp().preset_bundle->use_device_print_flow())
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_PRINT_PLATE));
             else
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SEND_GCODE));
@@ -1012,7 +1036,41 @@ DiffPresetDialog* MainFrame::make_diff_dialog()
 }
 
 
-#ifdef __WXMSW__
+#if defined(_WIN32) || defined(__WXMSW__)
+
+static void ForceRemoveNativeCaption(HWND hWnd)
+{
+    if (hWnd == nullptr)
+        return;
+    // Microsoft docs: WM_NCCALCSIZE results are not applied until the frame is
+    // refreshed. Without SWP_FRAMECHANGED the standard white caption stays visible
+    // above our custom BBLTopbar.
+    RECT rc;
+    ::GetWindowRect(hWnd, &rc);
+    ::SetWindowPos(hWnd, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                   SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+}
+
+static void ApplyWorkingAreaMaxInfo(const HWND hWnd, MINMAXINFO* mmi)
+{
+    HMONITOR monitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitor_info;
+    monitor_info.cbSize = sizeof(MONITORINFO);
+    if (!GetMonitorInfo(monitor, &monitor_info))
+        return;
+
+    const RECT& work    = monitor_info.rcWork;
+    const RECT& monitor_rect = monitor_info.rcMonitor;
+    const LONG  width   = work.right - work.left;
+    const LONG  height  = work.bottom - work.top;
+
+    mmi->ptMaxPosition.x  = work.left - monitor_rect.left;
+    mmi->ptMaxPosition.y  = work.top - monitor_rect.top;
+    mmi->ptMaxSize.x      = width;
+    mmi->ptMaxSize.y      = height;
+    mmi->ptMaxTrackSize.x = width;
+    mmi->ptMaxTrackSize.y = height;
+}
 
 // Orca: Fix maximized window overlaps taskbar when taskbar auto hide is enabled (#8085)
 // Adopted from https://gist.github.com/MortenChristiansen/6463580
@@ -1090,27 +1148,29 @@ WXLRESULT MainFrame::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam
     its wParam value is TRUE and the return value is 0 */
     case WM_NCCALCSIZE:
         if (wParam) {
+            /* Detect whether window is maximized or not. We don't need the native
+             * caption in either state — BBLTopbar owns min/max/close. */
             WINDOWPLACEMENT wPos;
             // GetWindowPlacement fail if this member is not set correctly.
             wPos.length = sizeof(wPos);
             GetWindowPlacement(hWnd, &wPos);
             NCCALCSIZE_PARAMS *sz = reinterpret_cast<NCCALCSIZE_PARAMS *>(lParam);
+            if (wPos.showCmd == SW_SHOWMAXIMIZED) {
+                // Fill the monitor work area; keep no native title bar.
+                HMONITOR monitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi;
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfo(monitor, &mi))
+                    sz->rgrc[0] = mi.rcWork;
+                return 0;
+            }
             RECT borderThickness;
             SetRectEmpty(&borderThickness);
-            // Use & ~WS_CAPTION to get only the border thickness, not the caption height.
-            // wxWidgets 3.3 adds WS_CAPTION when wxMINIMIZE_BOX/wxMAXIMIZE_BOX/wxCLOSE_BOX is set,
-            // but we use a custom titlebar so we must exclude the caption from NC area calculations.
             AdjustWindowRectEx(&borderThickness, GetWindowLongPtr(hWnd, GWL_STYLE) & ~WS_CAPTION, FALSE, NULL);
             borderThickness.left *= -1;
             borderThickness.top *= -1;
-            if (wPos.showCmd != SW_SHOWMAXIMIZED) {
-                // Add 1 pixel to the top border to make the window resizable from the top border
-                sz->rgrc[0].top += 1;
-            } else {
-                // When maximized, Windows extends the window beyond the screen by the border thickness.
-                // Strip the full border overshoot so the client area matches the work area.
-                sz->rgrc[0].top += borderThickness.top;
-            }
+            // Add 1 pixel to the top border to make the window resizable from the top border
+            sz->rgrc[0].top += 1; // borderThickness.top;
             sz->rgrc[0].left += borderThickness.left;
             sz->rgrc[0].right -= borderThickness.right;
             sz->rgrc[0].bottom -= borderThickness.bottom;
@@ -1151,6 +1211,7 @@ WXLRESULT MainFrame::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam
     case WM_GETMINMAXINFO: {
         auto mmi = (MINMAXINFO*) lParam;
         HandleGetMinMaxInfo(mmi);
+        ApplyWorkingAreaMaxInfo(hWnd, mmi);
         AdjustWorkingAreaForAutoHide(hWnd, mmi);
         return 0;
     }
@@ -1214,7 +1275,9 @@ void MainFrame::update_layout()
 
     wxBusyCursor busy;
 
-    Freeze();
+    const bool can_freeze = IsShownOnScreen();
+    if (can_freeze)
+        Freeze();
 
     // Remove old settings
     if (m_layout != ESettingsLayout::Unknown)
@@ -1306,7 +1369,8 @@ void MainFrame::update_layout()
 #endif
 
     Layout();
-    Thaw();
+    if (can_freeze)
+        Thaw();
 }
 
 #ifdef __WXGTK__
@@ -1456,6 +1520,8 @@ void MainFrame::show_option(bool show)
             m_print_btn->Hide();
             m_slice_option_btn->Hide();
             m_print_option_btn->Hide();
+            if (m_print_panel)
+                m_print_panel->Hide();
             Layout();
         }
     } else {
@@ -1464,9 +1530,26 @@ void MainFrame::show_option(bool show)
             m_print_btn->Show();
             m_slice_option_btn->Show();
             m_print_option_btn->Show();
+            if (m_print_panel)
+                m_print_panel->Show();
             Layout();
         }
     }
+    update_device_refresh_button();
+}
+
+void MainFrame::update_device_refresh_button()
+{
+    if (m_device_refresh_panel == nullptr || m_tabpanel == nullptr)
+        return;
+    const wxString page = m_tabpanel->GetSelectedPageName();
+    const bool on_device = page == TAB_ID_MONITOR || page == TAB_ID_MONITOR_WEB;
+    if (m_device_refresh_panel->IsShown() == on_device)
+        return;
+    m_device_refresh_panel->Show(on_device);
+    if (wxWindow *parent = m_device_refresh_panel->GetParent())
+        parent->Layout();
+    Layout();
 }
 
 void MainFrame::set_undo_redo_enabled(bool undo, bool redo)
@@ -1518,6 +1601,11 @@ void MainFrame::init_tabpanel() {
         wxWindow* panel = m_tabpanel->GetCurrentPage();
         //wxString page_text = m_tabpanel->GetPageText(sel);
         m_last_selected_tab = m_tabpanel->GetSelectedPageName();
+        update_device_refresh_button();
+        if (MonitorPanel* monitor = MonitorPanel::if_built())
+            monitor->sync_session_overlay();
+        if (is_chromaset_printer() && panel == m_printer_view_page)
+            load_printer_url();
         if (panel == m_plater) {
             if (m_last_selected_tab == TAB_ID_PREPARE) {
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLVIEWTOOLBAR_3D));
@@ -1530,7 +1618,6 @@ void MainFrame::init_tabpanel() {
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLVIEWTOOLBAR_PREVIEW));
                 m_param_panel->OnActivate();
             }
-            fit_tab_labels(); // ORCA on switching prepare / preview
         }
         //else if (panel == m_param_panel)
         //    m_param_panel->OnActivate();
@@ -1609,6 +1696,10 @@ void MainFrame::init_tabpanel() {
 
     m_printer_view_page = new LazyPage<PrinterWebView>(m_tabpanel, TAB_ID_MONITOR_WEB, 50, [this](wxWindow* parent) {
         auto* view = new PrinterWebView(parent);
+        // ChromaSet's Device tab is this page in Mainsail/Fluidd mode. load_url does not
+        // navigate until webui mode is on.
+        if (is_chromaset_printer())
+            view->set_webui_mode(true);
         if (!m_printer_url.empty())
             view->load_url(m_printer_url, m_printer_api_key);
         return view;
@@ -1618,8 +1709,11 @@ void MainFrame::init_tabpanel() {
         //select_tab(MainFrame::tpMonitor);
         m_printer_url     = evt.GetString();
         m_printer_api_key = evt.GetAPIkey();
-        if (PrinterWebView* view = PrinterWebView::if_built())
+        if (PrinterWebView* view = PrinterWebView::if_built()) {
+            if (is_chromaset_printer())
+                view->set_webui_mode(true);
             view->load_url(m_printer_url, m_printer_api_key);
+        }
     });
 
     m_multi_machine_page = new LazyPage<MultiMachinePage>(m_tabpanel, TAB_ID_MULTI_DEVICE, 40);
@@ -1633,11 +1727,9 @@ void MainFrame::init_tabpanel() {
     m_lazy_pages.push_back(m_project_page);
     m_tabpanel->AddPage(TAB_ID_PROJECT, m_project_page, _L("Project"), "tab_auxiliary_active");
 
-    // show_device() removes this tab for printers without the Bambu device tab, and the page
-    // then never builds its panel.
-    m_calibration_page = new LazyPage<CalibrationPanel>(m_tabpanel, TAB_ID_CALIBRATION, 30);
+    // Kept so calibration jobs can still reach the panel. It is not a top-bar tab.
+    m_calibration_page = new LazyPage<CalibrationPanel>(m_tabpanel, TAB_ID_CALIBRATION, -1);
     m_lazy_pages.push_back(m_calibration_page);
-    m_tabpanel->AddPage(TAB_ID_CALIBRATION, m_calibration_page, _L("Calibration"), "tab_calibration_active");
 
     // Plugin pages are appended after the built-in tabs; their ids are namespaced
     // (plugin.<plugin_key>.<name>) so they can't collide with the built-in TAB_ID_* constants.
@@ -1657,8 +1749,88 @@ void MainFrame::init_tabpanel() {
     }
 }
 
-// SoftFever
 void MainFrame::show_device(bool should_use_native) {
+    const bool chromaset = is_chromaset_printer();
+    const bool quadro    = is_quadro_printer();
+
+    // ChromaSet's Device tab is the standalone PrinterWebView. Don't restyle the Monitor
+    // shell into the embedded web view; that shell is the Quadro dashboard.
+    if (!chromaset) {
+        if (MonitorPanel* monitor = MonitorPanel::if_built()) {
+            MonitorPanel::DeviceUiMode mode = MonitorPanel::DeviceUiMode::Bambu;
+            const bool native_bbl = should_use_native && wxGetApp().preset_bundle && wxGetApp().preset_bundle->use_bbl_device_tab();
+            if (quadro)
+                mode = MonitorPanel::DeviceUiMode::CoPrint;
+            else if (!native_bbl)
+                mode = MonitorPanel::DeviceUiMode::CoPrintLegacy;
+            monitor->configure_device_ui(mode);
+        }
+    }
+
+    auto remove_book_page = [this](wxWindow* page) {
+        if (page == nullptr)
+            return;
+        const int found = m_tabpanel->FindPage(page);
+        if (found == wxNOT_FOUND)
+            return;
+        page->Show(false);
+        m_tabpanel->RemovePage(found);
+    };
+    auto finish_tabs = [this]() {
+        fit_tab_labels();
+        m_plugin_pages.relayout();
+        if (m_prebuild_started)
+            m_idle.start();
+    };
+    const wxString selected_name = m_tabpanel->GetSelectedPageName();
+    const bool stay_on_device = selected_name == TAB_ID_MONITOR || selected_name == TAB_ID_MONITOR_WEB
+        || m_tabpanel->GetCurrentPage() == m_printer_view_page
+        || m_tabpanel->GetCurrentPage() == m_monitor_page;
+
+    // One Device tab: Mainsail/Fluidd, even while printer agents keep the Monitor page for Quadro.
+    if (chromaset) {
+        const int web_idx = m_tabpanel->FindPage(m_printer_view_page);
+        const bool already = web_idx != wxNOT_FOUND
+            && m_tabpanel->GetPageName(static_cast<size_t>(web_idx)) == TAB_ID_MONITOR
+            && !m_monitor_page->in_book();
+        if (!already) {
+            remove_book_page(m_calibration_page);
+            remove_book_page(m_multi_machine_page);
+            remove_book_page(m_monitor_page);
+            remove_book_page(m_printer_view_page);
+            m_printer_view_page->Show(false);
+            m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_PREVIEW}), TAB_ID_MONITOR, m_printer_view_page,
+                                   _L("Device"), "tab_monitor_active");
+        }
+        if (stay_on_device) {
+            if (const int device = m_tabpanel->FindPageByName(TAB_ID_MONITOR); device != wxNOT_FOUND)
+                m_tabpanel->SetSelection(device);
+        }
+        finish_tabs();
+        return;
+    }
+
+    // Quadro keeps the Monitor dashboard and does not get a second "Device (Web)" tab.
+    if (quadro) {
+        remove_book_page(m_printer_view_page);
+        if (!m_monitor_page->in_book()) {
+            m_monitor_page->Show(false);
+            m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_PREVIEW}), TAB_ID_MONITOR, m_monitor_page,
+                                   _L("Device"), "tab_monitor_active");
+        }
+        if (wxGetApp().is_enable_multi_machine() && !m_multi_machine_page->in_book()) {
+            m_multi_machine_page->Show(false);
+            m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_MONITOR}), TAB_ID_MULTI_DEVICE, m_multi_machine_page,
+                                   _L("Multi-device"), "tab_multi_active");
+        }
+        if (stay_on_device) {
+            if (const int device = m_tabpanel->FindPageByName(TAB_ID_MONITOR); device != wxNOT_FOUND)
+                m_tabpanel->SetSelection(device);
+        }
+        finish_tabs();
+        return;
+    }
+
     auto idx = -1;
 
     const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");
@@ -1698,12 +1870,6 @@ void MainFrame::show_device(bool should_use_native) {
                                        TAB_ID_MULTI_DEVICE, m_multi_machine_page, _L("Multi-device"), "tab_multi_active");
             }
         }
-        if (!m_calibration_page->in_book()) {
-            m_calibration_page->Show(false);
-            m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_PROJECT}), TAB_ID_CALIBRATION, m_calibration_page,
-                                   _L("Calibration"), "tab_calibration_active");
-        }
-
         if (want_web_device_tab) {
             if ((idx = m_tabpanel->FindPage(m_printer_view_page)) == wxNOT_FOUND) {
                 m_printer_view_page->Show(false);
@@ -1748,12 +1914,6 @@ void MainFrame::show_device(bool should_use_native) {
             m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_MONITOR}), TAB_ID_MULTI_DEVICE, m_multi_machine_page,
                                    _L("Multi-device"), "tab_multi_active");
         }
-        m_calibration_page->Show(false);
-        // Last of the built-in tabs, but plugin tabs already sit past it — anchor rather than
-        // append, so its position doesn't depend on the relayout() below running afterwards.
-        m_tabpanel->InsertPage(m_tabpanel->PositionAfter({TAB_ID_PROJECT}), TAB_ID_CALIBRATION, m_calibration_page,
-                               _L("Calibration"), "tab_calibration_active");
-
 #ifdef _MSW_DARK_MODE
         wxGetApp().UpdateDarkUIWin(this);
 #endif // _MSW_DARK_MODE
@@ -1791,6 +1951,31 @@ bool MainFrame::is_prepare_or_preview_tab() const
     return tab == TAB_ID_PREPARE || tab == TAB_ID_PREVIEW;
 }
 
+
+DeviceDashboard::MoonrakerDeviceController* MainFrame::coprint_device_controller()
+{
+    MonitorPanel* monitor = MonitorPanel::if_built();
+    return monitor ? monitor->coprint_device_controller() : nullptr;
+}
+
+void MainFrame::ensure_startup_web_views()
+{
+    BOOST_LOG_TRIVIAL(info) << "Creating deferred WebViews after main window is shown";
+    // The book shows Home while the frame is still hidden, so that first Show builds nothing.
+    // Finish it once the frame is on screen, even when Show() reports no visibility change.
+    if (m_home_page && m_tabpanel && m_tabpanel->GetCurrentPage() == m_home_page)
+        m_home_page->Show(true);
+    if (WebViewPanel* home = WebViewPanel::if_built())
+        home->ensure_browser();
+    if (ProjectPanel* project = ProjectPanel::if_built())
+        project->ensure_browser();
+    if (MonitorPanel* monitor = MonitorPanel::if_built()) {
+        if (monitor->get_status_panel())
+            monitor->get_status_panel()->ensure_custom_camera_webview();
+    }
+    ensure_printer_web_view_created();
+}
+
 void MainFrame::fit_tab_labels()
 {
     if (!m_tabpanel || !m_slice_option_btn) // ignore layout change while slice/print buttons not visible
@@ -1819,6 +2004,18 @@ void MainFrame::fit_tab_labels()
         Layout();
     }
 }
+
+
+void MainFrame::ensure_printer_web_view_created()
+{
+    if (m_printer_view_page)
+        m_printer_view_page->ensure();
+    if (PrinterWebView* view = PrinterWebView::if_built()) {
+        if (!m_printer_url.empty())
+            view->load_url(m_printer_url, m_printer_api_key);
+    }
+}
+
 
 bool MainFrame::preview_only_hint()
 {
@@ -2199,6 +2396,7 @@ const char* print_select_type_key(MainFrame::PrintSelectType type)
     case MainFrame::eSendToPrinterAll:    return "send_to_printer_all";
     case MainFrame::ePrintMultiMachine:   return "print_multi_machine";
     case MainFrame::eUploadGcode:         break; // Orca: no dropdown entry, never selectable
+    case MainFrame::eSendGcodeFile:       return "send_gcode_file";
     }
     return "";
 }
@@ -2212,11 +2410,17 @@ wxString print_select_type_label(MainFrame::PrintSelectType type)
     case MainFrame::eExportSlicedFile:    return _L("Export plate sliced file");
     case MainFrame::eExportAllSlicedFile: return _L("Export all sliced file");
     case MainFrame::eExportGcode:         return _L("Export G-code file");
-    case MainFrame::eSendGcode:           return _L_CONTEXT("Print", "Verb");
+    case MainFrame::eSendGcode:
+        if (is_quadro_printer())
+            return _L("Send G-code");
+        if (is_chromaset_printer())
+            return chromaset_remote_print_label();
+        return _L_CONTEXT("Print", "Verb");
     case MainFrame::eSendToPrinter:       return _L("Send");
     case MainFrame::eSendToPrinterAll:    return _L("Send all");
     case MainFrame::ePrintMultiMachine:   return _L("Send to Multi-device");
     case MainFrame::eUploadGcode:         break; // Orca: no dropdown entry, never selectable
+    case MainFrame::eSendGcodeFile:       return _L("Send G-code");
     }
     return _L("Print plate");
 }
@@ -2229,7 +2433,9 @@ std::vector<MainFrame::PrintSelectType> MainFrame::available_print_actions() con
     const bool use_printer_agents = wxGetApp().app_config->get_bool("use_printer_agents");
 
     if (preset_bundle && !preset_bundle->is_bbl_vendor() && !use_printer_agents) {
-        // ThirdParty actions
+        // ThirdParty actions. Quadro still sends through Start Print, so Print plate stays in this list.
+        if (is_quadro_printer())
+            actions.push_back(ePrintPlate);
         actions.push_back(eSendGcode);
         // Orca: when the printer accepts a .gcode.3mf (the "Support 3MF as gcode" option),
         // also offer exporting the sliced .gcode.3mf bundle
@@ -2240,7 +2446,7 @@ std::vector<MainFrame::PrintSelectType> MainFrame::available_print_actions() con
         return actions;
     }
 
-    // Orca Slicer actions
+    // Built-in print actions
     bool support_send      = true;
     bool support_print_all = true;
     if (preset_bundle && !preset_bundle->use_bbl_network() && !use_printer_agents) {
@@ -2264,6 +2470,16 @@ std::vector<MainFrame::PrintSelectType> MainFrame::available_print_actions() con
     actions.push_back(eExportSlicedFile);
     actions.push_back(eExportAllSlicedFile);
     actions.push_back(eExportGcode);
+    if (is_chromaset_printer()) {
+        actions.erase(std::remove(actions.begin(), actions.end(), ePrintPlate), actions.end());
+        actions.erase(std::remove(actions.begin(), actions.end(), ePrintAll), actions.end());
+    }
+    if (is_quadro_printer()) {
+        for (PrintSelectType drop : {ePrintAll, eSendToPrinter, eSendToPrinterAll})
+            actions.erase(std::remove(actions.begin(), actions.end(), drop), actions.end());
+        if (std::find(actions.begin(), actions.end(), eSendGcode) == actions.end())
+            actions.insert(actions.begin(), eSendGcode);
+    }
     return actions;
 }
 
@@ -2303,6 +2519,22 @@ bool MainFrame::get_remembered_print_select(PrintSelectType& out) const
     return false;
 }
 
+void paint_header_gap_panel(wxPanel *panel)
+{
+    panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
+    panel->Bind(wxEVT_ERASE_BACKGROUND, [](wxEraseEvent &) {});
+    panel->Bind(wxEVT_PAINT, [panel](wxPaintEvent &) {
+        wxPaintDC dc(panel);
+        wxWindow *host = panel->GetParent();
+        wxColour  bg   = panel->GetBackgroundColour();
+        if (host && host->GetBackgroundColour().IsOk())
+            bg = host->GetBackgroundColour();
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(bg.IsOk() ? bg : wxColour(59, 68, 70)));
+        dc.DrawRectangle(wxPoint(0, 0), panel->GetClientSize());
+    });
+}
+
 wxBoxSizer* MainFrame::create_side_tools()
 {
     enable_multi_machine = wxGetApp().is_enable_multi_machine();
@@ -2312,15 +2544,18 @@ wxBoxSizer* MainFrame::create_side_tools()
     m_slice_select = eSlicePlate;
     m_print_select = ePrintPlate;
 
-    auto slice_panel = new wxPanel(this,wxID_ANY,wxDefaultPosition,wxDefaultSize);
-    auto print_panel = new wxPanel(this,wxID_ANY,wxDefaultPosition,wxDefaultSize);
-    slice_panel->SetBackgroundColour(StateColor::darkModeColorFor(wxColour("#3B4446")));
-    print_panel->SetBackgroundColour(StateColor::darkModeColorFor(wxColour("#3B4446")));
+    auto slice_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+    m_print_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+    m_device_refresh_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+    paint_header_gap_panel(slice_panel);
+    paint_header_gap_panel(m_print_panel);
+    paint_header_gap_panel(m_device_refresh_panel);
 
     m_slice_btn = new SideButton(slice_panel, _L("Slice plate"), "");
     m_slice_option_btn = new SideButton(slice_panel, "", "sidebutton_dropdown", 0, 14);
-    m_print_btn = new SideButton(print_panel, _L("Print plate"), "");
-    m_print_option_btn = new SideButton(print_panel, "", "sidebutton_dropdown", 0, 14);
+    m_print_btn = new SideButton(m_print_panel, _L("Print plate"), "");
+    m_print_option_btn = new SideButton(m_print_panel, "", "sidebutton_dropdown", 0, 14);
+    m_device_refresh_btn = new SideButton(m_device_refresh_panel, _L("Refresh"), "");
 
     // Orca: restore the last used print/export action if the user opted to remember it
     PrintSelectType remembered_print_select;
@@ -2338,15 +2573,23 @@ wxBoxSizer* MainFrame::create_side_tools()
     auto print_sizer = new wxBoxSizer(wxHORIZONTAL);
     print_sizer->Add(m_print_option_btn, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
     print_sizer->Add(m_print_btn, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(1));
-    print_panel->SetSizer(print_sizer);
+    m_print_panel->SetSizer(print_sizer);
+
+    auto refresh_sizer = new wxBoxSizer(wxHORIZONTAL);
+    refresh_sizer->Add(m_device_refresh_btn, 0, wxALIGN_CENTER_VERTICAL, 0);
+    m_device_refresh_panel->SetSizer(refresh_sizer);
+    m_device_refresh_panel->Hide();
 
     update_side_button_style();
     m_slice_option_btn->Enable();
     m_print_option_btn->Enable();
-    //sizer->Add(FromDIP(15), 0, 0, 0, 0);
+    m_device_refresh_btn->Enable();
+    sizer->Add(FromDIP(15), 0, 0, 0, 0);
     sizer->Add(slice_panel);
     sizer->Add(FromDIP(15), 0, 0, 0, 0);
-    sizer->Add(print_panel);
+    sizer->Add(m_print_panel);
+    sizer->Add(FromDIP(15), 0, 0, 0, 0);
+    sizer->Add(m_device_refresh_panel);
     sizer->Add(FromDIP(19), 0, 0, 0, 0);
 
     sizer->Layout();
@@ -2400,9 +2643,7 @@ wxBoxSizer* MainFrame::create_side_tools()
 
             auto curr_plate = m_plater->get_partplate_list().get_curr_plate();
             #ifdef __linux__
-                PresetBundle* preset = wxGetApp().preset_bundle;
-                bool force_show_fila_group_dlg        = (preset && preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-                slice = try_pop_up_before_slice(m_slice_select == eSliceAll, m_plater, curr_plate, force_show_fila_group_dlg);
+                slice = try_pop_up_before_slice(m_slice_select == eSliceAll, m_plater, curr_plate, true);
             #else
                 slice = try_pop_up_before_slice(m_slice_select == eSliceAll, m_plater, curr_plate, false);
             #endif
@@ -2436,8 +2677,15 @@ wxBoxSizer* MainFrame::create_side_tools()
             }
             else if (m_print_select == eExportGcode)
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_EXPORT_GCODE));
-            else if (m_print_select == eSendGcode)
-                wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SEND_GCODE));
+            else if (m_print_select == eSendGcode) {
+                // Quadro sends through Start Print. ChromaSet Remote print is the Orca print-host dialog.
+                if (is_quadro_printer())
+                    m_plater->send_gcode_to_device(true);
+                else
+                    wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_SEND_GCODE));
+            }
+            else if (m_print_select == eSendGcodeFile)
+                m_plater->send_gcode_to_device();
             else if (m_print_select == eUploadGcode)
                 wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_UPLOAD_GCODE));
             else if (m_print_select == eExportSlicedFile)
@@ -2451,6 +2699,11 @@ wxBoxSizer* MainFrame::create_side_tools()
             /* else if (m_print_select == ePrintMultiMachine)
                  wxPostEvent(m_plater, SimpleEvent(EVT_GLTOOLBAR_PRINT_MULTI_MACHINE));*/
         });
+
+    m_device_refresh_btn->Bind(wxEVT_BUTTON, [](wxCommandEvent &) {
+        if (MonitorPanel* monitor = MonitorPanel::if_built())
+            monitor->force_refresh_device();
+    });
 
     m_slice_option_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event)
         {
@@ -2468,7 +2721,6 @@ wxBoxSizer* MainFrame::create_side_tools()
                 m_slice_enable = get_enable_slice_status();
                 m_slice_btn->Enable(m_slice_enable);
                 this->Layout();
-                fit_tab_labels(); // ORCA on label change
                 if(m_slice_option_pop_up)
                     m_slice_option_pop_up->Dismiss();
                 });
@@ -2479,7 +2731,6 @@ wxBoxSizer* MainFrame::create_side_tools()
                 m_slice_enable = get_enable_slice_status();
                 m_slice_btn->Enable(m_slice_enable);
                 this->Layout();
-                fit_tab_labels(); // ORCA on label change
                 if(m_slice_option_pop_up)
                     m_slice_option_pop_up->Dismiss();
                 });
@@ -2585,11 +2836,17 @@ bool MainFrame::get_enable_print_status()
     }
     else if (m_print_select == ePrintPlate)
     {
-        if (!current_plate->is_slice_result_ready_for_print())
-        {
-            enable = false;
+        if (wxGetApp().preset_bundle->use_device_print_flow()) {
+            enable = current_plate && current_plate->has_printable_instances()
+                && current_plate->is_slice_result_ready_for_print()
+                && !is_all_plates;
+        } else if (!wxGetApp().preset_bundle->use_bbl_network()) {
+            enable = current_plate && current_plate->is_slice_result_ready_for_print() && !is_all_plates;
+        } else {
+            if (!current_plate->is_slice_result_ready_for_print())
+                enable = false;
+            enable = enable && !is_all_plates;
         }
-        enable = enable && !is_all_plates;
     }
     else if (m_print_select == eExportGcode)
     {
@@ -2603,9 +2860,17 @@ bool MainFrame::get_enable_print_status()
     {
         if (!current_plate->is_slice_result_valid())
             enable = false;
-        if (!can_send_gcode())
+        // CoPrint sends through the device list. An empty print_host must not lock the button.
+        const bool device_flow = wxGetApp().preset_bundle && wxGetApp().preset_bundle->use_device_print_flow();
+        if (!device_flow && !can_send_gcode())
             enable = false;
         enable = enable && !is_all_plates;
+    }
+    else if (m_print_select == eSendGcodeFile)
+    {
+        enable = current_plate && current_plate->has_printable_instances()
+            && current_plate->is_slice_result_ready_for_print()
+            && !is_all_plates;
     }
     else if (m_print_select == eUploadGcode)
     {
@@ -2705,10 +2970,17 @@ void MainFrame::update_side_button_style()
     m_print_option_btn->SetIconOffset(FromDIP(2));
     m_print_option_btn->SetMinSize(wxSize(FromDIP(24), FromDIP(24)));
 
-    // Keep panel backgrounds in sync with SideButton's darkModeColorFor(#3B4446) bottom strip
-    auto bg = StateColor::darkModeColorFor(wxColour("#3B4446"));
-    m_slice_btn->GetParent()->SetBackgroundColour(bg);
-    m_print_btn->GetParent()->SetBackgroundColour(bg);
+    if (m_device_refresh_btn != nullptr) {
+        m_device_refresh_btn->SetFont(Label::Body_14);
+        m_device_refresh_btn->SetLayoutStyle(1);
+        m_device_refresh_btn->SetTextLayout(SideButton::EHorizontalOrientation::HO_Center, 0);
+        m_device_refresh_btn->SetCornerRadius(FromDIP(8));
+        m_device_refresh_btn->SetExtraSize(wxSize(0, 0));
+        const wxSize refresh_size(FromDIP(100), FromDIP(24));
+        m_device_refresh_btn->SetMinSize(refresh_size);
+        m_device_refresh_btn->SetMaxSize(refresh_size);
+        m_device_refresh_btn->SetSize(refresh_size);
+    }
 }
 
 void MainFrame::update_slice_print_status(SlicePrintEventType event, bool can_slice, bool can_print)
@@ -2720,8 +2992,9 @@ void MainFrame::update_slice_print_status(SlicePrintEventType event, bool can_sl
         if (m_slice_select == eSlicePlate)
             enable_slice = false;
     }
-    if (!can_print)
+    if (!can_print) {
         enable_print = false;
+    }
 
 
     //process print logic
@@ -2776,6 +3049,8 @@ void MainFrame::on_dpi_changed(const wxRect& suggested_rect)
     m_print_btn->Rescale();
     m_slice_option_btn->Rescale();
     m_print_option_btn->Rescale();
+    if (m_device_refresh_btn != nullptr)
+        m_device_refresh_btn->Rescale();
 
     // update Plater
     wxGetApp().plater()->msw_rescale();
@@ -2819,8 +3094,6 @@ void MainFrame::on_dpi_changed(const wxRect& suggested_rect)
     this->SetSize(sz);
 
     this->Maximize(is_maximized);
-
-    fit_tab_labels(); // ORCA
 }
 
 void MainFrame::on_sys_color_changed()
@@ -2874,7 +3147,7 @@ void MainFrame::on_sys_color_changed()
 }
 
 // On macOS, we use system menu bar, which handles the key accelerators automatically and breaks key handling in normal typing
-// See https://github.com/OrcaSlicer/OrcaSlicer/issues/8152
+// See https://github.com/CoPrintSlicer/CoPrintSlicer/issues/8152
 // So we disable some of the accelerators on macOS, by replacing the accelerator seperator to a hyphen.
 #ifdef __APPLE__
 static const wxString sep = " - ";
@@ -2911,7 +3184,6 @@ wxMenu* MainFrame::generate_help_menu()
     append_menu_item(helpMenu, wxID_ANY, _L("Setup Wizard"), _L("Setup Wizard"), [](wxCommandEvent &) {wxGetApp().ShowUserGuide();});
 
     helpMenu->AppendSeparator();
-
     // Open Config Folder
     append_menu_item(helpMenu, wxID_ANY, _L("Show Configuration Folder"), _L("Show Configuration Folder"),
         [](wxCommandEvent&) { Slic3r::GUI::desktop_open_datadir_folder(); });
@@ -2943,16 +3215,21 @@ wxMenu* MainFrame::generate_help_menu()
         });
 
     // Report a bug
-    //append_menu_item(helpMenu, wxID_ANY, _L("Report Bug(TODO)"), _L("Report a bug of OrcaSlicer"),
+    //append_menu_item(helpMenu, wxID_ANY, _L("Report Bug(TODO)"), _L("Report a bug of CoPrintSlicer"),
     //    [](wxCommandEvent&) {
     //        //TODO
     //    });
     // Check New Version
-    append_menu_item(helpMenu, wxID_ANY, _L("Check for Updates"), _L("Check for Updates"),
+    append_menu_item(helpMenu, wxID_ANY, _L("Check for Update"), _L("Check for Update"),
         [](wxCommandEvent&) {
             wxGetApp().check_new_version_sf(true, 1);
         }, "", nullptr, []() {
             return true;
+        });
+
+    append_menu_item(helpMenu, wxID_ANY, _L("Open Network Test"), _L("Open Network Test"), [](wxCommandEvent&) {
+            NetworkTestDialog dlg(wxGetApp().mainframe);
+            dlg.ShowModal();
         });
 
     // About
@@ -3593,7 +3870,7 @@ void MainFrame::init_menubar_as_editor()
 #ifdef __APPLE__
     wxWindowID bambu_studio_id_base = wxWindow::NewControlId(int(2));
     wxMenu* parent_menu = m_menubar->OSXGetAppleMenu();
-    //auto preference_item = new wxMenuItem(parent_menu, OrcaSlicerMenuPreferences + bambu_studio_id_base, _L("Preferences") + "\t" + ctrl + ",", "");
+    //auto preference_item = new wxMenuItem(parent_menu, CoPrintSlicerMenuPreferences + bambu_studio_id_base, _L("Preferences") + "\t" + ctrl + ",", "");
 #else
     wxMenu* parent_menu = m_topbar->GetTopMenu();
 #endif
@@ -3610,7 +3887,6 @@ void MainFrame::init_menubar_as_editor()
             wxGetApp().open_preferences();
         },
         "", nullptr, []() { return true; }, this, 1);
-    //parent_menu->Insert(1, preference_item);
 #endif
     // Help menu
     auto helpMenu = generate_help_menu();
@@ -3703,6 +3979,10 @@ void MainFrame::init_menubar_as_editor()
     append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, _L("Flow ratio"), _L("Flow Rate Calibration"),
         [this](wxCommandEvent&) { run_calibration(CalibKind::FlowRatio); }, "", nullptr,
         [this]() {return m_plater->is_view3D_shown();; }, this);
+    append_menu_item(flowrate_menu, wxID_ANY, _L("YOLO (perfectionist version)"), _L("Orca YOLO flowrate calibration, 0.005 step"),
+        [this](wxCommandEvent&) { if (m_plater) m_plater->calib_flowrate(true, 2); }, "", nullptr,
+        [this]() {return m_plater->is_view3D_shown();; }, this);
+    m_topbar->GetCalibMenu()->AppendSubMenu(flowrate_menu, _L("Flow rate"));
 
     // Retraction
     append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, _L("Retraction"), _L("Retraction"),
@@ -3734,9 +4014,12 @@ void MainFrame::init_menubar_as_editor()
         [this]() {return m_plater->is_view3D_shown();; }, this);
 
     // help
-    append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, _L("Calibration Guide"), _L("Calibration Guide"), [](wxCommandEvent &)
-                     { wxLaunchDefaultBrowser("https://www.orcaslicer.com/wiki/calibration_guide", wxBROWSER_NEW_WINDOW); }, "", nullptr, [this]()
-                     {return m_plater->is_view3D_shown();; }, this);
+    append_menu_item(m_topbar->GetCalibMenu(), wxID_ANY, _L("Tutorial"), _L("Calibration help"),
+        [this](wxCommandEvent&) {
+            std::string url = "https://wiki.coprint3d.com/en/CoPrintSlicer/Calibration";
+            wxLaunchDefaultBrowser(url, wxBROWSER_NEW_WINDOW);
+        }, "", nullptr,
+        [this]() {return m_plater->is_view3D_shown();; }, this);
 
 #else
     // On Mac, the Apple menu ignores non-standard custom items, so add Preset Bundle to the File menu
@@ -3839,8 +4122,8 @@ void MainFrame::init_menubar_as_editor()
         [this](wxCommandEvent&) { run_calibration(CalibKind::VFA); }, "", nullptr,
         [this]() {return m_plater->is_view3D_shown();; }, this);
     // help
-    append_menu_item(calib_menu, wxID_ANY, _L("Calibration Guide"), _L("Calibration Guide"),
-        [](wxCommandEvent&) { wxLaunchDefaultBrowser("https://www.orcaslicer.com/wiki/calibration_guide", wxBROWSER_NEW_WINDOW); }, "", nullptr,
+    append_menu_item(calib_menu, wxID_ANY, _L("Tutorial"), _L("Calibration help"),
+        [](wxCommandEvent&) { wxLaunchDefaultBrowser("https://wiki.coprint3d.com/en/CoPrintSlicer/Calibration", wxBROWSER_NEW_WINDOW); }, "", nullptr,
         [this]() {return m_plater->is_view3D_shown();; }, this);
 
     m_menubar->Append(calib_menu,wxString::Format("&%s", _L("Calibration")));
@@ -3860,6 +4143,31 @@ void MainFrame::init_menubar_as_editor()
     // wx bug: https://trac.wxwidgets.org/ticket/18328
     wxMenu* apple_menu = m_menubar->OSXGetAppleMenu();
     if (apple_menu != nullptr) {
+        auto open_prefs = [](wxCommandEvent &) {
+            wxGetApp().CallAfter([] { wxGetApp().open_preferences(); });
+        };
+        bool has_prefs_row = false;
+        for (size_t i = 0; i < apple_menu->GetMenuItemCount(); ++i) {
+            wxMenuItem *it = apple_menu->FindItemByPosition(i);
+            if (it == nullptr || it->IsSeparator())
+                continue;
+            const wxString label = it->GetItemLabelText();
+            if (label.Find(_L("Preferences")) != wxNOT_FOUND || label.Find(_L("Settings")) != wxNOT_FOUND) {
+                has_prefs_row = true;
+                it->Enable(true);
+                break;
+            }
+        }
+        // wxID_PREFERENCES may already exist as a hidden Cocoa stub; that must
+        // not stop us from adding a real visible row.
+        if (!has_prefs_row) {
+            const wxString ctrl = "Ctrl+";
+            wxMenuItem *item = apple_menu->Insert(1, wxID_ANY, _L("Settings") + "\t" + ctrl + ",");
+            if (item != nullptr)
+                apple_menu->Bind(wxEVT_MENU, open_prefs, item->GetId());
+        }
+        apple_menu->Bind(wxEVT_MENU, open_prefs, wxID_PREFERENCES);
+        Bind(wxEVT_MENU, open_prefs, wxID_PREFERENCES);
         apple_menu->Bind(wxEVT_MENU, [this](wxCommandEvent &) {
             Close();
         }, wxID_EXIT);
@@ -4067,10 +4375,6 @@ void MainFrame::load_config_file()
         wxGetApp().app_config->update_config_dir(get_dir_name(cfiles.back()));
         wxGetApp().load_current_presets();
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " presets has been import,and size is" << cfiles.size();
-        NetworkAgent* agent = wxGetApp().getAgent();
-        if (agent) {
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " user is: " << agent->get_user_id();
-        }
     }
     wxGetApp().preset_bundle->update_compatible(PresetSelectCompatibleType::Always);
     update_side_preset_ui();
@@ -4333,9 +4637,17 @@ void MainFrame::prebuild_pages_when_idle()
 void MainFrame::jump_to_monitor(std::string dev_id)
 {
     m_tabpanel->SelectPageByName(TAB_ID_MONITOR);
-    if (!dev_id.empty()) {
-        MonitorPanel::ensure()->select_machine(dev_id);
-    }
+    update_device_refresh_button();
+    MonitorPanel* monitor = MonitorPanel::ensure();
+    if (!dev_id.empty())
+        monitor->select_machine(dev_id);
+    // select_machine() only queues the printer-changed event. Switch to the
+    // CoPrint Status page after that event has been processed, otherwise we
+    // can land on Device while the inner tab is still Media / picker.
+    CallAfter([monitor]() {
+        if (monitor->is_coprint_device_ui())
+            monitor->show_coprint_status_page();
+    });
 }
 
 void MainFrame::jump_to_multipage()
@@ -4383,6 +4695,7 @@ void MainFrame::select_tab(const wxString& id/* = wxString()*/)
     };
 
     select(false);
+    update_device_refresh_button();
 }
 
 void MainFrame::request_select_tab(const wxString& id)
@@ -4647,16 +4960,24 @@ void MainFrame::load_printer_url(wxString url, wxString apikey)
     evt->SetString(url);
     evt->SetAPIkey(apikey);
     wxQueueEvent(this, evt);
+    // Quadro's dashboard and ChromaSet's standalone PrinterWebView do not use the embedded shell.
+    if (!is_quadro_printer() && !is_chromaset_printer()) {
+        if (MonitorPanel* monitor = MonitorPanel::if_built())
+            monitor->load_host_webui(url, apikey);
+    }
 }
 
 void MainFrame::load_printer_url()
 {
+    if (wxGetApp().preset_bundle == nullptr || is_quadro_printer())
+        return;
     PresetBundle &preset_bundle = *wxGetApp().preset_bundle;
     if (preset_bundle.use_bbl_device_tab() && !wxGetApp().app_config->get_bool("use_printer_agents"))
         return;
 
     auto     cfg = preset_bundle.printers.get_edited_preset().config;
-    if (cfg.opt_string("print_host").empty()) {
+    // ChromaSet opens only the host saved on its own preset. The selected Quadro must not fill a blank host.
+    if (cfg.opt_string("print_host").empty() && !is_chromaset_printer()) {
         if (auto *device_manager = wxGetApp().getDeviceManager()) {
             auto *machine = device_manager->get_selected_machine();
             if (!machine) {
@@ -4673,6 +4994,8 @@ void MainFrame::load_printer_url()
     const auto host_type = cfg.option<ConfigOptionEnum<PrintHostType>>("host_type")->value;
     if (cfg.has("printhost_apikey") && host_type != htSimplyPrint)
         apikey = cfg.opt_string("printhost_apikey");
+    if (url.empty() && is_chromaset_printer())
+        url = file_url_from_path(boost::filesystem::path(resources_dir()) / "web/orca/missing_connection.html");
     if (!url.empty()) {
         load_printer_url(url, apikey);
     }
@@ -4806,7 +5129,7 @@ void MainFrame::update_side_preset_ui()
 void MainFrame::on_select_default_preset(SimpleEvent& evt)
 {
     MessageDialog dialog(this,
-                    _L("Do you want to synchronize your personal data from Orca Cloud?\n"
+                    _L("Do you want to synchronize your personal data from Bambu Cloud?\n"
                         "It contains the following information:\n"
                         "1. The Process presets\n"
                         "2. The Filament presets\n"
@@ -4882,8 +5205,14 @@ SettingsDialog::SettingsDialog(MainFrame* mainframe)
         SetIcon(wxIcon(szExeFileName, wxBITMAP_TYPE_ICO));
     }
 #else
-    SetIcon(wxIcon(var("OrcaSlicer_128px.png"), wxBITMAP_TYPE_PNG));
+    SetIcon(wxIcon(var("CoPrintSlicer_128px.png"), wxBITMAP_TYPE_PNG));
 #endif // _WIN32
+
+#ifdef __APPLE__
+    // Hidden print-settings frame is titled "... Settings". macOS 13+ Settings
+    // menu targets it and aborts the process with no crash log.
+    macos_exclude_from_system_settings(this);
+#endif
 
     //just hide the Frame on closing
     this->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& evt) { this->Hide(); });

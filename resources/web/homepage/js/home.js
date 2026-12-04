@@ -11,7 +11,8 @@ function OnInit()
         AppendTemplate(pluginTip, T("plugin_not_detected", "Bambu Network plug-in not detected. Click <a>here</a> to install it."),
                        pluginTip.querySelector("a"));
 
-	SendMsg_GetLoginInfo();
+	// CoPrint account UI is disabled for now; keep the legacy handlers below for future re-enable.
+	// SendMsg_GetLoginInfo();
 	SendMsg_GetBambuLoginInfo();
 	SendMsg_GetRecentFile();
 	SendMsg_GetStaffPick();
@@ -109,12 +110,12 @@ function HandleStudio( pVal )
 {
 	let strCmd = pVal['command'];
 	
-	if (strCmd == "get_recent_projects") {
+  if (strCmd == "get_recent_projects") {
     ShowRecentFileList(pVal["response"]);
   } else if (strCmd == "orca_userlogin") {
     SetOrcaLoginInfo(pVal["data"]["avatar"], pVal["data"]["name"], pVal["data"]["account"]);
   } else if (strCmd == "orca_useroffline") {
-    SetOrcaUserOffline();
+    return;
   } else if (strCmd == "studio_bambu_userlogin") {
     SetBambuLoginInfo(pVal["data"]["avatar"], pVal["data"]["name"]);
   } else if (strCmd == "studio_bambu_useroffline") {

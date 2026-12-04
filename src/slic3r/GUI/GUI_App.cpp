@@ -20,6 +20,7 @@
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include "GUI_Init.hpp"
 #include "GUI_ObjectList.hpp"
+#include "GUI_Factories.hpp"
 #include "slic3r/GUI/UserManager.hpp"
 #include "slic3r/GUI/TaskManager.hpp"
 #include "format.hpp"
@@ -76,6 +77,7 @@
 #include "slic3r/GUI/OpenGLManager.hpp"
 #include "slic3r/GUI/DeviceCore/DevDefs.h"
 #include <optional>
+#include "slic3r/GUI/TroubleshootDialog.hpp"
 #include "slic3r/GUI/UserNotification.hpp"
 #include <map>
 #include "libslic3r/Preset.hpp"
@@ -129,6 +131,7 @@
 #include "slic3r/GUI/I18N.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <exception>
 #include <cstdlib>
@@ -140,6 +143,7 @@
 
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string.hpp>
+#include <boost/filesystem.hpp>
 #include <boost/format.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/sources/record_ostream.hpp>
@@ -147,7 +151,7 @@
 #include <boost/log/sources/severity_logger.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/convert.hpp>
-#include <boost/nowide/cstdio.hpp>
+#include <boost/system/error_code.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/beast/core/detail/base64.hpp>
@@ -199,6 +203,9 @@
 #include "GeneratedConfig.hpp"
 
 #include "DeviceCore/DevManager.h"
+#include "PrinterWebView.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include "../Utils/PresetUpdater.hpp"
 #include "../Utils/PrintHost.hpp"
@@ -226,7 +233,6 @@
 #include "DesktopIntegrationDialog.hpp"
 #include "KBShortcutsDialog.hpp"
 #include "DownloadProgressDialog.hpp"
-#include "TroubleshootDialog.hpp"
 
 #include "BitmapCache.hpp"
 #include "Notebook.hpp"
@@ -338,6 +344,8 @@ struct StaticBambuLib
 namespace Slic3r {
 namespace GUI {
 
+void stop_moonraker_model_file_probes();
+
 class MainFrame;
 
 // The OrcaCloud agent behind the shared NetworkAgent, or null when networking/OrcaCloud is not
@@ -424,6 +432,19 @@ std::string VersionInfo::convert_short_version(std::string full_version)
     return full_version;
 }
 
+static std::string convert_studio_language_to_api(std::string lang_code)
+{
+    boost::replace_all(lang_code, "_", "-");
+    return lang_code;
+
+    /*if (lang_code == "zh_CN")
+        return "zh-hans";
+    else if (lang_code == "zh_TW")
+        return "zh-hant";
+    else
+        return "en";*/
+}
+
 #ifdef _WIN32
 bool is_associate_files(std::wstring extend)
 {
@@ -489,10 +510,22 @@ public:
         m_progress_bg_color = StateColor::darkModeColorFor(wxColour("#DFDFDF"));
         m_progress_fg_color = StateColor::darkModeColorFor(wxColour("#009688"));
         m_progress_h = FromDIP(6);
-        bool dark_mode = m_fg_color != wxColour("#6B6A6A");
-        wxSize sz  = m_window->GetClientSize();
-        BitmapCache bmp_cache;
-        m_logo_bmp = *bmp_cache.load_svg(dark_mode ? "splash_logo_dark" : "splash_logo", sz.GetWidth(), sz.GetHeight());
+        wxSize sz = m_window->GetClientSize();
+        // Same slot as the old splash mark: a rounded plate in the upper middle of the 480 canvas.
+        m_plate_side = std::max(1, sz.GetWidth() * 142 / 480);
+        m_plate_y    = sz.GetHeight() * 81 / 480;
+        const int logo_side = std::max(1, m_plate_side * 100 / 142);
+        const double scale = std::max(1.0, m_window->GetContentScaleFactor());
+        wxImage logo;
+        if (logo.LoadFile(from_u8(Slic3r::resources_dir() + "/images/CoPrintSlicer_192px_transparent.png"), wxBITMAP_TYPE_PNG)) {
+            logo.Rescale(std::max(1, int(std::lround(logo_side * scale))), std::max(1, int(std::lround(logo_side * scale))), wxIMAGE_QUALITY_HIGH);
+#ifdef __APPLE__
+            m_logo_bmp = wxBitmap(logo, -1, scale);
+#else
+            m_logo_bmp = wxBitmap(logo);
+            m_logo_bmp.SetScaleFactor(scale);
+#endif
+        }
 
         m_window->Bind(wxEVT_PAINT, &SplashScreen::OnPaint, this);
         m_window->Refresh();
@@ -506,8 +539,19 @@ public:
 
         dc.SetBackground(wxBrush(m_bg_color));
         dc.Clear();
-        if (m_logo_bmp.IsOk())
-            dc.DrawBitmap(m_logo_bmp, 0, 0, true);
+
+        const bool dark = m_fg_color != wxColour("#6B6A6A");
+        const int  px   = (c_sz.GetWidth() - m_plate_side) / 2;
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(dark ? wxColour(0x94, 0x94, 0x94) : wxColour(0xE9, 0xE9, 0xE9)));
+        dc.DrawRoundedRectangle(px, m_plate_y, m_plate_side, m_plate_side, c_sz.GetWidth() * 17 / 480);
+        if (m_logo_bmp.IsOk()) {
+            const wxSize logo_sz = m_logo_bmp.GetLogicalSize();
+            dc.DrawBitmap(m_logo_bmp,
+                          px + (m_plate_side - logo_sz.GetWidth()) / 2,
+                          m_plate_y + (m_plate_side - logo_sz.GetHeight()) / 2,
+                          true);
+        }
 
         wxRect rc = wxRect(0, 0, c_sz.GetWidth(), 0);
         dc.SetTextForeground(m_fg_color);
@@ -580,6 +624,8 @@ public:
 
 private:
     wxBitmap m_logo_bmp;
+    int      m_plate_side = 0;
+    int      m_plate_y    = 0;
     wxColour m_fg_color;
     wxColour m_bg_color;
     wxColour m_progress_bg_color;
@@ -662,18 +708,18 @@ bool static check_old_linux_datadir(const wxString& app_name) {
 #endif
 
 struct FileWildcards {
-    const char*                 title_id;
+    std::string_view              title;
     std::vector<std::string_view> file_extensions;
 };
 
 static const FileWildcards file_wildcards_by_type[FT_SIZE] = {
-    /* FT_STEP */    { L("STEP files"),      { ".stp"sv, ".step"sv } },
-    /* FT_STL */     { L("STL files"),       { ".stl"sv } },
-    /* FT_OBJ */     { L("OBJ files"),       { ".obj"sv } },
-    /* FT_AMF */     { L("AMF files"),       { ".amf"sv, ".zip.amf"sv, ".xml"sv } },
-    /* FT_3MF */     { L("3MF files"),       { ".3mf"sv } },
-    /* FT_GCODE_3MF */ {L("G-code 3MF files"), {".gcode.3mf"sv}},
-    /* FT_GCODE */   { L("G-code files"),    { ".gcode"sv} },
+    /* FT_STEP */    { "STEP files"sv,      { ".stp"sv, ".step"sv } },
+    /* FT_STL */     { "STL files"sv,       { ".stl"sv } },
+    /* FT_OBJ */     { "OBJ files"sv,       { ".obj"sv } },
+    /* FT_AMF */     { "AMF files"sv,       { ".amf"sv, ".zip.amf"sv, ".xml"sv } },
+    /* FT_3MF */     { "3MF files"sv,       { ".3mf"sv } },
+    /* FT_GCODE_3MF */ {"Gcode 3MF files"sv, {".gcode.3mf"sv}},
+    /* FT_GCODE */   { "G-code files"sv,    { ".gcode"sv} },
 #ifdef __APPLE__
     /* FT_MODEL */
     {L("Supported files"), {".3mf"sv, ".stl"sv, ".oltp"sv, ".stp"sv, ".step"sv, ".svg"sv, ".amf"sv, ".obj"sv, ".gltf"sv, ".glb"sv, ".fbx"sv, ".usd"sv, ".usda"sv, ".usdc"sv, ".usdz"sv, ".abc"sv, ".ply"sv, ".drc"sv}},
@@ -681,15 +727,15 @@ static const FileWildcards file_wildcards_by_type[FT_SIZE] = {
     /* FT_MODEL */
     {L("Supported files"), {".3mf"sv, ".stl"sv, ".oltp"sv, ".stp"sv, ".step"sv, ".svg"sv, ".amf"sv, ".obj"sv, ".gltf"sv, ".glb"sv, ".fbx"sv, ".drc"sv}},
 #endif
-    /* FT_ZIP */     { L("ZIP files"),       { ".zip"sv } },
-    /* FT_PROJECT */ { L("Project files"),   { ".3mf"sv} },
-    /* FT_GALLERY */ { L("Known files"),     { ".stl"sv, ".obj"sv } },
+    /* FT_ZIP */     { "ZIP files"sv,       { ".zip"sv } },
+    /* FT_PROJECT */ { "Project files"sv,   { ".3mf"sv} },
+    /* FT_GALLERY */ { "Known files"sv,     { ".stl"sv, ".obj"sv } },
 
-    /* FT_INI */     { L("INI files"),       { ".ini"sv } },
-    /* FT_SVG */     { L("SVG files"),       { ".svg"sv } },
-    /* FT_TEX */     { L("Texture"),         { ".png"sv, ".svg"sv } },
-    /* FT_SL1 */     { L("Masked SLA files"), { ".sl1"sv, ".sl1s"sv } },
-    /* FT_DRC */     { L("Draco files"),     { ".drc"sv } },
+    /* FT_INI */     { "INI files"sv,       { ".ini"sv } },
+    /* FT_SVG */     { "SVG files"sv,       { ".svg"sv } },
+    /* FT_TEX */     { "Texture"sv,         { ".png"sv, ".svg"sv } },
+    /* FT_SL1 */     { "Masked SLA files"sv, { ".sl1"sv, ".sl1s"sv } },
+    /* FT_DRC */     { "Draco files"sv,     { ".drc"sv } },
 };
 
 // This function produces a Win32 file dialog file template mask to be consumed by wxWidgets on all platforms.
@@ -744,8 +790,7 @@ wxString file_wildcards(FileType file_type, const std::string &custom_extension)
             mask += ";*";
             mask += boost::to_upper_copy(std::string(ext));
         }
-    const wxString translated_title = Slic3r::GUI::I18N::translate(data.title_id);
-    return GUI::format_wxstr("%s (%s)|%s", translated_title, title, mask);
+    return GUI::format_wxstr("%s (%s)|%s", data.title, title, mask);
 }
 
 static std::string libslic3r_translate_callback(const char *s) { return wxGetTranslation(wxString(s, wxConvUTF8)).utf8_str().data(); }
@@ -888,7 +933,7 @@ static void generic_exception_handle()
         // and terminate the app so it is at least certain to happen now.
         BOOST_LOG_TRIVIAL(error) << boost::format("std::bad_alloc exception: %1%") % ex.what();
         flush_logs();
-        wxString errmsg = wxString::Format(_L("OrcaSlicer will terminate because of running out of memory. "
+        wxString errmsg = wxString::Format(_L("CoPrintSlicer will terminate because of running out of memory. "
                                               "It may be a bug. It will be appreciated if you report the issue to our team."));
         wxMessageBox(errmsg + "\n\n" + wxString(ex.what()), _L("Fatal error"), wxOK | wxICON_ERROR);
 
@@ -897,7 +942,7 @@ static void generic_exception_handle()
      } catch (const boost::io::bad_format_string& ex) {
      	BOOST_LOG_TRIVIAL(error) << boost::format("Uncaught exception: %1%") % ex.what();
         	flush_logs();
-        wxString errmsg = _L("OrcaSlicer will terminate because of a localization error. "
+        wxString errmsg = _L("CoPrintSlicer will terminate because of a localization error. "
                              "It will be appreciated if you report the specific scenario this issue happened.");
         wxMessageBox(errmsg + "\n\n" + wxString(ex.what()), _L("Critical error"), wxOK | wxICON_ERROR);
         std::terminate();
@@ -905,7 +950,7 @@ static void generic_exception_handle()
     } catch (const std::exception& ex) {
         BOOST_LOG_TRIVIAL(error) << boost::format("Uncaught exception: %1%") % ex.what();
         flush_logs();
-        wxLogError(format_wxstr(_L("OrcaSlicer got an unhandled exception: %1%"), ex.what()));
+        wxLogError(format_wxstr(_L("CoPrintSlicer got an unhandled exception: %1%"), ex.what()));
         throw;
     }
 //#endif
@@ -942,15 +987,6 @@ void GUI_App::post_init()
     assert(initialized());
     if (! this->initialized())
         throw Slic3r::RuntimeError("Calling post_init() while not yet initialized");
-
-#if wxUSE_WEBVIEW_EDGE
-    // Ensure the Microsoft WebView2 runtime is installed before any WebView is
-    // created. The setup wizard and several dialogs render entirely through
-    // WebView2; without the runtime they come up blank. This runs here (not in the
-    // constructor) so that wxWidgets is fully initialized and the event loop is
-    // running, and so it precedes the first WebView creation (the setup wizard).
-    init_webview_runtime();
-#endif
 
     m_open_method = "double_click";
     bool switch_to_3d = false;
@@ -1008,27 +1044,14 @@ void GUI_App::post_init()
         plater_->select_view_3D("3D");
     } else if (!switch_to_3d) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", begin load_gl_resources";
-#ifndef __linux__
         mainframe->Freeze();
-#endif
         plater_->canvas3D()->enable_render(false);
         mainframe->select_prepare_for_gl_init();
         plater_->select_view_3D("3D");
         //BBS init the opengl resource here
-        if (!plater_->canvas3D()->get_wxglcanvas()->IsShownOnScreen() ||
-            !plater_->canvas3D()->make_current_for_postinit()) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": glcontext not ready, postpone init";
-            plater_->canvas3D()->enable_render(true);
-            plater_->canvas3D()->set_as_dirty();
-#ifdef __linux__
-            // Wayland/EGL may not have committed the GL surface yet; ask the
-            // idle loop to retry post_init when the canvas is actually mapped.
-            // Without this, GL function pointers stay null and the first
-            // Preview focus crashes in Camera::apply_viewport.
-            m_post_initialized = false;
-            return;
-#endif
-        } else {
+//#ifdef __linux__
+        if (plater_->canvas3D()->get_wxglcanvas()->IsShownOnScreen()&&plater_->canvas3D()->make_current_for_postinit()) {
+//#endif
             Size canvas_size = plater_->canvas3D()->get_canvas_size();
             wxGetApp().imgui()->set_display_size(static_cast<float>(canvas_size.get_width()), static_cast<float>(canvas_size.get_height()));
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", start to init opengl";
@@ -1048,17 +1071,18 @@ void GUI_App::post_init()
                 plater_->canvas3D()->render(false);
                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", finished rendering a first frame for test";
             }
+//#ifdef __linux__
+        }
+        else {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << "Found glcontext not ready, postpone the init";
         }
         if (starts_on_prepare())
             mainframe->select_tab(TAB_ID_PREPARE);
-#ifndef __linux__
         mainframe->Thaw();
-#endif
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", end load_gl_resources";
     }
 
     plater_->trigger_restore_project(1);
-    //#endif
     mainframe->prebuild_pages_when_idle();
 
     //BBS: remove GCodeViewer as seperate APP logic
@@ -1136,13 +1160,11 @@ void GUI_App::post_init()
         CallAfter([this] {
             bool cw_showed = this->config_wizard_startup();
 
-            if (!app_config->get_stealth_mode()) {
-                std::string http_url = get_http_url(app_config->get_country_code());
-                std::string language = GUI::into_u8(current_language_code());
-                std::string network_ver = Slic3r::NetworkAgent::get_version();
-                bool        sys_preset  = app_config->get("sync_system_preset") == "true";
-                this->preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
-            }
+            std::string http_url = get_http_url(app_config->get_country_code());
+            std::string language = GUI::into_u8(current_language_code());
+            std::string network_ver = Slic3r::NetworkAgent::get_version();
+            bool        sys_preset  = app_config->get("sync_system_preset") == "true";
+            this->preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
 
             this->check_new_version_sf();
             if (!cw_showed)
@@ -1150,35 +1172,8 @@ void GUI_App::post_init()
             const auto cloud_provider = get_printer_cloud_provider();
             if (is_user_login(cloud_provider) && !app_config->get_stealth_mode()) {
               // this->check_privacy_version(0);
-              request_user_handle(0, cloud_provider);
+              request_user_handle(0);
             }
-        });
-    }
-
-    // Orca: notify users upgrading from a pre-2.4.0 version that profile syncing
-    // moved from Bambu Cloud to Orca Cloud.
-    if (is_editor() && m_last_config_version && m_last_config_version->valid()
-        && *m_last_config_version < Semver(2, 4, 0)) {
-        CallAfter([] {
-            const wxString wiki_url = "https://www.orcaslicer.com/wiki/user_profiles/user_profiles.html#profiles-missing-after-updating-from-bambu-cloud";
-            MessageDialog dlg(nullptr,
-                _L("Since version 2.4.0, OrcaSlicer syncs user profiles through Orca Cloud instead of Bambu Cloud.\n\n"
-                   "To migrate your existing profiles, log in to Orca Cloud and they will be transferred automatically. "
-                   "To learn more about how OrcaSlicer stores and syncs your profiles, or to migrate your presets manually, check out our wiki.\n\n"
-                   "If you did not use Bambu Cloud to sync profiles, this change does not affect you and you can safely ignore this message."),
-                _L("Profile syncing change"),
-                wxOK,
-                "",
-                _L("Learn more"),
-                [wiki_url](const wxString &) { wxLaunchDefaultBrowser(wiki_url); });
-            // Hack: the "Learn more" link renders the message in a wxHtmlWindow whose
-            // height is underestimated for multi-paragraph text, leaving a scrollbar.
-            // The html sits in a proportion-1 sizer chain, so grow the dialog (never
-            // shrink it below its content width) to give the text enough room.
-            const wxSize sz = dlg.GetSize();
-            dlg.SetSize(std::max(sz.x, dlg.FromDIP(280)), std::max(sz.y, dlg.FromDIP(200)));
-            dlg.CenterOnParent();
-            dlg.ShowModal();
         });
     }
 
@@ -1189,8 +1184,8 @@ void GUI_App::post_init()
                     m_device_manager->on_machine_alive(json_str);
             }
         );
-        m_agent->set_on_http_error_fn([this](CloudEvent event, unsigned int status, std::string body) {
-            this->handle_http_error(status, body, event.provider);
+        m_agent->set_on_http_error_fn([this](unsigned int status, std::string body) {
+            this->handle_http_error(status, body);
         });
         m_agent->start_discovery(true, false);
     }
@@ -1251,7 +1246,6 @@ wxDEFINE_EVENT(EVT_SHOW_DIALOG, wxCommandEvent);
 wxDEFINE_EVENT(EVT_CONNECT_LAN_MODE_PRINT, wxCommandEvent);
 wxDEFINE_EVENT(EVT_UPDATE_PRESET_BUNDLE, wxCommandEvent);
 wxDEFINE_EVENT(EVT_UPDATE_BUNDLE_COMPLETE, wxCommandEvent);
-
 IMPLEMENT_APP(GUI_App)
 
 //BBS: remove GCodeViewer as seperate APP logic
@@ -1274,10 +1268,9 @@ GUI_App::GUI_App()
     m_shortcuts = std::make_unique<ShortcutRegistry>();
     m_shortcuts->load(*app_config);
     this->init_download_path();
-    // Note: the WebView2 runtime check (init_webview_runtime) used to run here, but
-    // the constructor executes before wxWidgets is fully initialized and before the
-    // event loop starts, so its modal prompt/installer could silently fail to appear.
-    // It now runs in post_init(), before the first WebView (the setup wizard) is created.
+    // WebView2 runtime prompt used to run here. The constructor executes before
+    // wxWidgets is fully initialized, so a missing-runtime MessageBox could crash
+    // on a fresh Windows install. It now runs in on_init_inner() before MainFrame.
 
     reset_to_active();
 }
@@ -1304,7 +1297,6 @@ void GUI_App::shutdown()
     }
 
     if (m_is_recreating_gui) return;
-    stop_http_server();
     set_closing(true);
     Slic3r::PluginManager::instance().set_shutting_down();
 
@@ -1399,7 +1391,7 @@ std::string GUI_App::get_plugin_url(std::string name, std::string country_code)
     std::string url = get_http_url(country_code);
 
     std::string curr_version;
-    if (use_legacy_network_plugin()) {
+    if (NetworkAgent::use_legacy_network) {
         curr_version = BAMBU_NETWORK_AGENT_VERSION_LEGACY;
     } else if (name == "plugins" && app_config) {
         std::string user_version = app_config->get_network_plugin_version();
@@ -1455,16 +1447,15 @@ int GUI_App::download_plugin(std::string name, std::string package_name, Install
     fs::path tmp_path = target_file_path;
     tmp_path += format(".%1%%2%", get_current_pid(), ".tmp");
 
-    // Determine OS type for plugin download (must be set per-request since global
-    // extra headers are no longer initialised on this branch).
 #if defined(__WINDOWS__)
-    std::string os_type = (is_running_on_arm64() && !use_legacy_network_plugin()) ? "windows_arm" : "windows";
-#elif defined(__APPLE__)
-    std::string os_type = "macos";
-#elif defined(__linux__)
-    std::string os_type = "linux";
-#else
-    std::string os_type = "windows";
+    if (is_running_on_arm64() && !NetworkAgent::use_legacy_network) {
+        //set to arm64 for plugins
+        std::map<std::string, std::string> current_headers = Slic3r::Http::get_extra_headers();
+        current_headers["X-BBL-OS-Type"] = "windows_arm";
+
+        Slic3r::Http::set_extra_headers(current_headers);
+        BOOST_LOG_TRIVIAL(info) << boost::format("download_plugin: set X-BBL-OS-Type to windows_arm");
+    }
 #endif
 
     // get_url
@@ -1474,7 +1465,6 @@ int GUI_App::download_plugin(std::string name, std::string package_name, Install
     BOOST_LOG_TRIVIAL(info) << "[download_plugin]: check the plugin from " << url;
     http_url.timeout_connect(TIMEOUT_CONNECT)
         .timeout_max(TIMEOUT_RESPONSE)
-        .header("X-BBL-OS-Type", os_type)
         .on_complete(
         [&download_url](std::string body, unsigned status) {
             try {
@@ -1527,6 +1517,17 @@ int GUI_App::download_plugin(std::string name, std::string package_name, Install
                 result = -1;
         }).perform_sync();
 
+#if defined(__WINDOWS__)
+    if (is_running_on_arm64() && !NetworkAgent::use_legacy_network) {
+        //set back
+        std::map<std::string, std::string> current_headers = Slic3r::Http::get_extra_headers();
+        current_headers["X-BBL-OS-Type"] = "windows";
+
+        Slic3r::Http::set_extra_headers(current_headers);
+        BOOST_LOG_TRIVIAL(info) << boost::format("download_plugin: set X-BBL-OS-Type back to windows");
+    }
+#endif
+
     bool cancel = false;
     if (result < 0) {
         j["result"] = "failed";
@@ -1558,8 +1559,7 @@ int GUI_App::download_plugin(std::string name, std::string package_name, Install
     // download
     Slic3r::Http http = Slic3r::Http::get(download_url);
     int reported_percent = 0;
-    http.header("X-BBL-OS-Type", os_type)
-        .on_progress(
+    http.on_progress(
         [this, &pro_fn, cancel_fn, &result, &reported_percent, &err_msg](Slic3r::Http::Progress progress, bool& cancel) {
             int percent = 0;
             if (progress.dltotal != 0)
@@ -1886,8 +1886,8 @@ void GUI_App::restart_networking()
                     m_device_manager->on_machine_alive(json_str);
             }
         );
-        m_agent->set_on_http_error_fn([this](CloudEvent event, unsigned int status, std::string body) {
-            this->handle_http_error(status, body, event.provider);
+        m_agent->set_on_http_error_fn([this](unsigned int status, std::string body) {
+            this->handle_http_error(status, body);
         });
         // on_init_network() rebuilt m_agent with a null printer agent, so calling
         // m_agent->start_discovery() directly would no-op (NetworkAgent::start_discovery
@@ -2045,7 +2045,7 @@ bool GUI_App::hot_reload_network_plugin()
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": starting hot reload";
 
     wxBusyCursor busy;
-    wxBusyInfo info(_L("Reloading network plug-in..."), mainframe);
+    wxBusyInfo info(_L("Reloading network plugin..."), mainframe);
     wxYield();
     wxWindowDisabler disabler;
 
@@ -2075,6 +2075,7 @@ bool GUI_App::hot_reload_network_plugin()
         // Phase 1: Clear all callbacks (stops new invocations)
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": Phase 1 - clearing callbacks";
         m_agent->set_on_ssdp_msg_fn(nullptr);
+        m_agent->set_on_user_login_fn(nullptr);
         m_agent->set_on_printer_connected_fn(nullptr);
         m_agent->set_on_server_connected_fn(nullptr);
         m_agent->set_on_http_error_fn(nullptr);
@@ -2131,7 +2132,7 @@ bool GUI_App::hot_reload_network_plugin()
                             << ", m_agent = " << (m_agent ? "valid" : "null")
                             << ", version = " << loaded_version;
 
-    if (success && m_agent && m_device_manager && !app_config->get_stealth_mode()) {
+    if (success && m_agent && m_device_manager) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": connecting to cloud server";
         m_agent->connect_server();
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": re-subscribing to cloud printers";
@@ -2191,7 +2192,7 @@ void GUI_App::show_network_plugin_download_dialog(bool is_update)
             app_config->set_network_plugin_version(selected);
             app_config->save();
 
-            DownloadProgressDialog download_dlg(_L("Downloading Network Plug-in"));
+            DownloadProgressDialog download_dlg(_L("Downloading Network Plugin"));
             download_dlg.ShowModal();
         }
         break;
@@ -2251,7 +2252,7 @@ bool GUI_App::check_networking_version()
     }
 
     std::string studio_ver;
-    if (use_legacy_network_plugin()) {
+    if (NetworkAgent::use_legacy_network) {
         studio_ver = BAMBU_NETWORK_AGENT_VERSION_LEGACY;
     } else if (app_config) {
         std::string user_version = app_config->get_network_plugin_version();
@@ -2280,11 +2281,6 @@ bool GUI_App::check_networking_version()
     return false;
 }
 
-bool GUI_App::use_legacy_network_plugin() const
-{
-    return app_config && BBLNetworkPlugin::is_legacy_version(app_config->get_network_plugin_version());
-}
-
 bool GUI_App::is_compatibility_version()
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< boost::format(": m_networking_compatible=%1%")%m_networking_compatible;
@@ -2297,11 +2293,34 @@ void GUI_App::cancel_networking_install()
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< boost::format(": plugin install cancelled!");
 }
 
+bool GUI_App::use_legacy_network_plugin() const
+{
+    return app_config && BBLNetworkPlugin::is_legacy_version(app_config->get_network_plugin_version());
+}
+
+std::string GUI_App::get_bbl_client_version()
+{
+    if (BBLNetworkPlugin::instance().get_get_my_token() == nullptr)
+        return "01.10.01.50";
+    return VersionInfo::convert_full_version(SLIC3R_VERSION);
+}
+
+void GUI_App::troubleshoot()
+{
+    TroubleshootDialog dlg;
+    if (dlg.ShowModal() == wxID_REMOVE)
+        wxGetApp().mainframe->Close(false);
+}
+
 void GUI_App::init_networking_callbacks()
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< boost::format(": enter, m_agent=%1%")%m_agent;
     if (m_agent) {
         //set callbacks
+        //m_agent->set_on_user_login_fn([this](int online_login, bool login) {
+        //    GUI::wxGetApp().request_user_handle(online_login);
+        //    });
+
         m_agent->set_server_callback([](std::string url, int status) {
             BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": server_callback, url=%1%, status=%2%") % url % status;
             //CallAfter([this]() {
@@ -2331,7 +2350,7 @@ void GUI_App::init_networking_callbacks()
 
         m_agent->set_on_server_connected_fn([this](CloudEvent event, int return_code, int reason_code) {
             if (is_closing()) {
-                return;
+            return;
             }
             if (return_code == 5) {
                 GUI::wxGetApp().CallAfter([this, provider = event.provider] {
@@ -2363,23 +2382,23 @@ void GUI_App::init_networking_callbacks()
                     m_device_manager->reselect_cloud_machine();
                 if (m_agent->is_user_login(provider)) {
 
-                    /*disconnect lan*/
-                    DeviceManager* dev = this->getDeviceManager();
-                    if (!dev) return;
+                        /*disconnect lan*/
+                        DeviceManager* dev = this->getDeviceManager();
+                        if (!dev) return;
 
-                    MachineObject *obj = dev->get_selected_machine();
-                    if (!obj) return;
+                        MachineObject *obj = dev->get_selected_machine();
+                        if (!obj) return;
 
-                    /* resubscribe the cache dev list */
-                    if (this->is_enable_multi_machine()) {
+                        /* resubscribe the cache dev list */
+                        if (this->is_enable_multi_machine()) {
 
-                        if (!dev->subscribe_list_cache.empty()) {
-                            dev->subscribe_device_list(dev->subscribe_list_cache);
+                            if (!dev->subscribe_list_cache.empty()) {
+                                dev->subscribe_device_list(dev->subscribe_list_cache);
+                            }
                         }
                     }
-                }
+                });
             });
-        });
 
         m_agent->set_on_printer_connected_fn([this](std::string dev_id) {
             if (is_closing()) {
@@ -2431,13 +2450,14 @@ void GUI_App::init_networking_callbacks()
                     BOOST_LOG_TRIVIAL(info) << "local connect result: dev_id=" << dev_id << ", state=" << state
                                             << ", msg=" << msg;
                     /* request_pushing */
-                    MachineObject* obj = m_device_manager->get_my_machine(dev_id);
+                    MachineObject* obj = m_device_manager->find_lan_machine_for_agent_messages(dev_id);
                     wxCommandEvent event(EVT_CONNECT_LAN_MODE_PRINT);
 
                     if (obj) {
 
                         if (obj->is_lan_mode_printer()) {
                             if (state == ConnectStatus::ConnectStatusOk) {
+                                obj->set_online_state(true);
                                 obj->command_request_push_all(true);
                                 obj->command_get_version();
                                 event.SetInt(0);
@@ -2514,8 +2534,7 @@ void GUI_App::init_networking_callbacks()
                     return;
                 }
 
-                const std::string provider = this->get_printer_cloud_provider();
-                if (MachineObject* obj = this->m_device_manager->get_user_machine(dev_id, provider)) {
+                if (MachineObject* obj = this->m_device_manager->get_user_machine(dev_id)) {
                     auto sel = this->m_device_manager->get_selected_machine();
                     if (sel && sel->get_dev_id() == dev_id) {
                         obj->parse_json("cloud", msg);
@@ -2541,7 +2560,7 @@ void GUI_App::init_networking_callbacks()
                     return;
 
                 //check user
-                if (user_id == m_agent->get_user_id(get_printer_cloud_provider())) {
+                if (user_id == m_agent->get_user_id()) {
                     this->m_user_manager->parse_json(msg);
                 }
 
@@ -2563,7 +2582,7 @@ void GUI_App::init_networking_callbacks()
                     return;
                 }
 
-                if (MachineObject* obj = m_device_manager->get_my_machine(dev_id)) {
+                if (MachineObject* obj = m_device_manager->find_lan_machine_for_agent_messages(dev_id)) {
                     obj->parse_json("lan", msg);
                     // Orca: skip it if it doesn't support subscription based filament sync
                     if (this->m_device_manager->get_selected_machine() == obj &&
@@ -2671,9 +2690,9 @@ static boost::optional<Semver> parse_semver_from_ini(std::string path)
     std::stringstream buffer;
     buffer << stream.rdbuf();
     std::string body = buffer.str();
-    size_t start = body.find("OrcaSlicer ");
+    size_t start = body.find("CoPrintSlicer ");
     if (start == std::string::npos) {
-        start = body.find("OrcaSlicer ");
+        start = body.find("CoPrintSlicer ");
         if (start == std::string::npos)
             return boost::none;
     }
@@ -2708,41 +2727,76 @@ void GUI_App::init_download_path()
 #if wxUSE_WEBVIEW_EDGE
 void GUI_App::init_webview_runtime()
 {
-    // Check whether the Microsoft WebView2 runtime is already present.
-    if (WebView::CheckWebViewRuntime()) {
-        BOOST_LOG_TRIVIAL(info) << "WebView2 runtime detected.";
-        return;
-    }
-
-    BOOST_LOG_TRIVIAL(warning) << "WebView2 runtime not found; prompting user to install.";
-    int nRet = wxMessageBox(_L("Orca Slicer requires the Microsoft WebView2 Runtime to operate certain features.\nClick Yes to install it now."),
-                            _L("WebView2 Runtime"), wxYES_NO);
-    if (nRet != wxYES) {
-        BOOST_LOG_TRIVIAL(warning) << "User declined WebView2 runtime installation.";
-        return;
-    }
-
-    // The bootstrapper auto-detects the device architecture (x64/x86/ARM64) and
-    // installs the matching runtime. The install is synchronous, and because this
-    // runs before the first WebView is created, a successful install takes effect
-    // in this same process without a restart.
-    bool installed = WebView::DownloadAndInstallWebViewRuntime();
-
-    // Re-check: the install can still fail (declined UAC elevation, no network,
-    // etc.). Without the runtime the setup wizard and other WebView dialogs render
-    // blank, so surface an explicit message rather than failing silently.
-    if (installed && WebView::CheckWebViewRuntime()) {
-        BOOST_LOG_TRIVIAL(info) << "WebView2 runtime installed successfully.";
-    } else {
-        BOOST_LOG_TRIVIAL(error) << "WebView2 runtime installation failed or still not detected.";
-        wxMessageBox(format_wxstr(_L("The Microsoft WebView2 Runtime could not be installed.\n"
-                                     "Some features, including the setup wizard, may appear blank until it is installed.\n"
-                                     "Please install it manually from %1% and restart Orca Slicer."),
-                                  "https://developer.microsoft.com/microsoft-edge/webview2/"),
-                     _L("WebView2 Runtime"), wxOK | wxICON_WARNING);
+    // Check WebView Runtime
+    if (!WebView::CheckWebViewRuntime()) {
+        int nRet = wxMessageBox(_L("CoPrintSlicer requires the Microsoft WebView2 Runtime to operate certain features.\nClick Yes to install it now."),
+                                _L("WebView2 Runtime"), wxYES_NO);
+        if (nRet == wxYES) {
+            WebView::DownloadAndInstallWebViewRuntime();
+        }
     }
 }
 #endif
+
+// True when `dir` exists and this process can create files inside it.
+// A sibling data_dir next to a DMG / read-only volume must not be used.
+static bool is_directory_writable(const boost::filesystem::path &dir)
+{
+    namespace fs = boost::filesystem;
+    boost::system::error_code ec;
+    if (!fs::is_directory(dir, ec) || ec)
+        return false;
+
+    const fs::path probe = dir / ".coprint_write_probe";
+    fs::create_directory(probe, ec);
+    if (ec) {
+        if (fs::is_directory(probe)) {
+            fs::remove(probe, ec);
+            return true;
+        }
+        return false;
+    }
+    fs::remove(probe, ec);
+    return true;
+}
+
+// Create the folders the rest of startup assumes already exist (log, instance
+// lock, presets, WebView2 user data). First launch used to chdir into log/
+// before it existed and skip children of a portable data_dir — both crash
+// on a fresh Windows zip / macOS DMG, then succeed on the second open.
+static void ensure_slicer_data_directories()
+{
+    namespace fs = boost::filesystem;
+    const fs::path root(Slic3r::data_dir());
+    if (root.empty())
+        return;
+
+    const fs::path dirs[] = {
+        root,
+        root / "log",
+        root / "cache",
+        root / "ota",
+        root / PRESET_SYSTEM_DIR,
+        root / PRESET_USER_DIR,
+        root / "plugins",
+        root / "models",
+        root / "webview",
+    };
+    for (const fs::path &dir : dirs) {
+        boost::system::error_code ec;
+        fs::create_directories(dir, ec);
+        if (ec && !fs::is_directory(dir)) {
+            BOOST_LOG_TRIVIAL(error) << "Unable to create data directory " << dir.string()
+                                     << ": " << ec.message();
+        }
+    }
+
+#ifdef _WIN32
+    // Keep WebView2 off the (possibly read-only) app folder / DMG.
+    const fs::path webview_dir = root / "webview";
+    wxSetEnv("WEBVIEW2_USER_DATA_FOLDER", wxString::FromUTF8(webview_dir.string().c_str()));
+#endif
+}
 
 void GUI_App::init_app_config()
 {
@@ -2778,7 +2832,10 @@ void GUI_App::init_app_config()
         _app_folder = _app_folder.parent_path().parent_path().parent_path();
 #endif
         boost::filesystem::path app_data_dir_path = _app_folder / "data_dir";
-        if (boost::filesystem::exists(app_data_dir_path)) {
+        // Portable data_dir next to the .app / exe is only used when it is writable.
+        // Opening from a mounted DMG (or any read-only volume) would otherwise crash
+        // on the first launch while creating log/config files.
+        if (boost::filesystem::exists(app_data_dir_path) && is_directory_writable(app_data_dir_path)) {
             set_data_dir(app_data_dir_path.string());
         }
         else{
@@ -2792,17 +2849,16 @@ void GUI_App::init_app_config()
         }
 #endif
 
-        // Change current dirtory of application
-
-#ifdef _WIN32
-    [[maybe_unused]] auto unused_result = _chdir(encode_path((Slic3r::data_dir() + "/log").c_str()).c_str());
-#else
-    [[maybe_unused]] auto unused_result = chdir(encode_path((Slic3r::data_dir() + "/log").c_str()).c_str());
-#endif
-
     } else {
         m_datadir_redefined = true;
     }
+
+    ensure_slicer_data_directories();
+
+    // Do not chdir into log/. Logging uses absolute paths. On a first launch the
+    // old code failed this chdir (log/ did not exist yet) and the process kept
+    // the launch CWD; after we started creating log/ first, chdir succeeded and
+    // macOS could lose the .app bundle context before any window appeared.
 
     // start log here
     std::time_t       t        = std::time(0);
@@ -2817,7 +2873,7 @@ void GUI_App::init_app_config()
     set_log_path_and_level(log_filename, 3);
 #endif
 
-    BOOST_LOG_TRIVIAL(info) << boost::format("gui mode, Current OrcaSlicer Version %1% build %2%") % SoftFever_VERSION % build_commit_label;
+    BOOST_LOG_TRIVIAL(info) << boost::format("gui mode, Current CoPrintSlicer Version %1% build %2%") % SoftFever_VERSION % build_commit_label;
 
     //BBS: remove GCodeViewer as seperate APP logic
 	if (!app_config)
@@ -2871,12 +2927,48 @@ void GUI_App::copy_older_config()
     preset_bundle->copy_files(m_older_data_dir_path);
 }
 
-std::string GUI_App::get_bbl_client_version()
+std::map<std::string, std::string> GUI_App::get_extra_header()
 {
-    if (BBLNetworkPlugin::instance().get_get_my_token() == nullptr) {
-        return "01.10.01.50";
-    }
-    return VersionInfo::convert_full_version(SLIC3R_VERSION);
+    std::map<std::string, std::string> extra_headers;
+    extra_headers.insert(std::make_pair("X-BBL-Client-Type", "slicer"));
+    extra_headers.insert(std::make_pair("X-BBL-Client-Name", SLIC3R_APP_NAME));
+    extra_headers.insert(std::make_pair("X-BBL-Client-Version", VersionInfo::convert_full_version(SLIC3R_VERSION)));
+#if defined(__WINDOWS__)
+#ifdef _M_X64
+    extra_headers.insert(std::make_pair("X-BBL-OS-Type", "windows"));
+#else
+    extra_headers.insert(std::make_pair("X-BBL-OS-Type", "windows_arm"));
+#endif
+#elif defined(__APPLE__)
+    extra_headers.insert(std::make_pair("X-BBL-OS-Type", "macos"));
+#elif defined(__LINUX__)
+    extra_headers.insert(std::make_pair("X-BBL-OS-Type", "linux"));
+#endif
+    int major = 0, minor = 0, micro = 0;
+    wxGetOsVersion(&major, &minor, &micro);
+    std::string os_version = (boost::format("%1%.%2%.%3%") % major % minor % micro).str();
+    extra_headers.insert(std::make_pair("X-BBL-OS-Version", os_version));
+    if (app_config)
+        extra_headers.insert(std::make_pair("X-BBL-Device-ID", app_config->get("slicer_uuid")));
+    extra_headers.insert(std::make_pair("X-BBL-Language", convert_studio_language_to_api(into_u8(current_language_code_safe()))));
+    return extra_headers;
+}
+
+//BBS
+void GUI_App::init_http_extra_header()
+{
+    std::map<std::string, std::string> extra_headers = get_extra_header();
+
+    if (m_agent)
+        m_agent->set_extra_http_header(extra_headers);
+}
+
+void GUI_App::update_http_extra_header()
+{
+    std::map<std::string, std::string> extra_headers = get_extra_header();
+    Slic3r::Http::set_extra_headers(extra_headers);
+    if (m_agent)
+        m_agent->set_extra_http_header(extra_headers);
 }
 
 void GUI_App::on_start_subscribe_again(std::string dev_id)
@@ -2935,7 +3027,7 @@ bool GUI_App::OnInit()
 
 int GUI_App::OnExit()
 {
-    stop_http_server();
+    stop_moonraker_model_file_probes();
     stop_sync_user_preset();
     if (m_startup_cloud_plugin_fetch_thread.joinable())
         m_startup_cloud_plugin_fetch_thread.join();
@@ -2986,6 +3078,10 @@ int GUI_App::OnExit()
     } catch (...) {
         BOOST_LOG_TRIVIAL(error) << "Failed to clean up encrypt bbl network log file";
     }
+
+#ifdef __APPLE__
+    macos_remove_dialog_zorder_filter();
+#endif
 
     return wxApp::OnExit();
 }
@@ -3204,13 +3300,11 @@ void GUI_App::init_plugin_gui_wiring()
 
 bool GUI_App::on_init_inner()
 {
-    wxLog::SetActiveTarget(new wxBoostLog());
+    // Splash is a top-level window. If it auto-closes before MainFrame exists,
+    // macOS treats that as "last window closed" and terminates the app.
+    SetExitOnFrameDelete(false);
 
-#ifdef __APPLE__
-    // Override wxWidgets' kAEGetURL handler so orcaslicer:// deep links keep
-    // working after the wxWidgets 3.3.2 upgrade on macOS (#13119).
-    register_mac_deep_link_handler();
-#endif
+    wxLog::SetActiveTarget(new wxBoostLog());
 #if BBL_RELEASE_TO_PUBLIC
     wxLog::SetLogLevel(wxLOG_Message);
 #endif
@@ -3225,6 +3319,17 @@ bool GUI_App::on_init_inner()
 #ifdef NDEBUG
     wxImage::SetDefaultLoadFlags(0); // ignore waring in release build
 #endif
+#if wxUSE_WEBVIEW_EDGE
+    // Must run after wx is initialized and before MainFrame creates the home WebView.
+    init_webview_runtime();
+#endif
+
+#ifdef __APPLE__
+    macos_install_dialog_zorder_filter();
+    Bind(wxEVT_MENU, [](wxCommandEvent &) {
+        wxGetApp().CallAfter([] { wxGetApp().open_preferences(); });
+    }, wxID_PREFERENCES);
+#endif
 
 #if defined(_WIN32) && ! defined(_WIN64)
     // BBS: remove 32bit build prompt
@@ -3237,22 +3342,6 @@ bool GUI_App::on_init_inner()
     // TODO: Find workaround for GTK4
 #if defined(__WXGTK20__) || defined(__WXGTK3__)
     g_object_set (gtk_settings_get_default (), "gtk-menu-images", TRUE, NULL);
-#endif
-
-#if defined(__WXGTK20__) || defined(__WXGTK3__)
-    // Suppress harmless GTK critical warnings from the GTK3/wxWidgets interaction.
-    // These include widget allocation on hidden widgets, events on unrealized widgets,
-    // and style context operations during widget construction (SetBackgroundColour
-    // before GTK widget realization).
-    g_log_set_handler("Gtk", G_LOG_LEVEL_CRITICAL,
-        [](const gchar *log_domain, GLogLevelFlags log_level, const gchar *message, gpointer user_data) {
-            if (message && (strstr(message, "gtk_widget_set_allocation") ||
-                            strstr(message, "WIDGET_REALIZED_FOR_EVENT") ||
-                            strstr(message, "gtk_widget_get_style_context") ||
-                            strstr(message, "gtk_style_context_add_provider")))
-                return;
-            g_log_default_handler(log_domain, log_level, message, user_data);
-        }, nullptr);
 #endif
 
 #ifdef WIN32
@@ -3297,8 +3386,13 @@ bool GUI_App::on_init_inner()
 
     // Verify resources path
     const wxString resources_dir = from_u8(Slic3r::resources_dir());
-    wxCHECK_MSG(wxDirExists(resources_dir), false,
-        wxString::Format(_L("Resources path does not exist or is not a directory: %s"), resources_dir));
+    if (!wxDirExists(resources_dir)) {
+        const wxString msg = wxString::Format(
+            _L("Resources path does not exist or is not a directory: %s"), resources_dir);
+        BOOST_LOG_TRIVIAL(error) << msg.ToUTF8().data();
+        wxMessageBox(msg, "CoPrintSlicer", wxOK | wxICON_ERROR);
+        return false;
+    }
 
 #ifdef __linux__
     if (! check_old_linux_datadir(GetAppName())) {
@@ -3356,7 +3450,7 @@ bool GUI_App::on_init_inner()
             RichMessageDialog
                 dlg(nullptr,
                     wxString::Format(_L("%s\nDo you want to continue?"), msg),
-                    "OrcaSlicer", wxICON_QUESTION | wxYES_NO);
+                    "CoPrintSlicer", wxICON_QUESTION | wxYES_NO);
             dlg.ShowCheckBox(_L("Remember my choice"));
             if (dlg.ShowModal() != wxID_YES) return false;
 
@@ -3372,9 +3466,13 @@ bool GUI_App::on_init_inner()
 
     // If load_language() fails, the application closes.
     load_language(wxString(), true);
+#if defined(__APPLE__) && !COPRINT_DARK_MODE_ENABLED
+    mac_force_light_appearance();
+#endif
 #ifdef _MSW_DARK_MODE
 
 #ifndef __WINDOWS__
+#if COPRINT_DARK_MODE_ENABLED
     // The label colours and the dark mode flag were set above from the saved mode. When the system theme
     // differs from it, refresh them, or dialogs that map their colours stay in the old mode for this session.
     const bool saved_dark_mode = dark_mode();
@@ -3385,17 +3483,15 @@ bool GUI_App::on_init_inner()
         init_label_colours();
         Update_dark_mode_flag();
     }
+#else
+    GUI::wxGetApp().app_config->set("dark_color_mode", "0");
+#endif
 #endif // __APPLE__
 
 
     bool init_dark_color_mode = dark_mode();
     bool init_sys_menu_enabled = app_config->get("sys_menu_enabled") == "1";
 #ifdef __WINDOWS__
-     // Inform wxWidgets 3.3's dark mode system so it tracks NppDarkMode's state.
-     // Must be called before NppDarkMode::InitDarkMode() so that NppDarkMode's
-     // SetPreferredAppMode(ForceDark) overrides the AllowDark state set here.
-     // Orca: todo switch to native dark mode support in wxWidgets and remove NppDarkMode
-     MSWEnableDarkMode(DarkMode_Auto);
      NppDarkMode::InitDarkMode(init_dark_color_mode, init_sys_menu_enabled);
 #endif // __WINDOWS__
 
@@ -3415,40 +3511,35 @@ bool GUI_App::on_init_inner()
         //update_label_colours_from_appconfig();
     }
     if (bool new_sys_menu_enabled = app_config->get("sys_menu_enabled") == "1";
-        init_sys_menu_enabled != new_sys_menu_enabled) {
+        init_sys_menu_enabled != new_sys_menu_enabled)
 #ifdef __WINDOWS__
         NppDarkMode::SetSystemMenuForApp(new_sys_menu_enabled);
 #endif
-    }
 #endif
 
-    // Orca: we allow user to pin the version of plugin, so we don't need to remove old networking plugins when the app version is updated
-    //
-    // if (m_last_config_version) {
-    //     int last_major = m_last_config_version->maj();
-    //     int last_minor = m_last_config_version->min();
-    //     int last_patch = m_last_config_version->patch()/100;
-    //     std::string studio_ver = SLIC3R_VERSION;
-    //     int cur_major = atoi(studio_ver.substr(0,2).c_str());
-    //     int cur_minor = atoi(studio_ver.substr(3,2).c_str());
-    //     int cur_patch = atoi(studio_ver.substr(6,2).c_str());
-    //     BOOST_LOG_TRIVIAL(info) << boost::format("last app version {%1%.%2%.%3%}, current version {%4%.%5%.%6%}")
-    //         %last_major%last_minor%last_patch%cur_major%cur_minor%cur_patch;
-    //     if ((last_major != cur_major)
-    //         ||(last_minor != cur_minor)
-    //         ||(last_patch != cur_patch)) {
-    //         remove_old_networking_plugins();
-    //     }
-    // }
-
-    //Orca: write OrcaSlicer version
-    if(app_config->get("version") != SoftFever_VERSION) {
-        app_config->set("version", SoftFever_VERSION);
+    if (m_last_config_version) {
+        int last_major = m_last_config_version->maj();
+        int last_minor = m_last_config_version->min();
+        int last_patch = m_last_config_version->patch()/100;
+        std::string studio_ver = SLIC3R_VERSION;
+        int cur_major = atoi(studio_ver.substr(0,2).c_str());
+        int cur_minor = atoi(studio_ver.substr(3,2).c_str());
+        int cur_patch = atoi(studio_ver.substr(6,2).c_str());
+        BOOST_LOG_TRIVIAL(info) << boost::format("last app version {%1%.%2%.%3%}, current version {%4%.%5%.%6%}")
+            %last_major%last_minor%last_patch%cur_major%cur_minor%cur_patch;
+        if ((last_major != cur_major)
+            ||(last_minor != cur_minor)
+            ||(last_patch != cur_patch)) {
+            remove_old_networking_plugins();
+        }
     }
 
-    // Orca: use wxWeakRef to provent wild pointer.
+    if(app_config->get("version") != SLIC3R_VERSION) {
+        app_config->set("version", SLIC3R_VERSION);
+    }
+
     wxWeakRef<SplashScreen> scrn = nullptr;
-    if (app_config->get("show_splash_screen") == "true") {
+    if (app_config->get_bool("show_splash_screen")) {
         // Detect position (display) to show the splash screen
         // Now this position is equal to the mainframe position
         wxPoint splashscreen_pos = wxDefaultPosition;
@@ -3459,7 +3550,9 @@ bool GUI_App::on_init_inner()
         }
 
         BOOST_LOG_TRIVIAL(info) << "begin to show the splash screen...";
-        //BBS use BBL splashScreen
+        // Do not use wxSPLASH_TIMEOUT. A 1500 ms auto-close destroys the only
+        // window during first-run init (creating data dirs / WebView), and on
+        // macOS that quits the app. Close the splash after MainFrame is shown.
         scrn = new SplashScreen(splashscreen_pos);
         wxYield();
         scrn->SetText(_L("Loading configuration") + dots, 5);
@@ -3486,7 +3579,7 @@ bool GUI_App::on_init_inner()
             associate_files(L"step");
             associate_files(L"stp");
         }
-        associate_url(L"orcaslicer");
+        associate_url(L"coprintslicer");
 
         if (app_config->get("associate_gcode") == "true")
             associate_files(L"gcode");
@@ -3500,7 +3593,7 @@ bool GUI_App::on_init_inner()
                /* wxString tips = wxString::Format(_L("Click to download new version in default browser: %s"), version_info.version_str);
                 DownloadDialog dialog(this->mainframe,
                     tips,
-                    _L("New version of Orca Slicer"),
+                    _L("New version of CoPrintSlicer"),
                     false,
                     wxCENTER | wxICON_INFORMATION);
 
@@ -3529,11 +3622,7 @@ bool GUI_App::on_init_inner()
                     switch (dialog.ShowModal())
                     {
                     case wxID_YES:
-                        // Store builds get updates from the Microsoft Store, not the GitHub release page.
-                        if (is_running_in_msix())
-                            open_ms_store_product_page();
-                        else
-                            wxLaunchDefaultBrowser(version_info.url);
+                        wxLaunchDefaultBrowser(version_info.url);
                         break;
                     case wxID_NO:
                         break;
@@ -3551,7 +3640,7 @@ bool GUI_App::on_init_inner()
                 wxString tips = wxString::Format(_L("Click to download new version in default browser: %s"), version_str);
                 DownloadDialog dialog(this->mainframe,
                     tips,
-                    _L("OrcaSlicer needs an update"),
+                    _L("The CoPrintSlicer needs an upgrade"),
                     false,
                     wxCENTER | wxICON_INFORMATION);
                 dialog.SetExtendedMessage(description_text);
@@ -3606,11 +3695,14 @@ bool GUI_App::on_init_inner()
     Bind(EVT_SHOW_IP_DIALOG, &GUI_App::show_ip_address_enter_dialog_handler, this);
 
 
+    std::map<std::string, std::string> extra_headers = get_extra_header();
+    Slic3r::Http::set_extra_headers(extra_headers);
 
     // Orca: select network plugin version based on configured version string
     std::string configured_version = app_config->get_network_plugin_version();
+    NetworkAgent::use_legacy_network = (configured_version == BAMBU_NETWORK_AGENT_VERSION_LEGACY);
     BOOST_LOG_TRIVIAL(info) << "Network plugin mode: "
-        << (use_legacy_network_plugin() ? ("legacy (version: " + std::string(BAMBU_NETWORK_AGENT_VERSION_LEGACY) + ")") : ("modern (version: " + configured_version + ")"));
+        << (NetworkAgent::use_legacy_network ? ("legacy (version: " + std::string(BAMBU_NETWORK_AGENT_VERSION_LEGACY) + ")") : ("modern (version: " + configured_version + ")"));
     // Force legacy network plugin if debugger attached
     // See https://github.com/bambulab/BambuStudio/issues/6726
     /* if (!NetworkAgent::use_legacy_network) {
@@ -3725,6 +3817,9 @@ bool GUI_App::on_init_inner()
     //}
 
 #ifdef WIN32
+#if !wxVERSION_EQUAL_OR_GREATER_THAN(3,1,3)
+    register_win32_dpi_event();
+#endif // !wxVERSION_EQUAL_OR_GREATER_THAN
     register_win32_device_notification_event();
 #endif // WIN32
 
@@ -3804,7 +3899,21 @@ bool GUI_App::on_init_inner()
     if (scrn) { scrn->SetText(_L("Showing main window") + dots, 95); wxYield(); }
     mainframe->Show(true);
     // Close the splash now that the main UI is visible.
+    mainframe->ensure_startup_web_views();
     if (scrn) { scrn->SetText(_L("Showing main window") + dots, 100); scrn->Destroy(); scrn = nullptr; }
+    SetExitOnFrameDelete(true);
+#if defined(_WIN32) || defined(__WXMSW__)
+    // CoPrint frameless frame: native caption is gone after the first show (WM_NCCALCSIZE applies then).
+    {
+        HWND hwnd = mainframe->GetHandle();
+        if (hwnd) {
+            RECT rc;
+            ::GetWindowRect(hwnd, &rc);
+            ::SetWindowPos(hwnd, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                           SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        }
+    }
+#endif
     BOOST_LOG_TRIVIAL(info) << "main frame firstly shown";
 
 //#if BBL_HAS_FIRST_PAGE
@@ -3898,7 +4007,7 @@ bool GUI_App::on_init_inner()
         m_config_corrupted = false;
         show_error(nullptr,
                    _u8L(
-                       "The OrcaSlicer configuration file may be corrupted and cannot be parsed.\nOrcaSlicer has attempted to recreate the "
+                       "The CoPrintSlicer configuration file may be corrupted and cannot be parsed.\nCoPrintSlicer has attempted to recreate the "
                        "configuration file.\nPlease note, application settings will be lost, but printer profiles will not be affected."));
     }
     return true;
@@ -3975,7 +4084,7 @@ bool GUI_App::install_network_plugin_from_ota(bool& had_cache)
     live555_library_dst = plugin_folder.string() + "/liblive555.so";
 #endif
 
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": checking network_library " << network_library << ", player_library " << player_library;
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": checking network_library " << network_library;
     if (!boost::filesystem::exists(plugin_folder)) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": create directory " << plugin_folder.string();
         boost::filesystem::create_directory(plugin_folder);
@@ -4017,7 +4126,7 @@ bool GUI_App::install_network_plugin_from_ota(bool& had_cache)
             return false;
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": Copying network library from " << network_library << " to " << network_library_dst << " successfully.";
 
-        app_config->set_network_plugin_version(cached_version);
+        app_config->set(SETTING_NETWORK_PLUGIN_VERSION, cached_version);
         app_config->save();
     }
 
@@ -4044,26 +4153,6 @@ bool GUI_App::install_network_plugin_from_ota(bool& had_cache)
 
 bool GUI_App::on_init_network(bool try_backup)
 {
-    // Clean up stale ".old" files left by install_plugin() when it had to rename an in-use
-    // DLL aside (see the rename-aside path in install_plugin). This runs before the plug-in
-    // is (re)loaded - at startup nothing is mapped yet, and on a hot reload the previous
-    // module has already been unloaded - so the previously locked files can now be removed.
-    {
-        boost::filesystem::path plugin_folder = boost::filesystem::path(data_dir()) / "plugins";
-        boost::system::error_code ec;
-        if (boost::filesystem::is_directory(plugin_folder, ec)) {
-            for (boost::filesystem::directory_iterator it(plugin_folder, ec), end; !ec && it != end; it.increment(ec)) {
-                if (it->path().extension() == ".old") {
-                    boost::system::error_code rm_ec;
-                    boost::filesystem::remove(it->path(), rm_ec);
-                    if (rm_ec)
-                        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": could not remove stale " << it->path().filename().string()
-                                                << " (" << rm_ec.message() << "), will retry next launch";
-                }
-            }
-        }
-    }
-
     auto should_load_networking_plugin = app_config->get_bool("installed_networking");
 
     // Normalize an older full-version identity to the AA.BB.CC series before it drives loading.
@@ -4214,37 +4303,13 @@ bool GUI_App::on_init_network(bool try_backup)
     if (m_agent)
         m_agent->set_cert_file(resources_dir() + "/cert", "slicer_base64.cer");
 
+    init_http_extra_header();
+
     if (m_agent) {
         init_networking_callbacks();
         std::string country_code = app_config->get_country_code();
         m_agent->set_country_code(country_code);
         m_agent->start();
-        // Orca: disable Bambu telemetry up-front (before any login) so it never starts.
-        check_track_enable();
-    }
-
-    // When using Orca cloud alongside the BBL network plugin, the BBL DLL agent still
-    // needs to be created and configured (config dir, certs, country, start) so that
-    // BBLPrinterAgent can use it for LAN discovery and printer communication.
-    if (should_load_networking_plugin && !m_networking_need_update) {
-        auto& plugin = BBLNetworkPlugin::instance();
-        if (plugin.is_loaded() && !plugin.has_agent()) {
-            plugin.create_agent(data_directory);
-        }
-        if (plugin.has_agent()) {
-            BBLCloudServiceAgent bbl;
-            bbl.set_config_dir(data_directory);
-            bbl.init_log();
-            bbl.set_cert_file(resources_dir() + "/cert", "slicer_base64.cer");
-            bbl.set_country_code(app_config->get_country_code());
-            // Orca: disable Bambu telemetry before start() so the DLL never spins up tracking
-            // workers. This covers the case where the BBL plugin is loaded for LAN discovery
-            // but the user has not registered BBL_CLOUD_PROVIDER (so m_agent->track_enable
-            // would not reach this DLL instance).
-            bbl.track_enable(false);
-            bbl.track_remove_files();
-            bbl.start();
-        }
     }
 
     if (!should_load_networking_plugin) {
@@ -4361,7 +4426,15 @@ void GUI_App::switch_printer_agent()
         return;
 
     const DynamicPrintConfig& config = preset_bundle->printers.get_edited_preset().config;
-    const std::string effective_agent_id = resolve_printer_agent_id(config.opt_string("printer_agent"));
+    std::string effective_agent_id = resolve_printer_agent_id(config.opt_string("printer_agent"));
+    const std::string printer_model = config.opt_string("printer_model");
+    // Only Quadro is locked to the custom CoPrint agent. ChromaSet keeps
+    // the configured agent (Moonraker by default) so Mainsail/Fluidd works.
+    if (boost::icontains(printer_model, "Quadro"))
+        effective_agent_id = COPRINT_PRINTER_AGENT_ID;
+    else if (boost::icontains(printer_model, "ChromaSet") &&
+             (effective_agent_id.empty() || effective_agent_id == COPRINT_PRINTER_AGENT_ID))
+        effective_agent_id = MOONRAKER_PRINTER_AGENT_ID;
 
     // Check if agent is registered
     const PrinterAgentInfo* agent_info_ptr = NetworkAgentFactory::get_printer_agent_info(effective_agent_id);
@@ -4394,7 +4467,12 @@ void GUI_App::switch_printer_agent()
     // Compare the registered IDs, not only the implementation pointer. Different registry IDs
     // may intentionally be backed by the same implementation object (especially for plugins).
     const auto current_printer_agent = m_agent->get_printer_agent();
-    if (current_printer_agent && current_printer_agent->get_agent_info().id == effective_agent_id) {
+    const std::string current_agent_id = current_printer_agent ? current_printer_agent->get_agent_info().id : std::string();
+    // CoPrint's product agent is a Moonraker transport under a different registry id.
+    const bool same_transport =
+        (effective_agent_id == COPRINT_PRINTER_AGENT_ID && current_agent_id == MOONRAKER_PRINTER_AGENT_ID) ||
+        (effective_agent_id == MOONRAKER_PRINTER_AGENT_ID && current_agent_id == COPRINT_PRINTER_AGENT_ID);
+    if (current_printer_agent && (current_agent_id == effective_agent_id || same_transport)) {
         // Orca: the agent type is unchanged (e.g. switching between two Moonraker/Klipper
         // printer presets), so the selected machine and the agent's cached device_info still
         // point at the previously active printer preset. Re-select the machine when the new
@@ -4546,7 +4624,9 @@ void GUI_App::select_machine(const std::string& agent_id)
 
 bool GUI_App::dark_mode()
 {
-#ifdef SUPPORT_DARK_MODE
+#if !COPRINT_DARK_MODE_ENABLED
+    return false;
+#elif defined(SUPPORT_DARK_MODE)
 #if __APPLE__
     // The check for dark mode returns false positive on 10.12 and 10.13,
     // which allowed setting dark menu bar and dock area, which is
@@ -4554,15 +4634,9 @@ bool GUI_App::dark_mode()
     // proper dark mode was first introduced.
     return wxPlatformInfo::Get().CheckOSVersion(10, 14) && mac_dark_mode();
 #else
-    // When the user has explicitly chosen a mode, honour it directly.
-    // Falling through to check_dark_mode() for an explicit "0" would query
-    // wxSystemSettings::GetAppearance().IsDark(), which is contaminated by
-    // wxWidgets 3.3's MSWEnableDarkMode(DarkMode_Auto) and can return true
-    // even though the user asked for light mode.
-    const auto &val = wxGetApp().app_config->get("dark_color_mode");
-    if (val == "1") return true;
-    if (val == "0") return false;
-    return check_dark_mode();
+    return wxGetApp().app_config->get("dark_color_mode") == "1" ? true : check_dark_mode();
+    //const unsigned luma = get_colour_approx_luma(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW));
+    //return luma < 128;
 #endif
 #else
     //BBS disable DarkUI mode
@@ -5021,6 +5095,7 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
         m_speed_dial_dialog->Destroy();
         m_speed_dial_dialog = nullptr;
     }
+    update_http_extra_header();
 
     mainframe->shutdown();
     ProgressDialog dlg(msg_name, msg_name, 100, nullptr, wxPD_AUTO_HIDE);
@@ -5052,7 +5127,7 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
     m_printhost_job_queue.reset(new PrintHostJobQueue(mainframe->printhost_queue_dlg()));
     load_current_presets();
     mainframe->Show(true);
-    //mainframe->refresh_plugin_tips();
+    mainframe->ensure_startup_web_views();
 
     dlg.Update(90, _L("Loading a mode view") + dots);
 
@@ -5102,12 +5177,6 @@ void GUI_App::on_shortcuts_changed()
     }
 }
 
-void GUI_App::troubleshoot()
-{
-    TroubleshootDialog dlg;
-    if (dlg.ShowModal() == wxID_REMOVE)
-         wxGetApp().mainframe->Close(false);
-}
 
 void GUI_App::ShowUserGuide() {
     // BBS:Show NewUser Guide
@@ -5143,12 +5212,16 @@ void GUI_App::ShowDownNetPluginDlg() {
 
 void GUI_App::ShowUserLogin(bool show, const std::string& provider)
 {
-    // Show user Login Dialog for specified cloud
+    (void)provider;
+    // BBS: User Login Dialog
     if (show) {
         try {
-            delete login_dlg;
-            auto cloud_agent = m_agent->get_cloud_agent(provider);
-            login_dlg        = new ZUserLogin(cloud_agent);
+            if (!login_dlg)
+                login_dlg = new ZUserLogin();
+            else {
+                delete login_dlg;
+                login_dlg = new ZUserLogin();
+            }
             login_dlg->ShowModal();
         } catch (std::exception &) {
             ;
@@ -5235,11 +5308,9 @@ void GUI_App::force_colors_update()
 #ifdef _MSW_DARK_MODE
 #ifdef __WINDOWS__
     NppDarkMode::SetDarkMode(dark_mode());
-#if wxVERSION_NUMBER < 3300
-    if (WXHWND wxHWND = wxToolTip::GetToolTipCtrl())
-        NppDarkMode::SetDarkExplorerTheme((HWND)wxHWND);
-#endif
-    NppDarkMode::SetDarkTitleBar(mainframe->GetHWND());
+    // MainFrame uses a custom BBLTopbar — do not theme/repaint the native caption,
+    // that can leave a redundant white Windows title bar above our dark chrome.
+    // NppDarkMode::SetDarkTitleBar(mainframe->GetHWND());
 
 
     //NppDarkMode::SetDarkExplorerTheme((HWND)mainframe->m_settings_dialog.GetHWND());
@@ -5352,7 +5423,7 @@ wxString GUI_App::transition_tridid(int trid_id) const
     if (trid_id == VIRTUAL_TRAY_MAIN_ID || trid_id == VIRTUAL_TRAY_DEPUTY_ID)
     {
         assert(0);
-        return _L("Ext");
+        return wxString("Ext");
     }
 
     wxString maping_dict[] = { "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z" };
@@ -5376,39 +5447,44 @@ wxString GUI_App::transition_tridid(int trid_id) const
 }
 
 //BBS
-void GUI_App::request_login(bool show_user_info, const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
+void GUI_App::request_login(bool show_user_info, const std::string& provider)
 {
     ShowUserLogin(true, provider);
 
     if (show_user_info) {
-        CallAfter([this, provider] {
-            get_login_info(provider);
-        });
+        get_login_info(provider);
     }
 }
 
-void GUI_App::get_login_info(const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
+void GUI_App::get_login_info(const std::string& provider)
 {
+    (void)provider;
     if (m_agent) {
-        if (m_agent->is_user_login(provider)) {
-            std::string login_cmd = m_agent->build_login_cmd(provider);
-            wxString strJS = wxString::Format("window.postMessage(%s)", from_u8(login_cmd));
-            GUI::wxGetApp().run_script(strJS);
-        } else {
-            m_agent->user_logout(false, provider);
-            std::string logout_cmd = m_agent->build_logout_cmd(provider);
-            wxString    strJS      = wxString::Format("window.postMessage(%s)", from_u8(logout_cmd));
+        if (m_agent->is_user_login()) {
+            std::string login_cmd = m_agent->build_login_cmd();
+            wxString strJS = wxString::Format("window.postMessage(%s)", login_cmd);
             GUI::wxGetApp().run_script(strJS);
         }
+        else {
+            // OrcaNetwork performs async refresh on startup; avoid clearing
+            // persisted tokens when the UI polls before refresh completes.
+            if (m_agent->get_version() != "orca_network") {
+                m_agent->user_logout();
+                std::string logout_cmd = m_agent->build_logout_cmd();
+                wxString    strJS      = wxString::Format("window.postMessage(%s)", logout_cmd);
+                GUI::wxGetApp().run_script(strJS);
+            }
+        }
         if (WebViewPanel* home = WebViewPanel::if_built())
-            home->SetLoginPanelVisibility(true);
+            home->SetLoginPanelVisibility(app_config->get_bool("installed_networking"));
     }
 }
 
-bool GUI_App::is_user_login(const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
+bool GUI_App::is_user_login(const std::string& provider)
 {
+    (void)provider;
     if (m_agent) {
-        return m_agent->is_user_login(provider);
+        return m_agent->is_user_login();
     }
     return false;
 }
@@ -5422,33 +5498,33 @@ std::string GUI_App::get_printer_cloud_provider() const
 }
 
 
-
-bool GUI_App::check_login(const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
+bool GUI_App::check_login(const std::string& provider)
 {
+    (void)provider;
     bool result = false;
     if (m_agent) {
-        result = m_agent->is_user_login(provider);
+        result = m_agent->is_user_login();
     }
 
     if (!result) {
-        ShowUserLogin(true, provider);
+        ShowUserLogin();
     }
     return result;
 }
 
-void GUI_App::request_user_handle(int online_login, const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
+void GUI_App::request_user_handle(int online_login, const std::string& provider)
 {
+    (void)provider;
     auto evt = new wxCommandEvent(EVT_USER_LOGIN_HANDLE);
     evt->SetInt(online_login);
-    evt->SetString(wxString::FromUTF8(provider));
     wxQueueEvent(this, evt);
 }
 
-void GUI_App::request_user_login(int online_login, const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
+void GUI_App::request_user_login(int online_login, const std::string& provider)
 {
+    (void)provider;
     auto evt = new wxCommandEvent(EVT_USER_LOGIN);
     evt->SetInt(online_login);
-    evt->SetString(wxString::FromUTF8(provider));
     wxQueueEvent(this, evt);
 }
 
@@ -5513,12 +5589,13 @@ void GUI_App::request_user_logout(const std::string& provider/* = ORCA_CLOUD_PRO
             GUI::wxGetApp().stop_sync_user_preset();
         }
 
-        post_logout_to_webview(provider);
+        GUI::wxGetApp().stop_sync_user_preset();
     }
 }
 
-int GUI_App::request_user_unbind(std::string dev_id, const std::string& provider/* = ORCA_CLOUD_PROVIDER*/)
+int GUI_App::request_user_unbind(std::string dev_id, const std::string& provider)
 {
+    (void)provider;
     int result = -1;
     if (m_agent) {
         result = m_agent->unbind(dev_id);
@@ -5640,9 +5717,6 @@ std::string GUI_App::handle_web_request(std::string cmd)
                     request_user_logout(ORCA_CLOUD_PROVIDER, /*user_initiated=*/true);
                 });
             }
-            else if (command_str.compare("homepage_modeldepot") == 0) {
-                CallAfter([this] { open_mall_page_dialog(); });
-            }
             else if (command_str.compare("homepage_newproject") == 0) {
                 this->request_open_project("<new>");
             }
@@ -5650,7 +5724,13 @@ std::string GUI_App::handle_web_request(std::string cmd)
                 this->request_open_project({});
             }
             else if (command_str.compare("homepage_open_cloud") == 0) {
-                this->open_orca_cloud();
+                // The CoPrint row shows the company site in the home pane for now.
+                CallAfter([this] {
+                    if (mainframe != nullptr)
+                        mainframe->select_tab(TAB_ID_HOME);
+                    if (WebViewPanel* home = WebViewPanel::ensure())
+                        home->set_cloud_mode(true, wxString("https://coprint3d.com"));
+                });
             }
             else if (command_str.compare("homepage_close_cloud") == 0) {
                 CallAfter([]() {
@@ -5817,15 +5897,16 @@ void GUI_App::open_orca_cloud(const std::string& next)
 
 void GUI_App::handle_script_message(std::string msg, const std::string& provider)
 {
+    (void)provider;
     try {
         json j = json::parse(msg);
         if (j.contains("command")) {
             wxString cmd = j["command"];
             if (cmd == "user_login") {
                 if (m_agent) {
-                    m_agent->change_user(j.dump(), provider);
-                    if (m_agent->is_user_login(provider)) {
-                        request_user_login(1, provider);
+                    m_agent->change_user(j.dump());
+                    if (m_agent->is_user_login()) {
+                        request_user_login(1);
                     }
                 }
             }
@@ -5885,18 +5966,13 @@ void GUI_App::request_remove_project(std::string project_id)
 
 void GUI_App::handle_http_error(unsigned int status, std::string body, const std::string& provider)
 {
+    (void)provider;
     // tips body size must less than 1024
     auto evt = new wxCommandEvent(EVT_HTTP_ERROR);
     evt->SetInt(status);
-    // Encode provider into the event string alongside body
-    json evt_data;
-    evt_data["body"] = body;
-    evt_data["provider"] = provider;
-    evt->SetString(wxString::FromUTF8(evt_data.dump()));
+    evt->SetString(wxString(body));
     wxQueueEvent(this, evt);
 }
-
-static std::mutex conflict_ids_mutex;
 
 void GUI_App::on_http_error(wxCommandEvent &evt)
 {
@@ -5935,7 +6011,7 @@ void GUI_App::on_http_error(wxCommandEvent &evt)
 
     // Version limit
     if (code == HttpErrorVersionLimited) {
-        MessageDialog msg_dlg(nullptr, _L("The version of Orca Slicer is too low and needs to be updated to the latest version before it can be used normally."), "", wxAPPLY | wxOK);
+        MessageDialog msg_dlg(nullptr, _L("The version of CoPrintSlicer is too low and needs to be updated to the latest version before it can be used normally."), "", wxAPPLY | wxOK);
         if (msg_dlg.ShowModal() == wxOK) {
         }
     }
@@ -6069,6 +6145,7 @@ void GUI_App::on_http_error(wxCommandEvent &evt)
     }
 }
 
+
 void GUI_App::enable_user_preset_folder(bool enable)
 {
     if (enable) {
@@ -6184,19 +6261,10 @@ void GUI_App::on_cloud_web_session_minted(const std::string& state, uint64_t gen
 void GUI_App::on_user_login_handle(wxCommandEvent &evt)
 {
     if (!m_agent) { return; }
-    if (app_config->get_stealth_mode()) {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": stealth mode enabled, skipping cloud connection";
-        return;
-    }
 
     int online_login = evt.GetInt();
     std::string provider = evt.GetString().ToStdString();
     if (provider.empty()) provider = ORCA_CLOUD_PROVIDER;
-
-    // Reset 401 grace period so transient token-propagation 401s
-    // during login warmup don't trigger immediate logout.
-    m_last_401_error_time = std::chrono::steady_clock::now();
-
     m_agent->connect_server();
     // get machine list
     DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
@@ -6251,7 +6319,7 @@ void GUI_App::on_user_login_handle(wxCommandEvent &evt)
 
 void GUI_App::check_track_enable()
 {
-    // Orca: telemetry only exists on the BBL cloud agent; always disable it.
+    // Orca: alaways disable track event
     if (m_agent) {
         m_agent->track_enable(false);
         m_agent->track_remove_files();
@@ -6262,11 +6330,8 @@ void GUI_App::on_user_login(wxCommandEvent &evt)
 {
     if (!m_agent) { return; }
     int online_login = evt.GetInt();
-    std::string provider = evt.GetString().ToStdString();
-    if (provider.empty()) provider = ORCA_CLOUD_PROVIDER;
-
     // check privacy before handle
-    check_privacy_version(online_login, provider);
+    check_privacy_version(online_login);
     check_track_enable();
 }
 
@@ -6763,6 +6828,36 @@ void GUI_App::check_new_version_sf(bool show_tips, int by_user)
     http.perform();
 }
 
+static void apply_filament_ws_to_device_views(const std::string &dev_id, const std::string &msg)
+{
+    MainFrame *frame = wxGetApp().mainframe;
+    if (frame == nullptr)
+        return;
+    // Device tab uses MonitorPanel's backend, not MainFrame::m_printer_view
+    // (that instance is created hidden and never shown for CoPrint).
+    MonitorPanel *monitor = MonitorPanel::if_built();
+    PrinterWebView *backend = monitor != nullptr ? monitor->coprint_backend() : nullptr;
+    if (backend != nullptr)
+        backend->apply_notify_filament_changed(dev_id, msg);
+    if (PrinterWebView* web = PrinterWebView::if_built())
+        if (web != backend)
+            web->apply_notify_filament_changed(dev_id, msg);
+}
+
+static void apply_loading_ws_to_device_views(const std::string &dev_id, const std::string &msg)
+{
+    MainFrame *frame = wxGetApp().mainframe;
+    if (frame == nullptr)
+        return;
+    MonitorPanel *monitor = MonitorPanel::if_built();
+    PrinterWebView *backend = monitor != nullptr ? monitor->coprint_backend() : nullptr;
+    if (backend != nullptr)
+        backend->apply_notify_loading_changed(dev_id, msg);
+    if (PrinterWebView* web = PrinterWebView::if_built())
+        if (web != backend)
+            web->apply_notify_loading_changed(dev_id, msg);
+}
+
 // return true if handled
 bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
 {
@@ -6786,7 +6881,7 @@ bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
         else if (msg == "update_studio") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, update_studio";
             if (!m_show_error_msgdlg) {
-                MessageDialog msg_dlg(nullptr, _L("Please try updating OrcaSlicer and then try again."), "", wxAPPLY | wxOK);
+                MessageDialog msg_dlg(nullptr, _L("Please try updating CoPrintSlicer and then try again."), "", wxAPPLY | wxOK);
                 m_show_error_msgdlg = true;
                 msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
@@ -6796,7 +6891,7 @@ bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
         else if (msg == "update_fixed_studio") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, update_fixed_studio";
             if (!m_show_error_msgdlg) {
-                MessageDialog msg_dlg(nullptr, _L("Please try updating OrcaSlicer and then try again."), "", wxAPPLY | wxOK);
+                MessageDialog msg_dlg(nullptr, _L("Please try updating CoPrintSlicer and then try again."), "", wxAPPLY | wxOK);
                 m_show_error_msgdlg = true;
                 msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
@@ -6806,7 +6901,7 @@ bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
         else if (msg == "cert_expired") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, cert_expired";
             if (!m_show_error_msgdlg) {
-                MessageDialog msg_dlg(nullptr, _L("The certificate has expired. Please check the time settings or update OrcaSlicer and try again."), "", wxAPPLY | wxOK);
+                MessageDialog msg_dlg(nullptr, _L("The certificate has expired. Please check the time settings or update CoPrintSlicer and try again."), "", wxAPPLY | wxOK);
                 m_show_error_msgdlg = true;
                 msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
@@ -6826,7 +6921,7 @@ bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
         else if (msg == "update_firmware_studio") {
             BOOST_LOG_TRIVIAL(info) << "process_network_msg, firmware internal error";
             if (!m_show_error_msgdlg) {
-                MessageDialog msg_dlg(nullptr, _L("Internal error. Please try upgrading the firmware and OrcaSlicer version. If the issue persists, contact support."), "", wxAPPLY | wxOK);
+                MessageDialog msg_dlg(nullptr, _L("Internal error. Please try upgrading the firmware and CoPrintSlicer version. If the issue persists, contact support."), "", wxAPPLY | wxOK);
                 m_show_error_msgdlg = true;
                 msg_dlg.ShowModal();
                 m_show_error_msgdlg = false;
@@ -6841,12 +6936,12 @@ bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
                 m_unsigned_plugin_warning_shown = true;
                 MessageDialog
                     msg_dlg(nullptr,
-                            _L("To use OrcaSlicer with Bambu Lab printers, you need to enable LAN mode and Developer mode on your printer.\n\n"
+                            _L("To use CoPrintSlicer with Bambu Lab printers, you need to enable LAN mode and Developer mode on your printer.\n\n"
                                "Please go to your printer's settings and:\n"
                                "1. Turn on LAN mode\n"
                                "2. Enable Developer mode\n\n"
                                "Developer mode allows the printer to work exclusively through local network access, "
-                               "enabling full functionality with OrcaSlicer."),
+                               "enabling full functionality with CoPrintSlicer."),
                             _L("Network Plug-in Restriction"), wxAPPLY | wxOK);
                 m_show_error_msgdlg = true;
                 msg_dlg.ShowModal();
@@ -6871,6 +6966,17 @@ bool GUI_App::process_network_msg(std::string dev_id, std::string msg)
                 obj->update_device_cert_state(false);
             }
         }
+        return true;
+    }
+
+    if (msg.find("notify_filament_changed") != std::string::npos ||
+        msg.find("coprint:filament_changed") != std::string::npos) {
+        apply_filament_ws_to_device_views(dev_id, msg);
+        return true;
+    }
+    if (msg.find("notify_loading_changed") != std::string::npos ||
+        msg.find("coprint:loading_changed") != std::string::npos) {
+        apply_loading_ws_to_device_views(dev_id, msg);
         return true;
     }
 
@@ -6905,20 +7011,16 @@ void GUI_App::set_skip_version(bool skip)
 void GUI_App::show_check_privacy_dlg(wxCommandEvent& evt)
 {
     int online_login = evt.GetInt();
-    std::string provider = evt.GetString().ToStdString();
-    if (provider.empty()) provider = ORCA_CLOUD_PROVIDER;
     PrivacyUpdateDialog privacy_dlg(this->mainframe, wxID_ANY, _L("Privacy Policy Update"));
-    privacy_dlg.Bind(EVT_PRIVACY_UPDATE_CONFIRM, [this, online_login, provider](wxCommandEvent &e) {
+    privacy_dlg.Bind(EVT_PRIVACY_UPDATE_CONFIRM, [this, online_login](wxCommandEvent &e) {
         app_config->set("privacy_version", privacy_version_info.version_str);
         app_config->set_bool("privacy_update_checked", true);
-        request_user_handle(online_login, provider);
+        request_user_handle(online_login);
         });
-    privacy_dlg.Bind(EVT_PRIVACY_UPDATE_CANCEL, [this, provider](wxCommandEvent &e) {
+    privacy_dlg.Bind(EVT_PRIVACY_UPDATE_CANCEL, [this](wxCommandEvent &e) {
             app_config->set_bool("privacy_update_checked", false);
             if (m_agent) {
-                BOOST_LOG_TRIVIAL(info) << "logout: Privacy update dialog cancelled.";
-                m_agent->user_logout(false, provider);
-                post_logout_to_webview(provider);
+                m_agent->user_logout();
             }
         });
 
@@ -6928,9 +7030,9 @@ void GUI_App::show_check_privacy_dlg(wxCommandEvent& evt)
 
 void GUI_App::on_show_check_privacy_dlg(int online_login, const std::string& provider)
 {
+    (void)provider;
     auto evt = new wxCommandEvent(EVT_CHECK_PRIVACY_SHOW);
     evt->SetInt(online_login);
-    evt->SetString(wxString::FromUTF8(provider));
     wxQueueEvent(this, evt);
 }
 
@@ -6955,22 +7057,17 @@ bool GUI_App::check_privacy_update()
 void GUI_App::on_check_privacy_update(wxCommandEvent& evt)
 {
     int online_login = evt.GetInt();
-    std::string provider = evt.GetString().ToStdString();
-    if (provider.empty()) provider = ORCA_CLOUD_PROVIDER;
     bool result = check_privacy_update();
     if (result)
-        on_show_check_privacy_dlg(online_login, provider);
+        on_show_check_privacy_dlg(online_login);
     else
-        request_user_handle(online_login, provider);
+        request_user_handle(online_login);
 }
 
 void GUI_App::check_privacy_version(int online_login, const std::string& provider)
 {
-    if (app_config->get_stealth_mode()) {
-        request_user_handle(online_login);
-        return;
-    }
-
+    (void)provider;
+    update_http_extra_header();
     std::string query_params = "?policy/privacy=00.00.00.00";
     std::string url = get_http_url(app_config->get_country_code()) + query_params;
     Slic3r::Http http = Slic3r::Http::get(url);
@@ -6978,7 +7075,7 @@ void GUI_App::check_privacy_version(int online_login, const std::string& provide
     http.header("accept", "application/json")
         .timeout_connect(TIMEOUT_CONNECT)
         .timeout_max(TIMEOUT_RESPONSE)
-        .on_complete([this, online_login, provider](std::string body, unsigned) {
+        .on_complete([this, online_login](std::string body, unsigned) {
             try {
                 json j = json::parse(body);
                 if (j.contains("message")) {
@@ -6999,10 +7096,9 @@ void GUI_App::check_privacy_version(int online_login, const std::string& provide
                                     }
                                 }
                             }
-                            CallAfter([this, online_login, provider]() {
+                            CallAfter([this, online_login]() {
                                 auto evt = new wxCommandEvent(EVT_CHECK_PRIVACY_VER);
                                 evt->SetInt(online_login);
-                                evt->SetString(wxString::FromUTF8(provider));
                                 wxQueueEvent(this, evt);
                             });
                         }
@@ -7010,11 +7106,11 @@ void GUI_App::check_privacy_version(int online_login, const std::string& provide
                 }
             }
             catch (...) {
-                request_user_handle(online_login, provider);
+                request_user_handle(online_login);
             }
         })
-        .on_error([this, online_login, provider](std::string body, std::string error, unsigned int status) {
-            request_user_handle(online_login, provider);
+        .on_error([this, online_login](std::string body, std::string error, unsigned int status) {
+            request_user_handle(online_login);
             BOOST_LOG_TRIVIAL(error) << "check privacy version error" << body;
     }).perform();
 }
@@ -7095,7 +7191,6 @@ void  GUI_App::push_notification(const MachineObject* obj, wxString msg, wxStrin
 bool GUI_App::reload_settings()
 {
     if (preset_bundle && m_agent) {
-        // Load user's personal presets
         std::map<std::string, std::map<std::string, std::string>> user_presets;
         int result = m_agent->get_user_presets(&user_presets);
         if (result != 0) {
@@ -7994,6 +8089,7 @@ bool GUI_App::unsubscribe_bundle(const std::string& id)
     return orca_agent->unsubscribe_bundle(id);
 }
 
+
 void GUI_App::start_sync_user_preset(bool with_progress_dlg)
 {
     if (app_config->get_stealth_mode())
@@ -8006,7 +8102,6 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
     // has already start sync
     if (m_user_sync_token) return;
 
-    // Sync only when login
     ProgressFn progressFn;
     WasCancelledFn cancelFn;
     std::function<void(bool)> finishFn;
@@ -8016,9 +8111,6 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
     m_user_sync_token.reset(new int(0));
     m_user_preset_pull_pending = true;
     if (with_progress_dlg) {
-        // Mark a manual progress dialog as active so restart_sync_user_preset() ignores
-        // repeat triggers while it is on screen (prevents stacking modal dialogs).
-        m_sync_user_preset_dlg_active = true;
         auto dlg = new ProgressDialog(_L("Loading"), "", 100, this->mainframe, wxPD_AUTO_HIDE | wxPD_APP_MODAL | wxPD_CAN_ABORT);
         dlg->Update(0, _L("Loading user preset"));
         progressFn = [this, dlg](int percent) {
@@ -8026,23 +8118,26 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                 dlg->Update(percent, _L("Loading user preset"));
             });
         };
-        cancelFn = [this, dlg, t = std::weak_ptr<int>(m_user_sync_token)]() {
-            return is_closing() || dlg->WasCanceled() || t.expired();
+        cancelFn = [this, dlg]() {
+            return is_closing() || dlg->WasCanceled();
         };
-        finishFn = [this, dlg](bool) {
-            // Clear the guard together with destroying the dialog, on the GUI thread, so the
-            // next manual sync is allowed exactly once this dialog leaves the screen.
-            CallAfter([=]{ dlg->Destroy(); m_sync_user_preset_dlg_active = false; });
+        finishFn = [this, userid = m_agent->get_user_id(), dlg, t = std::weak_ptr<int>(m_user_sync_token)](bool ok) {
+            CallAfter([=]{
+                dlg->Destroy();
+                if (ok && m_agent && t.lock() == m_user_sync_token && userid == m_agent->get_user_id()) reload_settings();
+            });
         };
     }
     else {
-        finishFn = [](bool) {}; // reload_settings() is now triggered from the background thread
-        cancelFn = [this, t = std::weak_ptr<int>(m_user_sync_token)]() {
-            return is_closing() || t.expired();
+        finishFn = [this, userid = m_agent->get_user_id(), t = std::weak_ptr<int>(m_user_sync_token)](bool ok) {
+            CallAfter([=] {
+                if (ok && m_agent && t.lock() == m_user_sync_token && userid == m_agent->get_user_id()) reload_settings();
+            });
+        };
+        cancelFn = [this]() {
+            return is_closing();
         };
     }
-
-    Bind(EVT_UPDATE_PRESET_BUNDLE,&GUI_App::update_single_bundle,this);
 
     m_sync_update_thread = Slic3r::create_thread(
         [this, progressFn, cancelFn, finishFn, t = std::weak_ptr<int>(m_user_sync_token)] {
@@ -8070,11 +8165,7 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
 
             // get setting list, update setting list
             std::string version = preset_bundle->get_vendor_profile_version(PresetBundle::ORCA_DEFAULT_BUNDLE).to_string();
-
-            // run check_and_fix_user_presets_syncinfo once before syncing to make sure all presets have correct sync_info
-            // So that we can sync presets that are migrated from old version or users manually put preset files in preset folder
-            preset_bundle->check_and_fix_user_presets_syncinfo(m_agent->get_user_id());
-
+            if(!m_agent) return;
             int ret = m_agent->get_setting_list2(version, [this](auto info) {
                 auto type = info[BBL_JSON_KEY_TYPE];
                 auto name = info[BBL_JSON_KEY_NAME];
@@ -8094,7 +8185,6 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                 }
             }, progressFn, cancelFn);
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << __LINE__ << " get_setting_list2 ret = " << ret << " m_is_closing = " << m_is_closing;
-
             finishFn(ret == 0);
 
             // Queued after the refresh reload_settings() queues, so it runs once the pulled presets are loaded.
@@ -8114,11 +8204,8 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
             std::vector<Preset> presets_to_sync;
             std::vector<std::pair<std::string, std::string>> bundles_to_sync;
             std::unordered_set<std::string> bundles_synced;
-
             std::unordered_set<std::string> known_available_updates;
-
             bool update_available = false;
-            // Sync once immediately, then every 60 seconds.
             while (!t.expired()) {
                 ++tick_tock;
                 // Sync once immediately, then every 60s, or right away when a force-push or a preset migration asked
@@ -8136,24 +8223,9 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
 
                         int total_count = 0;
                         sync_count = preset_bundle->prints.get_user_presets(preset_bundle, presets_to_sync);
-
-                        auto sync_with_lock = [this](Preset& preset) {
-                            bool force = false;
-                            {
-                                std::scoped_lock lock(conflict_ids_mutex);
-                                auto it = std::find_if(m_pending_conflict_setting_ids.begin(), m_pending_conflict_setting_ids.end(),
-                                                [&preset](const std::string& id) { return id == preset.setting_id; });
-                                if (it != m_pending_conflict_setting_ids.end()) {
-                                    force = true;
-                                    m_pending_conflict_setting_ids.erase(it);
-                                }
-                            }
-                            sync_preset(&preset, force);
-                        };
-
                         if (sync_count > 0) {
                             for (Preset& preset : presets_to_sync) {
-                                sync_with_lock(preset);
+                                sync_preset(&preset);
                                 boost::this_thread::sleep_for(boost::chrono::milliseconds(100));
                             }
                         }
@@ -8162,7 +8234,7 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                         sync_count = preset_bundle->filaments.get_user_presets(preset_bundle, presets_to_sync);
                         if (sync_count > 0) {
                             for (Preset& preset : presets_to_sync) {
-                                sync_with_lock(preset);
+                                sync_preset(&preset);
                                 boost::this_thread::sleep_for(boost::chrono::milliseconds(100));
                             }
                         }
@@ -8171,7 +8243,7 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                         sync_count = preset_bundle->printers.get_user_presets(preset_bundle, presets_to_sync);
                         if (sync_count > 0) {
                             for (Preset& preset : presets_to_sync) {
-                                sync_with_lock(preset);
+                                sync_preset(&preset);
                                 boost::this_thread::sleep_for(boost::chrono::milliseconds(100));
                             }
                         }
@@ -8184,17 +8256,11 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                             });
                         }
 
-                        process_delete_presets();
-                    }
-
-                    // sync subscribed bundles, if orca
-                    if (orca_agent)
-                    {
+                        if (orca_agent) {
                         bundles_to_sync.clear();
                         bundles_synced.clear();
                         std::vector<std::string> not_found;
                         std::vector<std::string> unauthorized;
-                        
                         int result = orca_agent->get_subscribed_bundles(&bundles_to_sync, not_found, unauthorized);
                         if (result != 0) {
                             BOOST_LOG_TRIVIAL(warning) << "start_sync_user_preset: failed to fetch subscribed bundles, result=" << result;
@@ -8289,27 +8355,23 @@ void GUI_App::start_sync_user_preset(bool with_progress_dlg)
                             notify(format(_L("%s has been removed."), bundle.name));
                             has_deletion = true;
                         }
-
-                        // Update UI on main thread after deletion
                         if (has_deletion)
                             CallAfter([this]() {
                                 if (!is_closing() && preset_bundle && mainframe) {
-                                    // update_compatible() ensures proper selection state after deletion
                                     preset_bundle->update_compatible(PresetSelectCompatibleType::Never);
                                     preset_bundle->update_multi_material_filament_presets();
                                     mainframe->update_side_preset_ui();
-
-                                    auto* evt = new wxCommandEvent(EVT_UPDATE_BUNDLE_COMPLETE);                                                                                                                                                       
-                                    // evt->SetString(wxString::FromUTF8(bundle_id));               
-                                    if (m_preset_bundle_dlg)                                                                                                                                                                                                                                                          
-                                        wxQueueEvent(m_preset_bundle_dlg, evt);                                                                                                                                                                                                                                       
-                                    else                                                                                                                                                                                                                                                                                 
+                                    auto* evt = new wxCommandEvent(EVT_UPDATE_BUNDLE_COMPLETE);
+                                    if (m_preset_bundle_dlg)
+                                        wxQueueEvent(m_preset_bundle_dlg, evt);
+                                    else
                                         delete evt;
                                 }
-                        });
+                            });
+                        }
                     }
                 } else {
-                    boost::this_thread::sleep_for(boost::chrono::milliseconds(500));
+                    boost::this_thread::sleep_for(boost::chrono::milliseconds(100));
                 }
             }
             } catch (const std::exception& e) {
@@ -8372,6 +8434,8 @@ void GUI_App::restart_sync_user_preset()
             });
     }).detach();
 }
+
+static std::mutex conflict_ids_mutex;
 
 void GUI_App::force_push_conflicting_preset(const std::string& setting_id)
 {
@@ -8534,7 +8598,7 @@ static const wxLanguageInfo* linux_get_existing_locale_language(const wxLanguage
         if (! it->empty()) {
             const std::string &locale = *it;
             const wxLanguageInfo* lang = wxLocale::FindLanguageInfo(from_u8(locale));
-            if (lang != nullptr && wxLocale::IsAvailable(lang->Language))
+            if (wxLocale::IsAvailable(lang->Language))
                 return lang;
         }
     return language;
@@ -8570,7 +8634,7 @@ bool GUI_App::load_language(wxString language, bool initial)
     	// Get the active language from PrusaSlicer.ini, or empty string if the key does not exist.
         language = app_config->get("language");
         if (! language.empty())
-        	BOOST_LOG_TRIVIAL(info) << boost::format("language provided by OrcaSlicer.conf: %1%") % language;
+        	BOOST_LOG_TRIVIAL(info) << boost::format("language provided by CoPrintSlicer.conf: %1%") % language;
         else {
             // Get the system language.
             const wxLanguage lang_system = wxLanguage(wxLocale::GetSystemLanguage());
@@ -8627,7 +8691,7 @@ bool GUI_App::load_language(wxString language, bool initial)
 	}
 
 	if (language_info != nullptr && language_info->LayoutDirection == wxLayout_RightToLeft) {
-    	BOOST_LOG_TRIVIAL(trace) << boost::format("The following language code requires right to left layout, which is not supported by OrcaSlicer: %1%") % language_info->CanonicalName.ToUTF8().data();
+    	BOOST_LOG_TRIVIAL(trace) << boost::format("The following language code requires right to left layout, which is not supported by CoPrintSlicer: %1%") % language_info->CanonicalName.ToUTF8().data();
 		language_info = nullptr;
 	}
 
@@ -8641,10 +8705,7 @@ bool GUI_App::load_language(wxString language, bool initial)
 			language_info = wxLocale::GetLanguageInfo(wxLANGUAGE_ENGLISH_US);
     }
 
-    const wxLanguageInfo *translation_language_info = language_info;
-    const wxString requested_language_code = translation_language_info->CanonicalName;
-    const wxLanguageInfo *locale_language_info = translation_language_info;
-    BOOST_LOG_TRIVIAL(trace) << boost::format("Requested translation language %1%") % requested_language_code.ToUTF8().data();
+	BOOST_LOG_TRIVIAL(trace) << boost::format("Switching wxLocales to %1%") % language_info->CanonicalName.ToUTF8().data();
 
     // Select language for locales. This language may be different from the language of the dictionary.
     //if (language_info == m_language_info_best || language_info == m_language_info_system) {
@@ -8657,23 +8718,24 @@ bool GUI_App::load_language(wxString language, bool initial)
     //    language_info = m_language_info_system;
 
     // Alternate language code.
-    wxLanguage language_dict = wxLanguage(translation_language_info->Language);
-    if (translation_language_info->CanonicalName.BeforeFirst('_') == "sk") {
+    wxLanguage language_dict = wxLanguage(language_info->Language);
+    if (language_info->CanonicalName.BeforeFirst('_') == "sk") {
     	// Slovaks understand Czech well. Give them the Czech translation.
     	language_dict = wxLANGUAGE_CZECH;
 		BOOST_LOG_TRIVIAL(info) << "Using Czech dictionaries for Slovak language";
     }
 
+    const wxString requested_language_code = language_info->CanonicalName;
+    const wxLanguageInfo *locale_language_info = language_info;
+
 #ifdef __linux__
     // If we can't find this locale , try to use different one for the language
     // instead of just reporting that it is impossible to switch.
-    if (!wxLocale::IsAvailable(locale_language_info->Language) && m_language_info_system) {
-        std::string original_lang = into_u8(locale_language_info->CanonicalName);
-        locale_language_info = linux_get_existing_locale_language(locale_language_info, m_language_info_system);
-        if (locale_language_info != nullptr && locale_language_info != translation_language_info) {
-            BOOST_LOG_TRIVIAL(info) << boost::format("Can't use locale %1% directly (missing locales). Using locale %2% instead.")
-                                        % original_lang % locale_language_info->CanonicalName.ToUTF8().data();
-        }
+    if (! wxLocale::IsAvailable(language_info->Language) && m_language_info_system) {
+        std::string original_lang = into_u8(language_info->CanonicalName);
+        language_info = linux_get_existing_locale_language(language_info, m_language_info_system);
+        BOOST_LOG_TRIVIAL(info) << boost::format("Can't switch language to %1% (missing locales). Using %2% instead.")
+                                    % original_lang % language_info->CanonicalName.ToUTF8().data();
     }
 #endif
 
@@ -8717,8 +8779,7 @@ bool GUI_App::load_language(wxString language, bool initial)
         }
 #endif
     }
-
-    if (initial) {
+    else if (initial) {
         // bbs supported languages
         //TODO: use a global one with Preference
         //wxLanguage supported_languages[]{
@@ -8757,14 +8818,14 @@ bool GUI_App::load_language(wxString language, bool initial)
 
     if (!use_environment_locale && !wxLocale::IsAvailable(locale_language_info->Language)) {
     	// Loading the language dictionary failed.
-	    wxString message = wxString::Format(_L("Switching Orca Slicer to language %s failed."), requested_language_code);
+	    wxString message = wxString::Format(_L("Switching CoPrintSlicer to language %s failed."), requested_language_code);
 #if !defined(_WIN32) && !defined(__APPLE__)
         // likely some linux system
         message += _L("\nYou may need to reconfigure the missing locales, likely by running the \"locale-gen\" and \"dpkg-reconfigure locales\" commands.\n");
 #endif
         if (initial)
         	message += "\n\n" + _L("Application will close.");
-        wxMessageBox(message, _L("Orca Slicer - Switching language failed"), wxOK | wxICON_ERROR);
+        wxMessageBox(message, _L("CoPrintSlicer - Switching language failed"), wxOK | wxICON_ERROR);
         if (initial)
 			std::exit(EXIT_FAILURE);
 		else
@@ -8783,8 +8844,7 @@ bool GUI_App::load_language(wxString language, bool initial)
     wxTranslations::Get()->SetLanguage(language_dict);
     wxTranslations::Get()->AddStdCatalog();
     m_wxLocale->AddCatalog(SLIC3R_APP_KEY);
-    m_active_language_code = requested_language_code;
-    m_imgui->set_language(into_u8(requested_language_code));
+    m_imgui->set_language(into_u8(language_info->CanonicalName));
 
     //FIXME This is a temporary workaround, the correct solution is to switch to "C" locale during file import / export only.
     //wxSetlocale(LC_NUMERIC, "C");
@@ -8816,8 +8876,6 @@ Tab* GUI_App::get_layer_tab()
     return model_tabs_list[2];
 }
 
-namespace
-{
 ConfigOptionMode saved_mode_from_string(const std::string& mode)
 {
     return mode == "expert" ? comExpert :
@@ -8831,12 +8889,6 @@ std::string saved_mode_to_string(ConfigOptionMode mode)
     return mode == comExpert ? "expert" :
            mode == comAdvanced ? "advanced" :
            "simple";
-}
-
-std::string effective_mode_to_string(ConfigOptionMode mode)
-{
-    return mode == comDevelop ? "develop" : saved_mode_to_string(mode);
-}
 }
 
 ConfigOptionMode GUI_App::get_saved_mode()
@@ -8879,16 +8931,19 @@ std::string GUI_App::get_saved_mode_str()
 
 std::string GUI_App::get_mode_str()
 {
-    return effective_mode_to_string(get_mode());
+    if (!app_config->has("user_mode"))
+        return "simple";
+    return app_config->get("user_mode");
 }
 
 void GUI_App::save_mode(const /*ConfigOptionMode*/int mode)
 {
-    const auto saved_mode = mode == comExpert ? comExpert :
-                            mode == comAdvanced ? comAdvanced :
-                            mode == comSimple ? comSimple :
-                            get_saved_mode();
-    app_config->set("user_mode", saved_mode_to_string(saved_mode));
+    //BBS
+    const std::string mode_str = mode == comAdvanced ? "advanced" :
+                                 mode == comSimple ? "simple" :
+                                 mode == comExpert ? "expert" :
+                                 mode == comDevelop ? "develop" : "simple";
+    app_config->set("user_mode", mode_str);
     update_mode();
 }
 
@@ -8922,6 +8977,8 @@ void GUI_App::update_mode()
         view->update_mode();
     if (WebViewPanel* home = WebViewPanel::if_built())
         home->update_mode();
+    if (mainframe->coprint_device_controller())
+        mainframe->coprint_device_controller()->update_mode();
 
 #ifdef _MSW_DARK_MODE
     if (!wxGetApp().tabs_as_menu())
@@ -8943,6 +9000,8 @@ void GUI_App::update_internal_development() {
         home->update_mode();
     if (PrinterWebView* view = PrinterWebView::if_built())
         view->update_mode();
+    if (mainframe->coprint_device_controller())
+        mainframe->coprint_device_controller()->update_mode();
 }
 
 void GUI_App::show_ip_address_enter_dialog(wxString title)
@@ -9204,6 +9263,61 @@ void GUI_App::open_preferences(PreferencesTab tab, const std::string& highlight_
     for (const char* key : opengl_render_setting_keys)
         previous_opengl_render_settings.emplace_back(app_config->get(key));
 
+    if (mainframe == nullptr)
+        return;
+
+    auto apply_language_and_redraw = [this, &previous_opengl_render_settings](bool need_recreate_gui, const std::string& pending_language) {
+        bool opengl_render_settings_changed = false;
+        for (size_t i = 0; i < previous_opengl_render_settings.size(); ++i)
+            opengl_render_settings_changed |= app_config->get(opengl_render_setting_keys[i]) != previous_opengl_render_settings[i];
+        if (opengl_render_settings_changed && !need_recreate_gui && this->plater_ != nullptr) {
+            this->plater_->set_current_canvas_as_dirty();
+            this->plater_->get_current_canvas3D()->force_set_focus();
+        }
+
+        if (!pending_language.empty()) {
+            const std::string previous_language = app_config->get("language");
+            app_config->set("language", pending_language);
+            if (!load_language(wxString::FromUTF8(pending_language), false)) {
+                app_config->set("language", previous_language);
+                if (this->plater_)
+                    this->plater_->get_current_canvas3D()->force_set_focus();
+                return;
+            }
+            // Built-in Speed Dial command titles are copied from the catalog at init and don't follow a
+            // live locale switch; rebuild them in the new language before the GUI (and palette) rebuilds.
+            if (m_action_registry)
+                m_action_registry->relocalize_builtins();
+        }
+
+        if (need_recreate_gui)
+            recreate_GUI(_L("Changing application language"));
+    };
+
+    auto associate_project_files = [
+#ifdef _WIN32
+        this
+#endif
+    ]() {
+#ifdef _WIN32
+        if (is_editor()) {
+            if (app_config->get("associate_3mf") == "true")
+                associate_files(L"3mf");
+            if (app_config->get("associate_stl") == "true")
+                associate_files(L"stl");
+            if (app_config->get("associate_step") == "true") {
+                associate_files(L"step");
+                associate_files(L"stp");
+            }
+            associate_url(L"coprintslicer");
+        }
+        else {
+            if (app_config->get("associate_gcode") == "true")
+                associate_files(L"gcode");
+        }
+#endif // _WIN32
+    };
+
     bool need_recreate_gui = false;
     std::string pending_language;
     {
@@ -9223,50 +9337,11 @@ void GUI_App::open_preferences(PreferencesTab tab, const std::string& highlight_
             if (dlg.seq_top_layer_only_changed())
 #endif // ENABLE_GCODE_LINES_ID_IN_H_SLIDER
                 this->plater_->reload_print();
-#ifdef _WIN32
-            if (is_editor()) {
-                if (app_config->get("associate_3mf") == "true")
-                    associate_files(L"3mf");
-                if (app_config->get("associate_stl") == "true")
-                    associate_files(L"stl");
-                if (app_config->get("associate_step") == "true") {
-                    associate_files(L"step");
-                    associate_files(L"stp");
-                }
-                associate_url(L"orcaslicer");
-            }
-            else {
-                if (app_config->get("associate_gcode") == "true")
-                    associate_files(L"gcode");
-            }
-#endif // _WIN32
+            associate_project_files();
         }
     }
 
-    bool opengl_render_settings_changed = false;
-    for (size_t i = 0; i < previous_opengl_render_settings.size(); ++i)
-        opengl_render_settings_changed |= app_config->get(opengl_render_setting_keys[i]) != previous_opengl_render_settings[i];
-    if (opengl_render_settings_changed && !need_recreate_gui && this->plater_ != nullptr) {
-        this->plater_->set_current_canvas_as_dirty();
-        this->plater_->get_current_canvas3D()->force_set_focus();
-    }
-
-    if (!pending_language.empty()) {
-        const std::string previous_language = app_config->get("language");
-        app_config->set("language", pending_language);
-        if (!load_language(wxString::FromUTF8(pending_language), false)) {
-            app_config->set("language", previous_language);
-            if (this->plater_)
-                this->plater_->get_current_canvas3D()->force_set_focus();
-            return;
-        }
-        // Built-in Speed Dial command titles are copied from the catalog at init and don't follow a
-        // live locale switch; rebuild them in the new language before the GUI (and palette) rebuilds.
-        m_action_registry->relocalize_builtins();
-    }
-
-    if (need_recreate_gui)
-        recreate_GUI(_L("Changing application language"));
+    apply_language_and_redraw(need_recreate_gui, pending_language);
 }
 
 bool GUI_App::has_unsaved_preset_changes() const
@@ -9624,7 +9699,7 @@ void GUI_App::OSXStoreOpenFiles(const wxArrayString &fileNames)
         if (is_gcode_file(into_u8(filename)))
             ++ num_gcodes;
     if (fileNames.size() == num_gcodes) {
-        // Opening PrusaSlicer by drag & dropping a G-Code onto OrcaSlicer icon in Finder,
+        // Opening PrusaSlicer by drag & dropping a G-Code onto CoPrintSlicer icon in Finder,
         // just G-codes were passed. Switch to G-code viewer mode.
         m_app_mode = EAppMode::GCodeViewer;
         unlock_lockfile(get_instance_hash_string() + ".lock", data_dir() + "/cache/");
@@ -9814,9 +9889,9 @@ void GUI_App::open_mall_page_dialog()
     }
 
     if (link_url.find("?") != std::string::npos) {
-        link_url += "&from=orcaslicer";
+        link_url += "&from=coprintslicer";
     } else {
-        link_url += "?from=orcaslicer";
+        link_url += "?from=coprintslicer";
     }
 
     wxLaunchDefaultBrowser(link_url);
@@ -9969,7 +10044,6 @@ wxString GUI_App::current_language_code_safe() const
         { "pt", 	"pt_BR", },
         { "lt", 	"lt_LT", },
         { "vi", 	"vi_VN", },
-        { "th", 	"th_TH", },
 	};
 	wxString language_code = this->current_language_code().BeforeFirst('_');
 	auto it = mapping.find(language_code);
@@ -10361,16 +10435,12 @@ static bool del_win_registry(HKEY hkeyHive, const wchar_t *pszVar, const wchar_t
 void GUI_App::associate_files(std::wstring extend)
 {
 #ifdef WIN32
-    // MSIX: shell integration is declared in the package manifest; registry
-    // writes from a packaged process are virtualized and invisible to the shell.
-    if (is_running_in_msix())
-        return;
     wchar_t app_path[MAX_PATH];
     ::GetModuleFileNameW(nullptr, app_path, sizeof(app_path));
 
     std::wstring prog_path = L"\"" + std::wstring(app_path) + L"\"";
     std::wstring prog_id = L" Orca.Slicer.1";
-    std::wstring prog_desc = L"OrcaSlicer";
+    std::wstring prog_desc = L"CoPrintSlicer";
     std::wstring prog_command = prog_path + L" \"%1\"";
     std::wstring reg_base = L"Software\\Classes";
     std::wstring reg_extension = reg_base + L"\\." + extend;
@@ -10390,14 +10460,12 @@ void GUI_App::associate_files(std::wstring extend)
 void GUI_App::disassociate_files(std::wstring extend)
 {
 #ifdef WIN32
-    if (is_running_in_msix())
-        return;
     wchar_t app_path[MAX_PATH];
     ::GetModuleFileNameW(nullptr, app_path, sizeof(app_path));
 
     std::wstring prog_path = L"\"" + std::wstring(app_path) + L"\"";
     std::wstring prog_id = L" Orca.Slicer.1";
-    std::wstring prog_desc = L"OrcaSlicer";
+    std::wstring prog_desc = L"CoPrintSlicer";
     std::wstring prog_command = prog_path + L" \"%1\"";
     std::wstring reg_base = L"Software\\Classes";
     std::wstring reg_extension = reg_base + L"\\." + extend;
@@ -10429,12 +10497,11 @@ bool GUI_App::check_url_association(std::wstring url_prefix, std::wstring& reg_b
     if (!key_full.Exists()) {
         return false;
     }
-    wxString reg_value = key_full.QueryDefaultValue();
-    reg_bin = reg_value.ToStdWstring();
+    reg_bin = key_full.QueryDefaultValue().ToStdWstring();
 
     boost::filesystem::path binary_path(boost::filesystem::canonical(boost::dll::program_location()));
-    wxString key_string = "\"" + from_path(binary_path) + "\" \"%1\"";
-    return key_string == reg_value;
+    std::wstring key_string = L"\"" + binary_path.wstring() + L"\" \"%1\"";
+    return key_string == reg_bin;
 #else
     return false;
 #endif // WIN32
@@ -10443,13 +10510,13 @@ bool GUI_App::check_url_association(std::wstring url_prefix, std::wstring& reg_b
 void GUI_App::associate_url(std::wstring url_prefix)
 {
 #ifdef WIN32
-    if (is_running_in_msix())
-        return;
     boost::filesystem::path binary_path(boost::filesystem::canonical(boost::dll::program_location()));
-    wxString wbinary = from_path(binary_path);
-    BOOST_LOG_TRIVIAL(info) << "Downloader registration: Path of binary: " << wbinary.ToUTF8().data();
+    // the path to binary needs to be correctly saved in string with respect to localized characters
+    wxString wbinary = wxString::FromUTF8(binary_path.string());
+    std::string binary_string = (boost::format("%1%") % wbinary).str();
+    BOOST_LOG_TRIVIAL(info) << "Downloader registration: Path of binary: " << binary_string;
 
-    wxString key_string = "\"" + wbinary + "\" \"%1\"";
+    std::string key_string = "\"" + binary_string + "\" \"%1\"";
 
     wxRegKey key_first(wxRegKey::HKCU, L"Software\\Classes\\" + url_prefix);
     wxRegKey key_full(wxRegKey::HKCU, L"Software\\Classes\\" + url_prefix + L"\\shell\\open\\command");

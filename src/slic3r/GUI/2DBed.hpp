@@ -32,6 +32,10 @@ public:
 
     static int calculate_grid_step(const BoundingBox& bb, const double& scale);
 
+    // Quadro's sheet corners are fillets. The printable rectangle is sharp, so the
+    // grid contour drawn from it sticks out of the plate as a square at each corner.
+    static ExPolygon polygon_for_grid(const ExPolygon& poly);
+
     static std::vector<Polylines> generate_grid(const ExPolygon& poly, const BoundingBox& pp_bbox, const Vec2d& origin, const double& step, const double& scale);
 
     void repaint(const std::vector<Vec2d>& shape);

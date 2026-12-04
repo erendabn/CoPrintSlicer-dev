@@ -1754,7 +1754,7 @@ bool GLCanvas3D::init()
         return false;
 
     // init dark mode status
-    on_change_color_mode(wxGetApp().app_config->get("dark_color_mode") == "1", false);
+    on_change_color_mode(wxGetApp().dark_mode(), false);
 
     m_show_world_axes = wxGetApp().app_config->get("show_axes") == "true";
     
@@ -2889,6 +2889,8 @@ void GLCanvas3D::_render_scene(const Camera& camera, const Size& cnv_size)
         // so there the plate list is the only bed reference in the scene.
         if (show_bed || _is_below_plate_view_active()) //BBS: add outline logic
             _render_platelist(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), only_current, only_body, hover_id, true, show_grid);
+        if (show_bed)
+            _render_bed_svg_overlay(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward());
         if (m_design_canvas && show_bed)
             // Design tab: replace the plate's corner-origin grid with the origin-centred CAD grid.
             _render_cad_grid(camera.get_view_matrix(), camera.get_projection_matrix());
@@ -2925,6 +2927,7 @@ void GLCanvas3D::_render_scene(const Camera& camera, const Size& cnv_size)
         _render_bed(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), m_show_world_axes);
         m_frame_profiler.mark("bed");
         _render_platelist(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), only_current, true, hover_id);
+        _render_bed_svg_overlay(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward());
         m_frame_profiler.mark("plates");
         // Realistic view: the print casts a shadow onto the plate here as it does in View3D.
         _render_shadows(camera.get_view_matrix(), camera.get_projection_matrix());
@@ -5679,6 +5682,8 @@ void GLCanvas3D::on_paint(wxPaintEvent& evt)
 }
 
 void GLCanvas3D::force_set_focus() {
+    if (m_canvas == nullptr || !m_canvas->IsShownOnScreen())
+        return;
     m_canvas->SetFocus();
 };
 
@@ -9069,6 +9074,11 @@ void GLCanvas3D::_render_bed(const Transform3d& view_matrix, const Transform3d& 
         m_bed.set_axes_mode(m_main_toolbar.is_enabled() && !_hides_inactive_plates());
     }
     m_bed.render(*this, view_matrix, projection_matrix, bottom, scale_factor, show_axes);
+}
+
+void GLCanvas3D::_render_bed_svg_overlay(const Transform3d& /*view_matrix*/, const Transform3d& /*projection_matrix*/, bool bottom)
+{
+    m_bed.render_svg_overlay(*this, bottom);
 }
 
 bool GLCanvas3D::_is_below_plate_view_active() const

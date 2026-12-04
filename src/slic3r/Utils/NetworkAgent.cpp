@@ -18,6 +18,7 @@
 #include "ICameraSignalingChannel.hpp"
 #include "IPrinterAgent.hpp"
 #include "BBLNetworkPlugin.hpp"
+#include "OrcaCloudServiceAgent.hpp"
 #include "bambu_networking.hpp"
 
 namespace Slic3r {
@@ -241,6 +242,8 @@ int NetworkAgent::set_country_code(std::string country_code)
     });
 }
 
+bool NetworkAgent::use_legacy_network = false;
+
 int NetworkAgent::start()
 {
     return invoke_on_all_cloud_agents(m_cloud_agents, [](ICloudServiceAgent& cloud_agent) { return cloud_agent.start(); });
@@ -252,10 +255,56 @@ int NetworkAgent::set_on_server_connected_fn(AppOnServerConnectedFn fn)
                                       [fn](ICloudServiceAgent& cloud_agent) { return cloud_agent.set_on_server_connected_fn(fn); });
 }
 
+int NetworkAgent::set_on_server_connected_fn(std::nullptr_t)
+{
+    return set_on_server_connected_fn(AppOnServerConnectedFn{});
+}
+
 int NetworkAgent::set_on_http_error_fn(AppOnHttpErrorFn fn)
 {
     return invoke_on_all_cloud_agents(m_cloud_agents,
                                       [fn](ICloudServiceAgent& cloud_agent) { return cloud_agent.set_on_http_error_fn(fn); });
+}
+
+int NetworkAgent::set_on_http_error_fn(OnHttpErrorFn fn)
+{
+    return set_on_http_error_fn(AppOnHttpErrorFn([fn](CloudEvent, unsigned http_code, std::string body) {
+        if (fn)
+            fn(http_code, std::move(body));
+    }));
+}
+
+int NetworkAgent::set_on_http_error_fn(std::nullptr_t)
+{
+    return set_on_http_error_fn(AppOnHttpErrorFn{});
+}
+
+int NetworkAgent::set_on_user_login_fn(OnUserLoginFn fn)
+{
+    int result = -1;
+    for (const auto& pair : m_cloud_agents) {
+        auto* orca = dynamic_cast<OrcaCloudServiceAgent*>(pair.second.get());
+        if (orca == nullptr)
+            continue;
+        const int ret = orca->set_on_user_login_fn(fn);
+        if (result < 0 || ret != 0)
+            result = ret;
+    }
+    return result;
+}
+
+int NetworkAgent::set_extra_http_header(std::map<std::string, std::string> headers)
+{
+    int result = -1;
+    for (const auto& pair : m_cloud_agents) {
+        auto* orca = dynamic_cast<OrcaCloudServiceAgent*>(pair.second.get());
+        if (orca == nullptr)
+            continue;
+        const int ret = orca->set_extra_http_header(headers);
+        if (result < 0 || ret != 0)
+            result = ret;
+    }
+    return result;
 }
 
 int NetworkAgent::set_get_country_code_fn(GetCountryCodeFn fn)

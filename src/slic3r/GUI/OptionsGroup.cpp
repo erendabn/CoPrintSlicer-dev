@@ -47,10 +47,24 @@ namespace Slic3r { namespace GUI {
 // BBS: new layout
 constexpr int titleWidth = 20;
 
-const t_field& OptionsGroup::build_field(const Option& opt) { return build_field(opt.opt_id, opt.opt); }
-const t_field& OptionsGroup::build_field(const t_config_option_key& id)
+// PhysicalPrinterDialog shows printer_agent as a fake enum, but the option is a string.
+// Never call getInt() on a mismatched ConfigOption — it throws and takes the dialog (and app) down.
+static int enum_int_from_config(const DynamicPrintConfig &config, const std::string &opt_key)
 {
-    const ConfigOptionDef& opt = m_options.at(id).opt;
+    const ConfigOption *opt = config.option(opt_key);
+    if (opt == nullptr)
+        return 0;
+    const ConfigOptionType type = opt->type();
+    if (type == coEnum || type == coInt || type == coEnums)
+        return opt->getInt();
+    return 0;
+}
+
+const t_field& OptionsGroup::build_field(const Option& opt) {
+    return build_field(opt.opt_id, opt.opt);
+}
+const t_field& OptionsGroup::build_field(const t_config_option_key& id) {
+	const ConfigOptionDef& opt = m_options.at(id).opt;
     return build_field(id, opt);
 }
 
@@ -880,16 +894,23 @@ void ConfigOptionsGroup::on_kill_focus(const std::string& opt_key)
 
 void ConfigOptionsGroup::reload_config()
 {
-    for (auto& kvp : m_opt_map) {
-        // Name of the option field (name of the configuration key, possibly suffixed with '#' and the index of a scalar inside a vector.
-        const std::string& opt_id = kvp.first;
-        // option key (may be scalar or vector)
-        const std::string& opt_key = kvp.second.first;
-        // index in the vector option, zero for scalars
-        int opt_index                 = kvp.second.second;
-        const ConfigOptionDef& option = m_options.at(opt_id).opt;
-        this->set_value(opt_id, config_value(opt_key, opt_index, option.gui_flags == "serialized"));
-    }
+	reload_config_except({});
+}
+
+void ConfigOptionsGroup::reload_config_except(const std::string& skip_opt_id)
+{
+	for (auto &kvp : m_opt_map) {
+		// Name of the option field (name of the configuration key, possibly suffixed with '#' and the index of a scalar inside a vector.
+		const std::string &opt_id    = kvp.first;
+		if (!skip_opt_id.empty() && opt_id == skip_opt_id)
+			continue;
+		// option key (may be scalar or vector)
+		const std::string &opt_key   = kvp.second.first;
+		// index in the vector option, zero for scalars
+        int 			   opt_index = kvp.second.second;
+		const ConfigOptionDef &option = m_options.at(opt_id).opt;
+		this->set_value(opt_id, config_value(opt_key, opt_index, option.gui_flags == "serialized"));
+	}
 }
 
 void ConfigOptionsGroup::Hide() { Show(false); }
@@ -1200,7 +1221,7 @@ boost::any ConfigOptionsGroup::get_config_value(const DynamicPrintConfig& config
             ret                       = global_cfg.option("curr_bed_type")->getInt();
             break;
         }
-        ret = config.option(opt_key)->getInt();
+        ret = enum_int_from_config(config, opt_key);
         break;
     // BBS
     case coEnums: ret = config.opt_int(opt_key, idx); break;
@@ -1309,13 +1330,27 @@ boost::any ConfigOptionsGroup::get_config_value2(const DynamicPrintConfig& confi
         } else
             ret = config.opt_string(opt_key, static_cast<unsigned int>(idx));
         break;
-    case coBool: ret = config.opt_bool(opt_key); break;
-    case coBools: ret = static_cast<unsigned char>(config.opt_bool(opt_key, idx)); break;
-    case coInt: ret = config.opt_int(opt_key); break;
-    case coInts: ret = config.opt_int(opt_key, idx); break;
-    case coEnum: ret = config.option(opt_key)->getInt(); break;
-    case coEnums: ret = config.opt_int(opt_key, idx); break;
-    case coPoint: ret = config.option<ConfigOptionPoint>(opt_key)->value; break;
+    case coBool:
+        ret = config.opt_bool(opt_key);
+        break;
+    case coBools:
+        ret = static_cast<unsigned char>(config.opt_bool(opt_key, idx));
+        break;
+    case coInt:
+        ret = config.opt_int(opt_key);
+        break;
+    case coInts:
+        ret = config.opt_int(opt_key, idx);
+        break;
+    case coEnum:
+        ret = enum_int_from_config(config, opt_key);
+        break;
+    case coEnums:
+        ret = config.opt_int(opt_key, idx);
+        break;
+    case coPoint:
+        ret = config.option<ConfigOptionPoint>(opt_key)->value;
+        break;
     case coPoints:
         if (opt_key == "printable_area")
             ret = get_thumbnails_string(config.option<ConfigOptionPoints>(opt_key)->values);
@@ -1413,7 +1448,7 @@ wxString OptionsGroup::get_url(const std::string& path_end)
         str = str.Left(pos) + anchor;
     }
     // Orca: point to sf wiki for seam parameters
-    return wxString::Format(L"https://www.orcaslicer.com/wiki/%s", from_u8(path_end));
+    return wxString::Format(L"https://wiki.coprint3d.com/en/CoPrintSlicer/%s", from_u8(path_end));
 }
 
 bool OptionsGroup::launch_browser(const std::string& path_end) { return wxLaunchDefaultBrowser(OptionsGroup::get_url(path_end)); }

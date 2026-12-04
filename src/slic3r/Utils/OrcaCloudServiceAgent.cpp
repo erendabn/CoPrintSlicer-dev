@@ -36,6 +36,9 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include "slic3r/Utils/InstanceID.hpp"
+
+using json = nlohmann::json;
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -60,7 +63,6 @@
 #include <wx/filefn.h>
 #include <wx/secretstore.h>
 #include <wx/stdpaths.h>
-#include <wx/app.h>
 #include <wx/utils.h>
 
 #include "slic3r/plugin/PluginDescriptor.hpp"
@@ -78,10 +80,10 @@
 #endif
 
 #if defined(__APPLE__)
-#include <uuid/uuid.h>
+#include <sys/sysctl.h>
 #endif
 
-using json = nlohmann::json;
+namespace pt = boost::property_tree;
 
 namespace Slic3r {
 
@@ -121,7 +123,7 @@ constexpr const char* CONFIG_ORCA_AUTH_URL  = "orca_auth_url";
 constexpr const char* CONFIG_ORCA_CLOUD_URL = "orca_cloud_url";
 constexpr const char* CONFIG_ORCA_PUB_KEY   = "orca_pub_key";
 
-constexpr const char* SECRET_STORE_SERVICE = "OrcaSlicer/Auth";
+constexpr const char* SECRET_STORE_SERVICE = "CoPrintSlicer/Auth";
 constexpr const char* SECRET_STORE_USER    = "orca_refresh_token";
 constexpr std::chrono::seconds TOKEN_REFRESH_SKEW{900}; // 15 minutes
 
@@ -181,10 +183,20 @@ private:
 // Return a JSON field only when it is present as a string. Missing or non-string values normalize to empty.
 std::string get_json_string_field(const json& j, const std::string& key)
 {
-    if (j.contains(key) && j[key].is_string()) {
+    if (j.contains(key) && j[key].is_string())
         return j[key].get<std::string>();
-    }
     return "";
+}
+
+// Stable id for a CoPrint profile name. Empty names produce no id.
+std::string generate_uuid(const std::string& name = "")
+{
+    if (name.empty())
+        return "";
+    static const boost::uuids::uuid orca_namespace =
+        boost::uuids::string_generator()("f47ac10b-58cc-4372-a567-0e02b2c3d479");
+    boost::uuids::name_generator_sha1 gen(orca_namespace);
+    return boost::uuids::to_string(gen(name));
 }
 
 long long get_json_int64_field(const json& j, const std::string& key)
@@ -287,11 +299,13 @@ std::string sha256_base64url(const std::string& input)
     return base64url_encode(hash_vec);
 }
 
-std::string os_machine_id()
+std::string machine_identifier()
 {
-    // Orca: OS-level identifiers that live outside data_dir, so a copied data_dir
-    // on another machine yields a different key and the stored refresh
-    // token silently fails to decrypt (forcing a normal sign-in).
+    if (auto* cfg = Slic3r::GUI::wxGetApp().app_config) {
+        const auto iid = Slic3r::instance_id::ensure(*cfg);
+        if (!iid.empty()) return iid;
+    }
+
 #if defined(__linux__)
     std::ifstream f("/etc/machine-id");
     std::string id;
@@ -301,47 +315,19 @@ std::string os_machine_id()
     if (!id.empty())
         return id;
 #elif defined(_WIN32)
-    // HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid is a per-install
-    // identifier that isn't copied along with the user's data_dir.
-    HKEY hkey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", 0, KEY_READ | KEY_WOW64_64KEY, &hkey) == ERROR_SUCCESS) {
-        wchar_t buffer[128] = {0};
-        DWORD buffer_bytes  = sizeof(buffer);
-        DWORD type          = 0;
-        LONG status         = RegQueryValueExW(hkey, L"MachineGuid", nullptr, &type, reinterpret_cast<LPBYTE>(buffer), &buffer_bytes);
-        RegCloseKey(hkey);
-        if (status == ERROR_SUCCESS && type == REG_SZ && buffer_bytes > sizeof(wchar_t)) {
-            const size_t wlen = (buffer_bytes / sizeof(wchar_t)) - 1; // strip trailing NUL
-            return wxString(buffer, wlen).ToStdString();
-        }
+    char buffer[MAX_COMPUTERNAME_LENGTH + 1] = {0};
+    DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+    if (GetComputerNameA(buffer, &size)) {
+        return std::string(buffer, size);
     }
 #elif defined(__APPLE__)
-    // gethostuuid() returns the hardware-tied host UUID (same value as
-    // "Hardware UUID" in System Information). It persists across OS
-    // reinstalls and kernel updates. Do NOT use sysctl kern.uuid — that
-    // is the running kernel image's build UUID (from kernel_uuid_string
-    // in XNU), which rotates on every macOS/kernel update and would
-    // sign users out on every OS update.
-    uuid_t host_id;
-    struct timespec wait = {0, 0};
-    if (gethostuuid(host_id, &wait) == 0) {
-        uuid_string_t str;
-        uuid_unparse(host_id, str);
-        return std::string(str);
+    char uuid_str[128] = {0};
+    size_t len = sizeof(uuid_str);
+    if (sysctlbyname("kern.uuid", uuid_str, &len, nullptr, 0) == 0 && len > 0) {
+        return std::string(uuid_str, len - 1);
     }
 #endif
-
-    // Last resort: OS hostname.
-    return wxGetHostName().ToStdString();
-}
-
-std::string get_encryption_key()
-{
-    // Bind the encryption key to both the machine and the OS user. A data_dir
-    // copied to another machine changes the machine half; a data_dir shared
-    // between OS users on the same machine changes the user half. Either
-    // difference makes the stored token fail to decrypt and forces a sign-in.
-    return os_machine_id() + ":" + wxGetUserId().ToStdString();
+    return wxGetUserId().ToStdString() + "@" + wxGetHostName().ToStdString();
 }
 
 std::vector<unsigned char> sha256_bytes(const std::string& input)
@@ -535,7 +521,6 @@ OrcaCloudServiceAgent::OrcaCloudServiceAgent(std::string log_dir)
     : log_dir(std::move(log_dir))
     , api_base_url(ORCA_DEFAULT_API_URL)
     , auth_base_url(ORCA_DEFAULT_AUTH_URL)
-    , cloud_base_url(ORCA_DEFAULT_CLOUD_URL)
 {
     auth_headers["apikey"]    = ORCA_DEFAULT_PUB_KEY;
     pkce_bundle.loopback_port = choose_loopback_port();
@@ -554,14 +539,9 @@ OrcaCloudServiceAgent::~OrcaCloudServiceAgent()
 
 std::string OrcaCloudServiceAgent::generate_uuid_for_setting_id(const std::string& name, const std::string& user_id)
 {
-    if (name.empty()) {
+    if (name.empty())
         return "";
-    }
 
-    // Mix user_id into the hashed input so two different users generating a setting_id
-    // for an identically-named preset get distinct UUIDs. Without this, the cloud's ID
-    // space collides across accounts and the second user's create gets HTTP 409 with
-    // server_profile=null on every sync (the foreign owner's record is not exposed).
     static const boost::uuids::uuid orca_namespace =
         boost::uuids::string_generator()("f47ac10b-58cc-4372-a567-0e02b2c3d479");
 
@@ -588,11 +568,6 @@ void OrcaCloudServiceAgent::configure_urls(AppConfig* app_config)
         auth_base_url = auth_url;
     }
 
-    std::string cloud_url = app_config->get(CONFIG_ORCA_CLOUD_URL);
-    if (!cloud_url.empty()) {
-        cloud_base_url = cloud_url;
-    }
-
     std::string pub_key = app_config->get(CONFIG_ORCA_PUB_KEY);
     if (!pub_key.empty()) {
         auth_headers["apikey"] = pub_key;
@@ -603,9 +578,10 @@ void OrcaCloudServiceAgent::set_api_base_url(const std::string& url) { api_base_
 
 void OrcaCloudServiceAgent::set_auth_base_url(const std::string& url) { auth_base_url = url; }
 
-void OrcaCloudServiceAgent::set_cloud_base_url(const std::string& url) { cloud_base_url = url; }
-
-void OrcaCloudServiceAgent::set_use_encrypted_token_file(bool use) { m_use_encrypted_token_file = use; }
+void OrcaCloudServiceAgent::set_use_encrypted_token_file(bool use)
+{
+    m_use_encrypted_token_file = use;
+}
 
 bool OrcaCloudServiceAgent::get_use_encrypted_token_file() const { return m_use_encrypted_token_file; }
 
@@ -638,71 +614,14 @@ int OrcaCloudServiceAgent::set_country_code(std::string code)
     return BAMBU_NETWORK_SUCCESS;
 }
 
-/// Decode a saved user session or a refresh token.
-///
-/// Returns `false` if invalid input, and a re-authentication is required.
-///
-/// If returns `true`, `out_refresh_token` will contain the user refresh token, and `out_session` can be one of two scenarios:
-/// - if `out_session.logged_in` is `true`, then `out_session.refresh_token` and `out_session.user_id` are guaranteed to be present,
-///   and a refresh is not necessarily required until you need to make any network call
-/// - otherwise if `out_session.logged_in` is `false`, you should do a refresh immediately to get the user information before proceed,
-///   otherwise user will be logged out
-static bool parse_stored_secret(const std::string& secret, std::string& out_refresh_token, OrcaCloudServiceAgent::SessionInfo& out_session)
-{
-    out_refresh_token.clear();
-    out_session = OrcaCloudServiceAgent::SessionInfo{};
-
-    try {
-        // Valid secret should be a json object, otherwise it's a plain refresh token
-        const json secret_json = json::parse(secret, nullptr, false);
-        if (secret_json.type() != json::value_t::object) {
-            out_refresh_token = secret;
-            return true;
-        }
-
-        OrcaCloudServiceAgent::SessionInfo user_session{};
-        user_session.refresh_token = get_json_string_field(secret_json, "refresh_token");
-        user_session.user_id       = get_json_string_field(secret_json, "user_id");
-        user_session.user_name     = get_json_string_field(secret_json, "username");
-        user_session.user_nickname = get_json_string_field(secret_json, "nickname");
-        user_session.logged_in     = true;
-        // User session, must at least contains refresh token and user id
-        if (user_session.refresh_token.empty() || user_session.user_id.empty()) {
-            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: secret does not contain valid user session, force re-authentication";
-            return false;
-        }
-
-        out_refresh_token = user_session.refresh_token;
-        out_session       = std::move(user_session);
-        return true;
-    } catch (const std::exception&) {
-        BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: parse_stored_secret exception, force re-authentication";
-        return false;
-    }
-}
-
 int OrcaCloudServiceAgent::start()
 {
     regenerate_pkce();
 
     // Attempt silent sign-in from stored refresh token
-    std::string stored_secret;
-    if (load_user_secret(stored_secret) && !stored_secret.empty()) {
-        // Backward compatibility: if secret it a json, then read it as use session,
-        // which allows us to refresh it in a background thread to speed up the app startup;
-        // otherwise it's a plain refresh token, then we force a sync refresh
-        std::string refresh_token;
-        SessionInfo stored_session;
-        if (parse_stored_secret(stored_secret, refresh_token, stored_session)) {
-            if (stored_session.logged_in) {
-                // We have a previously saved user session, use it. Skip re-persisting: the secret was
-                // just loaded from disk, so writing the identical bytes back is wasted startup I/O.
-                set_user_session(stored_session.access_token, stored_session.user_id, stored_session.user_name,
-                                 stored_session.user_nickname, stored_session.user_avatar, stored_session.refresh_token,
-                                 /*persist=*/false);
-            }
-            refresh_now(refresh_token, "refresh token", stored_session.logged_in);
-        }
+    std::string stored_refresh;
+    if (load_refresh_token(stored_refresh) && !stored_refresh.empty()) {
+        refresh_now(stored_refresh, "refresh token", false);
     }
 
     return BAMBU_NETWORK_SUCCESS;
@@ -714,37 +633,80 @@ int OrcaCloudServiceAgent::start()
 
 bool OrcaCloudServiceAgent::exchange_auth_code(const std::string& auth_code, const std::string& state, std::string& session_payload)
 {
+    // Validate PKCE state
     const auto expected_state = pkce_bundle.state;
-    if (expected_state.empty()) {
-        BOOST_LOG_TRIVIAL(warning) << "[auth] event=code_exchange result=failure reason=no_expected_state";
-        return false;
-    }
-    if (state != expected_state) {
+    if (!expected_state.empty() && state != expected_state) {
         BOOST_LOG_TRIVIAL(warning) << "[auth] event=code_exchange result=failure reason=state_mismatch";
         return false;
     }
 
+    std::string url = auth_base_url + auth_constants::TOKEN_PATH;
+
+    std::string redirect_uri;
     std::string code_verifier;
+    std::map<std::string, std::string> headers_copy;
+    {
+        std::lock_guard<std::mutex> lock(headers_mutex);
+        headers_copy = extra_headers;
+    }
     {
         std::lock_guard<std::recursive_mutex> lock(state_mutex);
+        redirect_uri = pkce_bundle.redirect;
         code_verifier = pkce_bundle.verifier;
+        for (const auto& pair : auth_headers) {
+            headers_copy[pair.first] = pair.second;
+        }
     }
 
-    // Exchange the Supabase PKCE code with the token endpoint.
-    // With redirect_to, GoTrue handles Google OAuth internally and redirects to localhost
-    // with a Supabase-generated auth_code (not a raw Google code). The grant_type goes
-    // in the URL query string (same pattern as the refresh_token flow).
-    const std::string token_url = auth_base_url + auth_constants::TOKEN_PATH + "?grant_type=pkce";
-    json body_j;
-    body_j["auth_code"]     = auth_code;
-    body_j["code_verifier"] = code_verifier;
+    bool has_apikey = false;
+    for (const auto& pair : headers_copy) {
+        if (pair.first == "apikey") {
+            has_apikey = true;
+            break;
+        }
+    }
+    if (!has_apikey) {
+        BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: exchange_auth_code - apikey header MISSING! Token request may fail.";
+    }
 
     std::string response;
     unsigned int http_code = 0;
-    const bool success     = http_post_token(body_j.dump(), &response, &http_code, token_url);
+    bool success = false;
+
+    try {
+        auto http = Http::post(url);
+
+        for (const auto& pair : headers_copy) {
+            http.header(pair.first, pair.second);
+        }
+
+        http.remove_header("Authorization");
+        http.remove_header("Content-Type");
+        http.form_add("grant_type", "authorization_code");
+        http.form_add("code", auth_code);
+        http.form_add("redirect_uri", redirect_uri);
+        http.form_add("code_verifier", code_verifier);
+
+        http.on_complete([&](std::string body, unsigned resp_status) {
+                success = true;
+                http_code = resp_status;
+                response = body;
+            })
+            .on_error([&](std::string body, std::string error, unsigned resp_status) {
+                success = false;
+                http_code = resp_status;
+                response = body;
+                BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: HTTP error - " << error;
+            })
+            .timeout_max(30)
+            .perform_sync();
+
+    } catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: exchange_auth_code exception - " << e.what();
+    }
 
     if (!success || http_code >= 400) {
-        BOOST_LOG_TRIVIAL(error) << "[auth] event=code_exchange result=failure http_code=" << http_code << " body=" << response;
+        BOOST_LOG_TRIVIAL(error) << "[auth] event=code_exchange result=failure http_code=" << http_code;
         return false;
     }
 
@@ -756,75 +718,139 @@ bool OrcaCloudServiceAgent::exchange_auth_code(const std::string& auth_code, con
 int OrcaCloudServiceAgent::change_user(std::string user_info)
 {
     try {
-        auto tree = json::parse(user_info);
+        std::stringstream ss(user_info);
+        pt::ptree tree;
+        pt::read_json(ss, tree);
 
-        auto safe_str = [](const json& j, const std::string& key) -> std::string {
-            if (j.contains(key) && j[key].is_string())
-                return j[key].get<std::string>();
-            return "";
+        auto read_str = [](const pt::ptree& node, const std::string& path) {
+            return node.get<std::string>(path, "");
         };
 
         // Check if this is a WebView login message (PKCE flow completion)
-        std::string command = safe_str(tree, "command");
+        std::string command = tree.get<std::string>("command", "");
         if (command == "user_login") {
-            if (!tree.contains("data") || !tree["data"].is_object()) {
+
+            auto data_opt = tree.get_child_optional("data");
+            if (!data_opt) {
                 BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: WebView login payload missing data field";
+                invoke_user_login_callback(0, false);
                 return BAMBU_NETWORK_ERR_INVALID_HANDLE;
             }
-            const auto& data  = tree["data"];
-            std::string state = safe_str(data, "state");
+
+            pt::ptree data = *data_opt;
+            std::string state = read_str(data, "state");
 
             // Check for auth code (PKCE authorization code flow)
-            std::string auth_code = safe_str(data, "code");
+            std::string auth_code = read_str(data, "code");
             if (!auth_code.empty()) {
                 std::string session_payload;
                 if (!exchange_auth_code(auth_code, state, session_payload)) {
+                    invoke_user_login_callback(0, false);
                     return BAMBU_NETWORK_ERR_INVALID_HANDLE;
                 }
                 // Recursively process the session payload (contains access_token, user, etc.)
                 return change_user(session_payload);
             }
 
+            // Direct token flow (tokens already obtained by WebView)
+            std::string token = read_str(data, "token");
+            std::string user_id = read_str(data, "user_id");
+            std::string username = read_str(data, "username");
+            std::string name = read_str(data, "name");
+            std::string nickname = read_str(data, "nickname");
+            std::string avatar = read_str(data, "avatar");
+            std::string refresh_token = read_str(data, "refresh_token");
+
             // Validate PKCE state
             const auto expected_state = pkce_bundle.state;
             if (!expected_state.empty() && state != expected_state) {
                 BOOST_LOG_TRIVIAL(warning) << "[auth] event=login result=failure reason=state_mismatch";
+                invoke_user_login_callback(0, false);
                 return BAMBU_NETWORK_ERR_INVALID_HANDLE;
             }
 
-            // Direct token flow (tokens already obtained by WebView)
-            bool success = set_user_session(data);
-            BOOST_LOG_TRIVIAL(info) << "[auth] event=login result=" << (success ? "success" : "failure") << " source=webview";
+            if (token.empty() || user_id.empty()) {
+                BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: WebView login - token or user_id empty";
+                invoke_user_login_callback(0, false);
+                return BAMBU_NETWORK_ERR_INVALID_HANDLE;
+            }
+
+            bool success = set_user_session(token, user_id, username, name, nickname, avatar, refresh_token);
+            if (success) {
+                invoke_user_login_callback(1, true);
+                if (on_login_complete_handler) {
+                    on_login_complete_handler(true, user_id);
+                }
+            } else {
+                invoke_user_login_callback(0, false);
+            }
+            BOOST_LOG_TRIVIAL(info) << "[auth] event=login result=" << (success ? "success" : "failure")
+                                    << " source=webview user_id=" << user_id;
             return success ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_INVALID_HANDLE;
         }
 
         // Orca cloud session payload (default flow)
-        const json* session_node = nullptr;
-        if (tree.contains("data") && tree["data"].is_object()) {
-            const auto& data = tree["data"];
-            if (data.contains("session") && data["session"].is_object()) {
-                session_node = &data["session"];
-            } else if (data.contains("access_token") || data.contains("token")) {
-                session_node = &data;
+        const pt::ptree* session_node = nullptr;
+        auto data_opt = tree.get_child_optional("data");
+        if (data_opt) {
+            if (data_opt->get_child_optional("session")) {
+                session_node = &data_opt->get_child("session");
+            } else if (data_opt->get_optional<std::string>("access_token") ||
+                       data_opt->get_optional<std::string>("token")) {
+                session_node = &*data_opt;
             }
         }
         if (!session_node) {
-            if (tree.contains("session") && tree["session"].is_object()) {
-                session_node = &tree["session"];
-            } else if (tree.contains("access_token") || tree.contains("token")) {
+            if (tree.get_child_optional("session")) {
+                session_node = &tree.get_child("session");
+            } else if (tree.get_optional<std::string>("access_token") ||
+                       tree.get_optional<std::string>("token")) {
                 session_node = &tree;
             }
         }
 
         if (session_node) {
-            return set_user_session(*session_node) ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_INVALID_HANDLE;
+            std::string access_token = read_str(*session_node, "access_token");
+            if (access_token.empty()) {
+                access_token = read_str(*session_node, "token");
+            }
+            std::string refresh_token = read_str(*session_node, "refresh_token");
+            std::string user_id = read_str(*session_node, "user.id");
+            std::string email = read_str(*session_node, "user.email");
+            std::string full_name = read_str(*session_node, "user.user_metadata.full_name");
+            std::string preferred_username = read_str(*session_node, "user.user_metadata.preferred_username");
+            std::string avatar = read_str(*session_node, "user.user_metadata.avatar_url");
+            std::string username = !preferred_username.empty() ? preferred_username : email;
+            std::string name = !full_name.empty() ? full_name : (!preferred_username.empty() ? preferred_username : email);
+            std::string nickname = !preferred_username.empty() ? preferred_username : username;
+            if (nickname.empty()) nickname = name;
+            if (nickname.empty()) nickname = email;
+
+            if (access_token.empty() || user_id.empty()) {
+                BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: Orca cloud login payload missing access_token or user.id";
+                invoke_user_login_callback(0, false);
+                return BAMBU_NETWORK_ERR_INVALID_HANDLE;
+            }
+
+            bool success = set_user_session(access_token, user_id, username, name, nickname, avatar, refresh_token);
+            if (success) {
+                invoke_user_login_callback(1, true);
+                if (on_login_complete_handler) {
+                    on_login_complete_handler(true, user_id);
+                }
+            } else {
+                invoke_user_login_callback(0, false);
+            }
+            return success ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_INVALID_HANDLE;
         }
 
         BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: Username/password login is disabled. Use the Orca cloud PKCE flow.";
+        invoke_user_login_callback(0, false);
         return BAMBU_NETWORK_ERR_INVALID_HANDLE;
 
     } catch (const std::exception& e) {
         BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: change_user exception - " << e.what();
+        invoke_user_login_callback(0, false);
         return BAMBU_NETWORK_ERR_INVALID_RESULT;
     }
 }
@@ -850,14 +876,18 @@ int OrcaCloudServiceAgent::user_logout(bool request)
         if (!token.empty()) {
             std::string response;
             unsigned int http_code = 0;
-            json logout_req        = json::object();
+            pt::ptree logout_req;
             if (!refresh_copy.empty()) {
-                logout_req["refresh_token"] = refresh_copy;
+                logout_req.put("refresh_token", refresh_copy);
+            }
+            std::stringstream body_ss;
+            if (!logout_req.empty()) {
+                pt::write_json(body_ss, logout_req);
+            } else {
+                body_ss << "{}";
             }
 
-            int result = http_post_auth(auth_constants::LOGOUT_PATH, logout_req.dump(), &response, &http_code) ?
-                             BAMBU_NETWORK_SUCCESS :
-                             BAMBU_NETWORK_ERR_INVALID_HANDLE;
+            int result = http_post_auth(auth_constants::LOGOUT_PATH, body_ss.str(), &response, &http_code) ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_INVALID_HANDLE;
             if (result != BAMBU_NETWORK_SUCCESS || http_code >= 400) {
                 BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: Orca cloud logout request failed - http_code=" << http_code;
             }
@@ -920,49 +950,64 @@ std::string OrcaCloudServiceAgent::build_login_cmd()
     regenerate_pkce();
     const auto bundle = pkce();
 
-    json tree;
-    tree["action"]      = "login_config";
-    tree["backend_url"] = auth_base_url;
+    pt::ptree tree;
+    tree.put("action", "login_config");
+    tree.put("backend_url", auth_base_url);
 
     // Include API key for direct Supabase calls from JavaScript
     {
         std::lock_guard<std::recursive_mutex> lock(state_mutex);
         auto it = auth_headers.find("apikey");
         if (it != auth_headers.end()) {
-            tree["apikey"] = it->second;
+            tree.put("apikey", it->second);
         }
     }
 
-    tree["pkce"]["code_challenge"]        = bundle.challenge;
-    tree["pkce"]["code_challenge_method"] = "S256";
-    tree["pkce"]["state"]                 = bundle.state;
-    tree["pkce"]["redirect_uri"]          = bundle.redirect;
-    tree["pkce"]["code_verifier"]         = bundle.verifier;
-    tree["pkce"]["loopback_port"]         = bundle.loopback_port;
+    pt::ptree pkce_node;
+    pkce_node.put("code_challenge", bundle.challenge);
+    pkce_node.put("code_challenge_method", "S256");
+    pkce_node.put("state", bundle.state);
+    pkce_node.put("redirect_uri", bundle.redirect);
+    pkce_node.put("code_verifier", bundle.verifier);
+    pkce_node.put("loopback_port", bundle.loopback_port);
+    tree.add_child("pkce", pkce_node);
 
-    return tree.dump();
+    std::stringstream ss;
+    pt::write_json(ss, tree, false);
+    return ss.str();
 }
 
-std::string OrcaCloudServiceAgent::build_logout_cmd() { return json{{"command", "orca_useroffline"}}.dump(); }
+std::string OrcaCloudServiceAgent::build_logout_cmd()
+{
+    pt::ptree tree;
+    tree.put("action", "logout");
+    tree.put("provider", "orca");
+
+    std::stringstream ss;
+    pt::write_json(ss, tree);
+    return ss.str();
+}
 
 std::string OrcaCloudServiceAgent::build_login_info()
 {
-    json tree;
+    pt::ptree tree;
     {
         std::lock_guard<std::mutex> lock(session_mutex);
-        tree["user_id"]   = session.user_id;
-        tree["user_name"] = session.user_name;
-        tree["nickname"]  = session.user_nickname;
-        tree["avatar"]    = session.user_avatar;
-        tree["logged_in"] = session.logged_in;
+        tree.put("user_id", session.user_id);
+        tree.put("user_name", session.user_name);
+        tree.put("nickname", session.user_nickname);
+        tree.put("avatar", session.user_avatar);
+        tree.put("logged_in", session.logged_in);
     }
     // Do not expose tokens to the WebView
-    tree["access_token"]  = "";
-    tree["refresh_token"] = "";
-    tree["backend_url"]   = api_base_url;
-    tree["auth_url"]      = auth_base_url;
+    tree.put("access_token", "");
+    tree.put("refresh_token", "");
+    tree.put("backend_url", api_base_url);
+    tree.put("auth_url", auth_base_url);
 
-    return tree.dump();
+    std::stringstream ss;
+    pt::write_json(ss, tree);
+    return ss.str();
 }
 
 // ============================================================================
@@ -1139,35 +1184,13 @@ int OrcaCloudServiceAgent::get_user_presets(std::map<std::string, std::map<std::
     }
 
     auto on_success = [&](const SyncPullResponse& resp) {
-        // Get current user_id for all presets (required by load_user_preset)
-        std::string current_user_id = get_user_id();
-
         for (const auto& upsert : resp.upserts) {
-            // Parse JSON content into key-value pairs using helper
-            std::map<std::string, std::string> value_map;
-            json_to_map(upsert.content.dump(), value_map);
-
-            // Add metadata from top-level sync response if not already in content
-            // These are required by PresetCollection::load_user_preset
-            if (value_map.find(BBL_JSON_KEY_SETTING_ID) == value_map.end()) {
-                value_map[BBL_JSON_KEY_SETTING_ID] = upsert.id;
-            }
-            if (value_map.find(BBL_JSON_KEY_USER_ID) == value_map.end()) {
-                value_map[BBL_JSON_KEY_USER_ID] = current_user_id;
-            }
-            if (value_map.find(ORCA_JSON_KEY_UPDATE_TIME) == value_map.end()) {
-                value_map[ORCA_JSON_KEY_UPDATE_TIME] = std::to_string(upsert.updated_time);
+            std::string preset_type = IOT_PRINT_TYPE_STRING;
+            if (upsert.content.contains("type") && upsert.content["type"].is_string()) {
+                preset_type = upsert.content["type"].get<std::string>();
             }
 
-            // Use preset name from content or fallback to upsert.name or upsert.id
-            std::string preset_name = upsert.content.value(BBL_JSON_KEY_NAME, "");
-            if (preset_name.empty()) {
-                preset_name = upsert.name.empty() ? upsert.id : upsert.name;
-            }
-
-            // Store as: user_presets[preset_name][key] = value
-            // This matches the format expected by PresetBundle::load_user_presets
-            (*user_presets)[preset_name] = value_map;
+            (*user_presets)[preset_type][upsert.id] = upsert.content.dump();
         }
 
         if (resp.next_cursor != 0) {
@@ -1201,7 +1224,7 @@ std::string OrcaCloudServiceAgent::request_setting_id(std::string name,
                                                       std::map<std::string, std::string>* values_map,
                                                       unsigned int* http_code)
 {
-    std::string new_id = generate_uuid_for_setting_id(name, get_user_id());
+    std::string new_id = generate_uuid(name);
     if (new_id.empty()) {
         BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: request_setting_id failed - name is empty";
         return "";
@@ -1220,7 +1243,7 @@ std::string OrcaCloudServiceAgent::request_setting_id(std::string name,
         }
     }
 
-    // Use sync_push to create the profile (no original_updated_time for new profiles per spec)
+    // Use sync_push to create the profile (no original_updated_at for new profiles per spec)
     auto result = sync_push(new_id, name, content, "");
     if (http_code)
         *http_code = result.http_code;
@@ -1245,20 +1268,20 @@ std::string OrcaCloudServiceAgent::request_setting_id(std::string name,
         return new_id;
     }
 
-    BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: request_setting_id failed - " << result.error_message
-                             << " - http code: " << result.http_code;
+    BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: request_setting_id failed - " << result.error_message;
     return "";
 }
 
 int OrcaCloudServiceAgent::put_setting(std::string setting_id, std::string name, std::map<std::string, std::string>* values_map, unsigned int* http_code, bool force)
 {
-    // Extract original_updated_time for Optimistic Concurrency Control
+    // Extract original_updated_at for Optimistic Concurrency Control
     // If present, server will verify version before update. If absent, treated as insert.
-    std::string original_updated_time;
+    // If present, server will verify version before update. If absent, treated as insert.
+    std::string original_updated_at;
     if (values_map) {
         auto it = values_map->find(IOT_JSON_KEY_UPDATED_TIME);
         if (it != values_map->end()) {
-            original_updated_time = it->second;
+            original_updated_at = it->second;
         }
     }
 
@@ -1275,7 +1298,7 @@ int OrcaCloudServiceAgent::put_setting(std::string setting_id, std::string name,
         }
     }
 
-    auto result = sync_push(setting_id, name, content, original_updated_time, force);
+    auto result = sync_push(setting_id, name, content, original_updated_at, force);
     if (http_code) *http_code = result.http_code;
 
     if (result.success) {
@@ -1290,7 +1313,7 @@ int OrcaCloudServiceAgent::put_setting(std::string setting_id, std::string name,
         if (values_map && result.server_version.updated_time != 0) {
             (*values_map)[IOT_JSON_KEY_UPDATED_TIME] = std::to_string(result.server_version.updated_time);
         }
-        BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: put_setting conflict - server_updated_time="
+        BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: put_setting conflict - server_updated_at="
                                    << result.server_version.updated_time;
     }
 
@@ -1320,7 +1343,7 @@ int OrcaCloudServiceAgent::get_setting_list2(std::string bundle_version, CheckFn
 
             if (chk_fn) {
                 std::map<std::string, std::string> info;
-                info[IOT_JSON_KEY_SETTING_ID]   = upsert.id;
+                info[IOT_JSON_KEY_SETTING_ID] = upsert.id;
                 info[IOT_JSON_KEY_UPDATED_TIME] = std::to_string(upsert.updated_time);
 
                 if (upsert.content.is_object()) {
@@ -1432,9 +1455,8 @@ int OrcaCloudServiceAgent::sync_pull(std::function<void(const SyncPullResponse&)
                                      std::function<void(int http_code, const std::string& error)> on_error)
 {
     std::string path = ORCA_SYNC_PULL_PATH;
-    if (sync_state.last_sync_timestamp != 0) {
+    if (sync_state.last_sync_timestamp != 0)
         path += "?cursor=" + std::to_string(sync_state.last_sync_timestamp);
-    }
 
     std::string response;
     unsigned int http_code = 0;
@@ -1450,9 +1472,8 @@ int OrcaCloudServiceAgent::sync_pull(std::function<void(const SyncPullResponse&)
     }
 
     if (result != BAMBU_NETWORK_SUCCESS || (http_code != 200 && http_code != 304)) {
-        BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: sync_pull failed - http_code=" << http_code << " - path=" << path;
-        if (on_error)
-            on_error(http_code, response);
+        BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: sync_pull failed - http_code=" << http_code;
+        if (on_error) on_error(http_code, response);
         return BAMBU_NETWORK_ERR_GET_SETTING_LIST_FAILED;
     }
 
@@ -1467,15 +1488,15 @@ int OrcaCloudServiceAgent::sync_pull(std::function<void(const SyncPullResponse&)
     try {
         auto json = nlohmann::json::parse(response);
         SyncPullResponse resp;
-        resp.next_cursor = json.value("next_cursor", 0);
+        resp.next_cursor = json.value("next_cursor", 0LL);
 
         if (json.contains("upserts") && json["upserts"].is_array()) {
             for (const auto& item : json["upserts"]) {
                 ProfileUpsert upsert;
-                upsert.id           = item.value("id", "");
-                upsert.name         = item.value("name", "");
-                upsert.updated_time = item.value(ORCA_JSON_KEY_UPDATE_TIME, 0);
-                upsert.created_time = item.value(ORCA_JSON_KEY_CREATED_TIME, 0);
+                upsert.id = item.value("id", "");
+                upsert.name = item.value("name", "");
+                upsert.updated_time = item.value(ORCA_JSON_KEY_UPDATE_TIME, 0LL);
+                upsert.created_time = item.value(ORCA_JSON_KEY_CREATED_TIME, 0LL);
                 if (item.contains("content")) {
                     upsert.content = item["content"];
                 }
@@ -1501,11 +1522,12 @@ int OrcaCloudServiceAgent::sync_pull(std::function<void(const SyncPullResponse&)
     }
 }
 
-SyncPushResult OrcaCloudServiceAgent::sync_push(const std::string& profile_id,
-                                                const std::string& name,
-                                                const nlohmann::json& content,
-                                                const std::string& original_updated_time,
-                                                bool force)
+SyncPushResult OrcaCloudServiceAgent::sync_push(
+    const std::string& profile_id,
+    const std::string& name,
+    const nlohmann::json& content,
+    const std::string& original_updated_at,
+    bool force)
 {
     SyncPushResult result;
     result.success        = false;
@@ -1517,26 +1539,23 @@ SyncPushResult OrcaCloudServiceAgent::sync_push(const std::string& profile_id,
     body["id"]      = profile_id;
     body["name"]    = name;
     body["content"] = content;
-    if (!original_updated_time.empty()) {
-        body["original_updated_time"] = original_updated_time;
+    if (!original_updated_at.empty()) {
+        body["original_updated_at"] = original_updated_at;
     }
-
-    // Validate payload size before upload
-    std::string body_str = body.dump();
-    if (body_str.size() > ORCA_SYNC_MAX_PAYLOAD_SIZE) {
-        result.http_code     = 413; // HTTP 413 Payload Too Large
-        result.success       = false;
-        result.error_message = "Preset content exceeds 1MB size limit (actual: " + std::to_string(body_str.size()) + " bytes)";
-        BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: sync_push payload too large - " << "size=" << body_str.size() << " bytes, "
-                                 << "limit=" << ORCA_SYNC_MAX_PAYLOAD_SIZE << " bytes, " << "profile_id=" << profile_id;
-        return result;
+    if (force) {
+        body["force"] = true;
     }
 
     std::string response;
     unsigned int http_code = 0;
-    int http_result = http_post(force ? ORCA_SYNC_FORCE_PUSH_PATH : ORCA_SYNC_PUSH_PATH, body_str, &response, &http_code);
+    int http_result = http_post(ORCA_SYNC_PUSH_PATH, body.dump(), &response, &http_code);
 
     result.http_code = http_code;
+
+    if (http_result != BAMBU_NETWORK_SUCCESS) {
+        result.error_message = "HTTP request failed";
+        return result;
+    }
 
     if (http_code == 409) {
         // Conflict - parse server version
@@ -1559,7 +1578,7 @@ SyncPushResult OrcaCloudServiceAgent::sync_push(const std::string& profile_id,
         // Create-path duplicate_profile_uuid (-2) is an idempotent success: the deterministic id
         // already exists, so the caller adopts the returned id. Skip the conflict notification,
         // otherwise every already-imported preset would raise a Pull/Force-push prompt on each launch.
-        const bool is_create               = original_updated_time.empty();
+        const bool is_create               = original_updated_at.empty();
         const bool auto_resolved_duplicate = (is_create && result.conflict_code == -2);
         if (!auto_resolved_duplicate) {
             // Surface the conflict via the http-error callback with the local preset name injected.
@@ -1581,12 +1600,12 @@ SyncPushResult OrcaCloudServiceAgent::sync_push(const std::string& profile_id,
 
     // Success
     try {
-        auto json               = nlohmann::json::parse(response);
-        result.new_updated_time = json.value(ORCA_JSON_KEY_UPDATE_TIME, 0);
+        auto json = nlohmann::json::parse(response);
+        result.new_updated_time = json.value(ORCA_JSON_KEY_UPDATE_TIME, 0LL);
         if (result.new_updated_time != 0) {
             result.success = true;
         } else {
-            result.error_message = "Server response missing required updated_time timestamp";
+            result.error_message = "Server response missing required updated_at timestamp";
         }
     } catch (const std::exception& e) {
         result.error_message = e.what();
@@ -1611,12 +1630,10 @@ void OrcaCloudServiceAgent::load_sync_state()
         if (ifs.good()) {
             std::string line;
             if (std::getline(ifs, line)) {
-                sync_state.last_sync_timestamp = std::stoll(line);
+                try { sync_state.last_sync_timestamp = std::stoll(line); } catch (...) {}
             }
         }
-    } catch (...) {
-        sync_state.last_sync_timestamp = 0;
-    }
+    } catch (...) {}
 }
 
 void OrcaCloudServiceAgent::save_sync_state()
@@ -1677,10 +1694,10 @@ void OrcaCloudServiceAgent::update_redirect_uri()
 // Auth - Token Persistence
 // ============================================================================
 
-void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
+void OrcaCloudServiceAgent::persist_refresh_token(const std::string& token)
 {
-    if (secret.empty()) {
-        clear_user_secret();
+    if (token.empty()) {
+        clear_refresh_token();
         return;
     }
 
@@ -1688,15 +1705,15 @@ void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
 
     if (m_use_encrypted_token_file) {
         // Use encrypted file only
-        auto key = sha256_bytes(get_encryption_key());
+        auto key = sha256_bytes(machine_identifier());
         if (key.empty()) {
-            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: cannot derive key for user secret file storage";
+            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: cannot derive key for refresh-token file storage";
             return;
         }
 
         std::string payload;
-        if (!aes256gcm_encrypt(secret, key, payload)) {
-            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: failed to encrypt user secret for file storage";
+        if (!aes256gcm_encrypt(token, key, payload)) {
+            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: failed to encrypt refresh token for file storage";
             return;
         }
 
@@ -1706,10 +1723,6 @@ void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
         }
 
         compute_fallback_path();
-        if (secret_fallback_path.empty()) {
-            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: no user secret storage path available; skipping file persistence";
-            return;
-        }
         wxFileName path(wxString::FromUTF8(secret_fallback_path.c_str()));
         path.MakeAbsolute();
         if (!wxFileName::DirExists(path.GetPath())) {
@@ -1724,8 +1737,8 @@ void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
         // Use wxSecretStore only
         wxSecretStore store = wxSecretStore::GetDefault();
         if (store.IsOk()) {
-            wxSecretValue secret_value(wxString::FromUTF8(secret.c_str()));
-            if (store.Save(SECRET_STORE_SERVICE, SECRET_STORE_USER, secret_value)) {
+            wxSecretValue secret(wxString::FromUTF8(token.c_str()));
+            if (store.Save(SECRET_STORE_SERVICE, SECRET_STORE_USER, secret)) {
                 stored = true;
             } else {
                 BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: System Keychain save failed";
@@ -1740,9 +1753,9 @@ void OrcaCloudServiceAgent::persist_user_secret(const std::string& secret)
     }
 }
 
-bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
+bool OrcaCloudServiceAgent::load_refresh_token(std::string& out_token)
 {
-    out_secret.clear();
+    out_token.clear();
 
     if (m_use_encrypted_token_file) {
         // Load from encrypted file only
@@ -1750,7 +1763,7 @@ bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
         if (wxFileExists(wxString::FromUTF8(secret_fallback_path.c_str()))) {
             std::ifstream ifs(secret_fallback_path, std::ios::binary);
             std::string payload((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            auto key = sha256_bytes(get_encryption_key());
+            auto key = sha256_bytes(machine_identifier());
             std::string plain;
             if (!key.empty()) {
                 std::string encoded_payload = payload;
@@ -1759,7 +1772,6 @@ bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
                 if (payload.rfind("v2:", 0) == 0) {
                     auto delim = payload.find(':', 3);
                     if (delim == std::string::npos) {
-                        BOOST_LOG_TRIVIAL(warning) << "payload missing delim ':'.";
                         integrity_ok = false;
                     } else {
                         std::string stored_hmac  = payload.substr(3, delim - 3);
@@ -1771,17 +1783,17 @@ bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
                         std::transform(computed_hmac.begin(), computed_hmac.end(), computed_hmac.begin(), ::tolower);
                         if (computed_hmac.empty() || computed_hmac != lower_stored) {
                             integrity_ok = false;
-                            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: user secret integrity check failed (HMAC mismatch)";
+                            BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: refresh token integrity check failed (HMAC mismatch)";
                         }
                     }
                 }
 
                 if (integrity_ok && aes256gcm_decrypt(encoded_payload, key, plain) && !plain.empty()) {
                     secret_stored = true;
-                    out_secret = plain;
+                    out_token = plain;
                     // Upgrade legacy payloads to signed format
                     if (payload.rfind("v2:", 0) != 0) {
-                        persist_user_secret(out_secret);
+                        persist_refresh_token(out_token);
                     }
                     return true;
                 }
@@ -1793,8 +1805,8 @@ bool OrcaCloudServiceAgent::load_user_secret(std::string& out_secret)
             wxString username;
             wxSecretValue secret;
             if (store.Load(SECRET_STORE_SERVICE, username, secret) && secret.IsOk()) {
-                out_secret.assign(static_cast<const char*>(secret.GetData()), secret.GetSize());
-                if (!out_secret.empty()) {
+                out_token.assign(static_cast<const char*>(secret.GetData()), secret.GetSize());
+                if (!out_token.empty()) {
                     secret_stored = true;
                     return true;
                 }
@@ -1825,6 +1837,11 @@ void OrcaCloudServiceAgent::clear_user_secret(bool all_backends)
     if (!secret_fallback_path.empty() && wxFileExists(wxString::FromUTF8(secret_fallback_path.c_str()))) {
         wxRemoveFile(wxString::FromUTF8(secret_fallback_path.c_str()));
     }
+}
+
+void OrcaCloudServiceAgent::clear_refresh_token()
+{
+    clear_user_secret(true);
 }
 
 // ============================================================================
@@ -1860,9 +1877,12 @@ bool OrcaCloudServiceAgent::decode_jwt_expiry(const std::string& token, std::chr
 
     std::string payload_str(payload_bytes.begin(), payload_bytes.end());
     try {
-        auto payload = json::parse(payload_str);
-        if (payload.contains("exp") && payload["exp"].is_number()) {
-            out_tp = std::chrono::system_clock::time_point{std::chrono::seconds(payload["exp"].get<long long>())};
+        pt::ptree payload;
+        std::stringstream ss(payload_str);
+        pt::read_json(ss, payload);
+        auto exp_opt = payload.get_optional<long long>("exp");
+        if (exp_opt) {
+            out_tp = std::chrono::system_clock::time_point{std::chrono::seconds(*exp_opt)};
             return true;
         }
     } catch (const std::exception& e) {
@@ -1873,21 +1893,19 @@ bool OrcaCloudServiceAgent::decode_jwt_expiry(const std::string& token, std::chr
 
 RefreshResult OrcaCloudServiceAgent::refresh_now(const std::string& refresh_token, const std::string& reason, bool async)
 {
-    if (refresh_token.empty()) return RefreshResult::AuthRejected;  // nothing to refresh
+    if (refresh_token.empty()) return RefreshResult::AuthRejected;
 
     bool expected = false;
     if (!refresh_running.compare_exchange_strong(expected, true)) {
         BOOST_LOG_TRIVIAL(debug) << "OrcaCloudServiceAgent: refresh already running, skip (reason=" << reason << ")";
-        // Another refresh is already in flight. Treat as transient so we keep the session
-        // instead of logging out: that in-flight refresh surfaces its own Success/AuthRejected,
-        // so a genuine rejection is only deferred to the next request, never lost.
         return RefreshResult::Transient;
     }
 
     auto worker = [this, refresh_token, reason]() {
-        RefreshResult r = refresh_session_with_token(refresh_token, reason);
+        (void) reason;
+        RefreshResult ok = refresh_session_with_token(refresh_token);
         refresh_running.store(false);
-        return r;
+        return ok;
     };
 
     if (async) {
@@ -1895,9 +1913,7 @@ RefreshResult OrcaCloudServiceAgent::refresh_now(const std::string& refresh_toke
             refresh_thread.join();
         }
         refresh_thread = std::thread([worker]() { worker(); });
-        // Fire-and-forget: the outcome isn't known yet and no current caller consumes it.
-        // Return Transient (indeterminate) rather than implying a completed, successful refresh.
-        return RefreshResult::Transient;
+        return RefreshResult::Success;
     }
 
     return worker();
@@ -1905,39 +1921,16 @@ RefreshResult OrcaCloudServiceAgent::refresh_now(const std::string& refresh_toke
 
 RefreshResult OrcaCloudServiceAgent::refresh_from_storage(const std::string& reason, bool async)
 {
-    (void) async; // currently all callers are calling this function synchronous anyway
-
-    // Blocks until we own the lock (kernel sleep, no spin). Cannot deadlock permanently:
-    // the refresh POST is bounded (http_post_token timeout_max) and the lock auto-releases
-    // on process death, so no holder can keep it longer than that bound.
-    InterProcessRefreshTokenLock lock(token_lock_path());
-    if (!lock.locked()) {
-        // Lock syscall genuinely failed (rare). Proceed best-effort rather than give up.
-        BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: token refresh lock unavailable, "
-                                      "proceeding unsynchronized (reason=" << reason << ")";
+    std::string refresh_token = get_refresh_token();
+    if (refresh_token.empty()) {
+        load_refresh_token(refresh_token);
     }
-
-    std::string refresh_token;
-    std::string user_secret;
-
-    // We read the refresh token from the OS keychain as the source of truth
-    if (load_user_secret(user_secret) && !user_secret.empty()) {
-        SessionInfo stored_session;
-        parse_stored_secret(user_secret, refresh_token, stored_session);
-    }
-
-    // We only read from memory if the read from OS keychain fails
-    if (refresh_token.empty())
-        refresh_token = get_refresh_token();
-
     if (refresh_token.empty()) {
         BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: no refresh token available for refresh (reason=" << reason << ")";
-        return RefreshResult::AuthRejected;  // no persisted token: nothing to preserve
+        return RefreshResult::AuthRejected;
     }
 
-    // Synchronous: hold the lock across the network round-trip AND the write-back that
-    // set_user_session performs, so the rotation is atomic w.r.t. other instances.
-    return refresh_now(refresh_token, reason, /*async=*/false);
+    return refresh_now(refresh_token, reason, async);
 }
 
 bool OrcaCloudServiceAgent::refresh_if_expiring(std::chrono::seconds skew, const std::string& reason)
@@ -1958,122 +1951,83 @@ bool OrcaCloudServiceAgent::refresh_if_expiring(std::chrono::seconds skew, const
     if (!needs_refresh())
         return true;
 
-    // First attempt. refresh_from_storage blocks on the cross-process lock and reads the
-    // freshest token from the store, so cross-instance contention is already resolved here.
-    RefreshResult r = refresh_from_storage(reason, false);
-    if (r == RefreshResult::Success)      return true;
-    if (r == RefreshResult::AuthRejected) return false;  // definitive: retrying the same token can't help
+    if (refresh_from_storage(reason, false) == RefreshResult::Success) return true;
 
-    // One retry, only for a transient network failure of the refresh POST (lost response,
-    // timeout, 429/5xx -> Transient). The retry re-acquires the lock and re-reads the store.
     std::this_thread::sleep_for(std::chrono::milliseconds(750));
     if (!needs_refresh())
         return true;
     return refresh_from_storage(reason + "_retry", false) == RefreshResult::Success;
 }
 
-// Maps a token-refresh HTTP outcome to a RefreshResult. http_code == 0 means the
-// server could not be reached; session_established is only meaningful for a 2xx body.
-static RefreshResult classify_refresh_result(unsigned http_code, bool session_established)
-{
-    if (http_code == 0)
-        return RefreshResult::Transient;                  // no response: network/transport failure
-    if (http_code == 400 || http_code == 401 || http_code == 403)
-        return RefreshResult::AuthRejected;               // refresh token rejected
-    if (http_code >= 400)
-        return RefreshResult::Transient;                  // rate-limit (429), server error (5xx) or other 4xx: keep the session
-    return session_established ? RefreshResult::Success    // 2xx with a usable session
-                              : RefreshResult::Transient;  // 2xx but unusable body
-}
-
-// Best-effort extraction of GoTrue's "error_code" field (e.g. "refresh_token_already_used").
-// Returns "" if the body is not a JSON object or lacks the field.
-static std::string extract_error_code(const std::string& body)
-{
-    const json j = json::parse(body, nullptr, false);
-    if (j.is_object())
-        return get_json_string_field(j, "error_code");
-    return "";
-}
-
-static long long now_epoch_seconds()
-{
-    return std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-}
-
 RefreshResult OrcaCloudServiceAgent::refresh_session_with_token(const std::string& refresh_token, const std::string& reason)
 {
+    (void)reason;
     std::string body = "{\"refresh_token\":\"" + refresh_token + "\"}";
     std::string url  = auth_base_url + auth_constants::TOKEN_PATH + "?grant_type=refresh_token";
     std::string response;
     unsigned int http_code = 0;
-    // http_post_token sets http_code to 0 when the server could not be reached.
-    http_post_token(body, &response, &http_code, url);
-
-    const long long now_s   = now_epoch_seconds();
-    const long long last_ok = last_refresh_success_epoch.load(std::memory_order_relaxed);
-    const long long since_last_ok = (last_ok == 0) ? -1 : (now_s - last_ok); // -1 = no success yet this process
-    const long long since_start   = now_s - agent_start_epoch;
-    const std::string log_reason  = reason.empty() ? "-" : reason;
-
-    bool established = false;
-    if (http_code >= 200 && http_code < 300) {
-        if (session_handler) {
-            established = session_handler(response);
-        } else {
-            // No session handler set - parse the token response directly and establish the
-            // session, so OrcaCloudServiceAgent is self-contained without external setup.
-            try {
-                established = set_user_session(json::parse(response));
-            } catch (const std::exception& e) {
-                BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: token refresh parse exception - " << e.what();
-            }
-        }
-        if (established) {
-            last_refresh_success_epoch.store(now_s, std::memory_order_relaxed);
-            BOOST_LOG_TRIVIAL(info) << "[auth] event=refresh_ok reason=" << log_reason
-                                    << " secs_since_last_success=" << since_last_ok;
-        }
-    } else {
-        // Diagnostics to classify a future refresh_token_already_used incident from logs alone
-        //  - secs_since_last_success large (or -1 = none this process) => stale token beyond the
-        //    reuse-grace window (the ">1h gap" residual).
-        //  - stored_differs=true => another instance/device already rotated the token in the
-        //    shared secret store (the multi-session residual).
-        const std::string error_code = extract_error_code(response);
-
-        // Only meaningful when the server actually rejected us (not a bare transport failure).
-        bool stored_present = false, stored_differs = false;
-        if (http_code >= 400) {
-            std::string stored_secret, stored_token;
-            SessionInfo ignored;
-            if (load_user_secret(stored_secret) && !stored_secret.empty()
-                && parse_stored_secret(stored_secret, stored_token, ignored) && !stored_token.empty()) {
-                stored_present = true;
-                stored_differs = (stored_token != refresh_token);
-            }
-        }
-
-        std::string user_id_copy;
-        {
-            std::lock_guard<std::mutex> lock(session_mutex);
-            user_id_copy = session.user_id;
-        }
-
+    if (!http_post_token(body, &response, &http_code, url) || http_code >= 400) {
         std::string truncated_response = response.size() > 200 ? response.substr(0, 200) + "..." : response;
-        BOOST_LOG_TRIVIAL(warning) << "[auth] event=refresh_rejected http_code=" << http_code
-                                   << " error_code=" << (error_code.empty() ? "-" : error_code)
-                                   << " reason=" << log_reason
-                                   << " stored_present=" << (stored_present ? "true" : "false")
-                                   << " stored_differs=" << (stored_differs ? "true" : "false")
-                                   << " secs_since_last_success=" << since_last_ok
-                                   << " secs_since_start=" << since_start
-                                   << " user_id=" << (user_id_copy.empty() ? "-" : user_id_copy)
-                                   << " response_body=" << truncated_response;
+        BOOST_LOG_TRIVIAL(warning) << "OrcaCloudServiceAgent: token refresh failed - http_code=" << http_code
+                                   << ", response_body=" << truncated_response;
+        return (http_code == 400 || http_code == 401) ? RefreshResult::AuthRejected : RefreshResult::Transient;
     }
 
-    return classify_refresh_result(http_code, established);
+    if (session_handler) {
+        return session_handler(response) ? RefreshResult::Success : RefreshResult::AuthRejected;
+    }
+
+    // No session handler set - parse the token response directly and establish session
+    // This makes OrcaCloudServiceAgent self-contained without requiring external setup
+    try {
+        std::stringstream ss(response);
+        pt::ptree tree;
+        pt::read_json(ss, tree);
+
+        auto read_str = [](const pt::ptree& node, const std::string& path) {
+            return node.get<std::string>(path, "");
+        };
+
+        // Token refresh response has the same structure as login response
+        std::string access_token = read_str(tree, "access_token");
+        if (access_token.empty()) {
+            access_token = read_str(tree, "token");
+        }
+        std::string new_refresh_token = read_str(tree, "refresh_token");
+        std::string user_id = read_str(tree, "user.id");
+        std::string email = read_str(tree, "user.email");
+        std::string full_name = read_str(tree, "user.user_metadata.full_name");
+        std::string preferred_username = read_str(tree, "user.user_metadata.preferred_username");
+        std::string avatar = read_str(tree, "user.user_metadata.avatar_url");
+
+        std::string username = !preferred_username.empty() ? preferred_username : email;
+        std::string name = !full_name.empty() ? full_name : (!preferred_username.empty() ? preferred_username : email);
+        std::string nickname = !preferred_username.empty() ? preferred_username : username;
+        if (nickname.empty()) nickname = name;
+        if (nickname.empty()) nickname = email;
+
+        if (access_token.empty() || user_id.empty()) {
+            BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: token refresh response missing access_token or user.id";
+            invoke_user_login_callback(0, false);
+            return RefreshResult::AuthRejected;
+        }
+
+        bool success = set_user_session(access_token, user_id, username, name, nickname, avatar, new_refresh_token);
+        if (success) {
+            invoke_user_login_callback(0, true);
+            if (on_login_complete_handler) {
+                on_login_complete_handler(true, user_id);
+            }
+        } else {
+            invoke_user_login_callback(0, false);
+        }
+        return success ? RefreshResult::Success : RefreshResult::AuthRejected;
+
+    } catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: token refresh parse exception - " << e.what();
+        invoke_user_login_callback(0, false);
+        return RefreshResult::Transient;
+    }
 }
 
 // ============================================================================
@@ -2081,12 +2035,12 @@ RefreshResult OrcaCloudServiceAgent::refresh_session_with_token(const std::strin
 // ============================================================================
 
 bool OrcaCloudServiceAgent::set_user_session(const std::string& token,
-                                             const std::string& user_id,
-                                             const std::string& username,
-                                             const std::string& nickname,
-                                             const std::string& avatar,
-                                             const std::string& refresh_token,
-                                             bool               persist)
+                                     const std::string& user_id,
+                                     const std::string& username,
+                                     const std::string& name,
+                                     const std::string& nickname,
+                                     const std::string& avatar,
+                                     const std::string& refresh_token)
 {
     std::chrono::system_clock::time_point exp_tp{};
     decode_jwt_expiry(token, exp_tp);
@@ -2095,25 +2049,16 @@ bool OrcaCloudServiceAgent::set_user_session(const std::string& token,
         std::lock_guard<std::mutex> lock(session_mutex);
         session.access_token  = token;
         session.refresh_token = refresh_token;
-        session.user_id       = user_id;
-        session.user_name     = username;
-        session.user_nickname = nickname;
-        session.user_avatar   = avatar;
-        session.expires_at    = exp_tp;
-        session.logged_in     = true;
+        session.user_id = user_id;
+        session.user_name = name.empty() ? username : name;
+        session.user_nickname = nickname.empty() ? (!username.empty() ? username : name) : nickname;
+        session.user_avatar = avatar;
+        session.expires_at = exp_tp;
+        session.logged_in = true;
     }
 
-    if (persist) {
-        // Store user session on disk to not block use from using
-        // an already logged in account if internet is not available.
-        // Don't store access token though, we should always refresh it
-        // once user is back online.
-        json sec             = json::object();
-        sec["refresh_token"] = refresh_token;
-        sec["user_id"]       = user_id;
-        sec["username"]      = username;
-        sec["nickname"]      = nickname;
-        persist_user_secret(sec.dump());
+    if (!refresh_token.empty()) {
+        persist_refresh_token(refresh_token);
     }
 
     // Set per-user sync state path
@@ -2130,48 +2075,93 @@ bool OrcaCloudServiceAgent::set_user_session(const std::string& token,
     return true;
 }
 
-bool OrcaCloudServiceAgent::set_user_session(const json& session_json, bool notify_login)
+bool OrcaCloudServiceAgent::set_user_session(const nlohmann::json& session_json, bool notify_login)
 {
-    std::string access_token = get_json_string_field(session_json, "access_token");
-    if (access_token.empty()) {
-        access_token = get_json_string_field(session_json, "token");
-    }
-    std::string refresh_token = get_json_string_field(session_json, "refresh_token");
-
-    std::string user_id, username, nickname, avatar;
-    if (session_json.contains("user") && session_json["user"].is_object()) {
-        // Nested format (Orca cloud / GoTrue response)
-        const auto& user = session_json["user"];
-        user_id          = get_json_string_field(user, "id");
-
-        if (user.contains("user_metadata") && user["user_metadata"].is_object()) {
-            const auto& meta = user["user_metadata"];
-            username         = get_json_string_field(meta, "username"); // Orca Cloud's unique username
-
-            // Orca Cloud's primary display name field is display_name.
-            // Fallback to different names from different providers if display_name is not set.
-            nickname = resolve_display_name(get_json_string_field(meta, "display_name"), get_json_string_field(meta, "nickname"),
-                                            get_json_string_field(meta, "full_name"), get_json_string_field(meta, "name"), username);
-            avatar   = get_json_string_field(meta, "avatar_url");
+    auto get_str = [](const nlohmann::json& j, const std::string& key) -> std::string {
+        if (j.contains(key) && j[key].is_string())
+            return j[key].get<std::string>();
+        return std::string();
+    };
+    auto get_nested_str = [](const nlohmann::json& j, std::initializer_list<const char*> path) -> std::string {
+        const nlohmann::json* cur = &j;
+        for (const char* key : path) {
+            if (!cur->is_object() || !cur->contains(key))
+                return std::string();
+            cur = &(*cur)[key];
         }
+        return cur->is_string() ? cur->get<std::string>() : std::string();
+    };
+
+    // Locate the session node: nested "session" object, or a node that itself
+    // carries access_token/token (Orca cloud / GoTrue shape).
+    const nlohmann::json* session_node = nullptr;
+    if (session_json.contains("data") && session_json["data"].is_object()) {
+        const auto& data = session_json["data"];
+        if (data.contains("session") && data["session"].is_object())
+            session_node = &data["session"];
+        else if (data.contains("access_token") || data.contains("token"))
+            session_node = &data;
+    }
+    if (!session_node) {
+        if (session_json.contains("session") && session_json["session"].is_object())
+            session_node = &session_json["session"];
+        else if (session_json.contains("access_token") || session_json.contains("token"))
+            session_node = &session_json;
+    }
+
+    bool success = false;
+    std::string user_id;
+
+    if (session_node) {
+        // Nested Orca cloud / GoTrue session shape.
+        std::string access_token = get_str(*session_node, "access_token");
+        if (access_token.empty())
+            access_token = get_str(*session_node, "token");
+        std::string refresh_token = get_str(*session_node, "refresh_token");
+        user_id = get_nested_str(*session_node, {"user", "id"});
+        std::string email = get_nested_str(*session_node, {"user", "email"});
+        std::string full_name = get_nested_str(*session_node, {"user", "user_metadata", "full_name"});
+        std::string preferred_username = get_nested_str(*session_node, {"user", "user_metadata", "preferred_username"});
+        std::string avatar = get_nested_str(*session_node, {"user", "user_metadata", "avatar_url"});
+        std::string username = !preferred_username.empty() ? preferred_username : email;
+        std::string name = !full_name.empty() ? full_name : (!preferred_username.empty() ? preferred_username : email);
+        std::string nickname = !preferred_username.empty() ? preferred_username : username;
+        if (nickname.empty()) nickname = name;
+        if (nickname.empty()) nickname = email;
+
+        if (access_token.empty() || user_id.empty()) {
+            BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: set_user_session(json) - Orca cloud payload missing access_token or user.id";
+            if (notify_login) invoke_user_login_callback(0, false);
+            return false;
+        }
+        success = set_user_session(access_token, user_id, username, name, nickname, avatar, refresh_token);
     } else {
-        // Flat format (WebView direct token flow)
-        user_id  = get_json_string_field(session_json, "user_id");
-        username = get_json_string_field(session_json, "username");
-        nickname = resolve_display_name(get_json_string_field(session_json, "display_name"),
-                                        get_json_string_field(session_json, "nickname"), get_json_string_field(session_json, "full_name"),
-                                        get_json_string_field(session_json, "name"), username);
-        avatar   = get_json_string_field(session_json, "avatar");
+        // Flat WebView token shape.
+        std::string token = get_str(session_json, "token");
+        user_id = get_str(session_json, "user_id");
+        std::string username = get_str(session_json, "username");
+        std::string name = get_str(session_json, "name");
+        std::string nickname = get_str(session_json, "nickname");
+        std::string avatar = get_str(session_json, "avatar");
+        std::string refresh_token = get_str(session_json, "refresh_token");
+
+        if (token.empty() || user_id.empty()) {
+            BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: set_user_session(json) - WebView payload missing token or user_id";
+            if (notify_login) invoke_user_login_callback(0, false);
+            return false;
+        }
+        success = set_user_session(token, user_id, username, name, nickname, avatar, refresh_token);
     }
 
-    if (access_token.empty() || user_id.empty()) {
-        BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: session payload missing access_token or user id";
-        return false;
-    }
-
-    bool success = set_user_session(access_token, user_id, username, nickname, avatar, refresh_token);
-    if (success && notify_login && on_login_complete_handler) {
-        on_login_complete_handler(true, user_id);
+    if (notify_login) {
+        if (success) {
+            invoke_user_login_callback(1, true);
+            if (on_login_complete_handler) {
+                on_login_complete_handler(true, user_id);
+            }
+        } else {
+            invoke_user_login_callback(0, false);
+        }
     }
     return success;
 }
@@ -2195,18 +2185,15 @@ void OrcaCloudServiceAgent::clear_session(bool all_backends)
 
 RefreshResult OrcaCloudServiceAgent::attempt_refresh_after_unauthorized(const std::string& reason)
 {
-    RefreshResult r = refresh_from_storage(reason, false);
-    if (r != RefreshResult::Transient) return r;  // Success or AuthRejected: decided, no retry
+    RefreshResult first = refresh_from_storage(reason, false);
+    if (first == RefreshResult::Success) return RefreshResult::Success;
 
-    // Only a transient (network/server) failure is worth retrying.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    r = refresh_from_storage(reason + "_retry", false);
+    RefreshResult second = refresh_from_storage(reason + "_retry", false);
+    if (second == RefreshResult::Success) return RefreshResult::Success;
 
-    if (r == RefreshResult::Transient)
-        BOOST_LOG_TRIVIAL(warning) << "[auth] event=refresh result=transient source=" << reason << " action=keep_session";
-    else if (r == RefreshResult::AuthRejected)
-        BOOST_LOG_TRIVIAL(warning) << "[auth] event=refresh result=rejected source=" << reason << " action=logout";
-    return r;
+    BOOST_LOG_TRIVIAL(warning) << "[auth] event=refresh result=failure source=" << reason << " action=logout";
+    return second == RefreshResult::AuthRejected ? RefreshResult::AuthRejected : first;
 }
 
 std::map<std::string, std::string> OrcaCloudServiceAgent::data_headers()
@@ -2243,14 +2230,19 @@ int OrcaCloudServiceAgent::http_get(const std::string& path, std::string* respon
     std::string url = api_base_url + path;
     BOOST_LOG_TRIVIAL(trace) << "OrcaCloudServiceAgent: GET " << url;
 
-    if (!ensure_token_fresh("http_get_" + path))
-        BOOST_LOG_TRIVIAL(warning) << "ensure_token_fresh returned false";
+    ensure_token_fresh("http_get_" + path);
+
+    struct HttpResult {
+        bool success{false};
+        unsigned int status{0};
+        std::string body;
+        std::string etag;
+    };
 
     auto perform = [&]() {
         HttpResult result;
         try {
             auto http = Http::get(url);
-            http.tls_verify(true);
 
             std::string token = get_access_token();
 
@@ -2278,9 +2270,8 @@ int OrcaCloudServiceAgent::http_get(const std::string& path, std::string* respon
                 })
                 .on_error([&](std::string body, std::string error, unsigned resp_status) {
                     result.success = false;
-                    result.status  = resp_status == 0 ? 404 : resp_status;
-                    result.body    = body;
-                    BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: HTTP error - " << error;
+                    result.status = resp_status;
+                    result.body = body;
                 })
                 .timeout_max(30)
                 .perform_sync();
@@ -2294,7 +2285,11 @@ int OrcaCloudServiceAgent::http_get(const std::string& path, std::string* respon
     };
 
     HttpResult res = perform();
-    bool suppress = resolve_unauthorized(res, perform, "http_get_" + path);
+
+    // Single retry on 401 - no recursion
+    if (res.status == 401 && attempt_refresh_after_unauthorized("http_get_" + path) == RefreshResult::Success) {
+        res = perform();
+    }
 
     if (response_body)
         *response_body = res.body;
@@ -2303,11 +2298,11 @@ int OrcaCloudServiceAgent::http_get(const std::string& path, std::string* respon
     if (etag)
         *etag = res.etag;
 
-    if (!suppress && (!res.success || res.status >= 400)) {
+    if (!res.success || res.status >= 400) {
         invoke_http_error_callback(res.status, res.body);
     }
 
-    return (res.success && !suppress) ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
+    return res.success ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
 }
 
 int OrcaCloudServiceAgent::http_post(const std::string& path, const std::string& body, std::string* response_body, unsigned int* http_code)
@@ -2317,11 +2312,16 @@ int OrcaCloudServiceAgent::http_post(const std::string& path, const std::string&
 
     ensure_token_fresh("http_post_" + path);
 
+    struct HttpResult {
+        bool success{false};
+        unsigned int status{0};
+        std::string body;
+    };
+
     auto perform = [&]() {
         HttpResult result;
         try {
             auto http = Http::post(url);
-            http.tls_verify(true);
 
             std::string token = get_access_token();
 
@@ -2344,9 +2344,8 @@ int OrcaCloudServiceAgent::http_post(const std::string& path, const std::string&
                 })
                 .on_error([&](std::string resp_body, std::string error, unsigned resp_status) {
                     result.success = false;
-                    result.status  = resp_status == 0 ? 404 : resp_status;
-                    result.body    = resp_body;
-                    BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: HTTP error - " << error;
+                    result.status = resp_status;
+                    result.body = resp_body;
                 })
                 .timeout_max(30)
                 .perform_sync();
@@ -2358,21 +2357,22 @@ int OrcaCloudServiceAgent::http_post(const std::string& path, const std::string&
     };
 
     HttpResult res = perform();
-    bool suppress = resolve_unauthorized(res, perform, "http_post_" + path);
+
+    // Single retry on 401 - no recursion
+    if (res.status == 401 && attempt_refresh_after_unauthorized("http_post_" + path) == RefreshResult::Success) {
+        res = perform();
+    }
 
     if (response_body)
         *response_body = res.body;
     if (http_code)
         *http_code = res.status;
 
-    // 409 is a push-only domain conflict; sync_push re-fires the error callback with the
-    // local preset name injected (the raw server body omits it for tombstone conflicts),
-    // so skip the generic nameless auto-fire here to avoid a duplicate, nameless event.
-    if (!suppress && (!res.success || res.status >= 400) && res.status != 409) {
+    if (!res.success || res.status >= 400) {
         invoke_http_error_callback(res.status, res.body);
     }
 
-    return (res.success && !suppress) ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
+    return res.success ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
 }
 
 int OrcaCloudServiceAgent::http_put(const std::string& path, const std::string& body, std::string* response_body, unsigned int* http_code)
@@ -2382,11 +2382,16 @@ int OrcaCloudServiceAgent::http_put(const std::string& path, const std::string& 
 
     ensure_token_fresh("http_put_" + path);
 
+    struct HttpResult {
+        bool success{false};
+        unsigned int status{0};
+        std::string body;
+    };
+
     auto perform = [&]() {
         HttpResult result;
         try {
             auto http = Http::put(url);
-            http.tls_verify(true);
 
             std::string token = get_access_token();
 
@@ -2409,9 +2414,8 @@ int OrcaCloudServiceAgent::http_put(const std::string& path, const std::string& 
                 })
                 .on_error([&](std::string resp_body, std::string error, unsigned resp_status) {
                     result.success = false;
-                    result.status  = resp_status == 0 ? 404 : resp_status;
-                    result.body    = resp_body;
-                    BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: HTTP error - " << error;
+                    result.status = resp_status;
+                    result.body = resp_body;
                 })
                 .timeout_max(30)
                 .perform_sync();
@@ -2423,18 +2427,22 @@ int OrcaCloudServiceAgent::http_put(const std::string& path, const std::string& 
     };
 
     HttpResult res = perform();
-    bool suppress = resolve_unauthorized(res, perform, "http_put_" + path);
+
+    // Single retry on 401 - no recursion
+    if (res.status == 401 && attempt_refresh_after_unauthorized("http_put_" + path) == RefreshResult::Success) {
+        res = perform();
+    }
 
     if (response_body)
         *response_body = res.body;
     if (http_code)
         *http_code = res.status;
 
-    if (!suppress && (!res.success || res.status >= 400)) {
+    if (!res.success || res.status >= 400) {
         invoke_http_error_callback(res.status, res.body);
     }
 
-    return (res.success && !suppress) ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
+    return res.success ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
 }
 
 int OrcaCloudServiceAgent::http_delete(const std::string& path, std::string* response_body, unsigned int* http_code, const std::string& required_user_id)
@@ -2460,7 +2468,6 @@ int OrcaCloudServiceAgent::http_delete(const std::string& path, std::string* res
                 return result;
 
             auto http = Http::del(url);
-            http.tls_verify(true);
 
             auto headers = data_headers();
             for (const auto& pair : headers) {
@@ -2493,7 +2500,11 @@ int OrcaCloudServiceAgent::http_delete(const std::string& path, std::string* res
     };
 
     HttpResult res = perform();
-    bool suppress = resolve_unauthorized(res, perform, "http_delete_" + path);
+
+    // Single retry on 401 - no recursion
+    if (res.status == 401 && attempt_refresh_after_unauthorized("http_delete_" + path) == RefreshResult::Success) {
+        res = perform();
+    }
 
     if (response_body)
         *response_body = res.body;
@@ -2505,11 +2516,11 @@ int OrcaCloudServiceAgent::http_delete(const std::string& path, std::string* res
         return BAMBU_NETWORK_ERR_CONNECT_FAILED;
     }
 
-    if (!suppress && (!res.success || res.status >= 400)) {
+    if (!res.success || res.status >= 400) {
         invoke_http_error_callback(res.status, res.body);
     }
 
-    return (res.success && !suppress) ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
+    return res.success ? BAMBU_NETWORK_SUCCESS : BAMBU_NETWORK_ERR_CONNECT_FAILED;
 }
 
 bool OrcaCloudServiceAgent::http_post_token(const std::string& body,
@@ -2546,7 +2557,6 @@ bool OrcaCloudServiceAgent::http_post_token(const std::string& body,
 
     try {
         auto http = Http::post(url);
-        http.tls_verify(true);
 
         for (const auto& pair : headers_copy) {
             http.header(pair.first, pair.second);
@@ -2568,13 +2578,10 @@ bool OrcaCloudServiceAgent::http_post_token(const std::string& body,
             })
             .on_error([&](std::string body, std::string error, unsigned resp_status) {
                 success   = false;
-                status    = resp_status;  // keep 0 for "no response" so the refresh classifier sees a transport failure
+                status    = resp_status;
                 resp_body = body;
                 BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: HTTP error - " << error;
             })
-            // Keep this timeout finite: refresh_from_storage holds a cross-process lock across
-            // this call, so an unbounded refresh POST would let one instance wedge token refresh
-            // for every other Orca instance on the machine.
             .timeout_max(30)
             .perform_sync();
 
@@ -2597,7 +2604,7 @@ bool OrcaCloudServiceAgent::http_post_auth(const std::string& path,
                                            std::string* response_body,
                                            unsigned int* http_code)
 {
-    std::string url = auth_base_url + path + "?scope=local";
+    std::string url = auth_base_url + path;
     std::string token;
     std::map<std::string, std::string> headers_copy;
     {
@@ -2619,7 +2626,6 @@ bool OrcaCloudServiceAgent::http_post_auth(const std::string& path,
 
     try {
         auto http = Http::post(url);
-        http.tls_verify(true);
 
         for (const auto& pair : headers_copy) {
             http.header(pair.first, pair.second);
@@ -2644,7 +2650,7 @@ bool OrcaCloudServiceAgent::http_post_auth(const std::string& path,
             })
             .on_error([&](std::string body, std::string error, unsigned resp_status) {
                 success   = false;
-                status    = resp_status == 0 ? 404 : resp_status;
+                status    = resp_status;
                 resp_body = body;
                 BOOST_LOG_TRIVIAL(error) << "OrcaCloudServiceAgent: HTTP (auth) error - " << error;
             })
@@ -2667,15 +2673,7 @@ bool OrcaCloudServiceAgent::http_post_auth(const std::string& path,
 
 void OrcaCloudServiceAgent::compute_fallback_path()
 {
-    if (!secret_fallback_path.empty())
-        return;
-    // wxStandardPaths::GetUserDataDir() resolves the app data directory via
-    // wxAppConsoleBase::GetAppName(), which dereferences wxTheApp. In headless
-    // contexts (CLI, unit tests) there is no wxApp, so guard the call to avoid a
-    // null dereference. The path can still be provided explicitly through
-    // set_config_dir(); when it is left empty, file persistence is skipped.
-    if (wxTheApp == nullptr)
-        return;
+    if (!secret_fallback_path.empty()) return;
     wxFileName fallback(wxStandardPaths::Get().GetUserDataDir(), "orca_refresh_token.sec");
     fallback.MakeAbsolute();
     secret_fallback_path = fallback.GetFullPath().ToStdString();
@@ -2712,6 +2710,28 @@ void OrcaCloudServiceAgent::json_to_map(const std::string& json, std::map<std::s
 // Callback Invocation
 // ============================================================================
 
+void OrcaCloudServiceAgent::invoke_user_login_callback(int online_login, bool login)
+{
+    OnUserLoginFn callback;
+    QueueOnMainFn queue_fn;
+
+    {
+        std::lock_guard<std::mutex> lock(callback_mutex);
+        callback = on_user_login_fn;
+        queue_fn = queue_on_main_fn;
+    }
+
+    if (callback) {
+        if (queue_fn) {
+            queue_fn([callback, online_login, login]() {
+                callback(online_login, login);
+            });
+        } else {
+            callback(online_login, login);
+        }
+    }
+}
+
 void OrcaCloudServiceAgent::invoke_server_connected_callback(int return_code, int reason_code)
 {
     AppOnServerConnectedFn callback;
@@ -2723,11 +2743,12 @@ void OrcaCloudServiceAgent::invoke_server_connected_callback(int return_code, in
     }
 
     if (callback) {
-        CloudEvent event{ORCA_CLOUD_PROVIDER};
         if (queue_fn) {
-            queue_fn([callback, event, return_code, reason_code]() { callback(event, return_code, reason_code); });
+            queue_fn([callback, return_code, reason_code]() {
+                callback(CloudEvent{ORCA_CLOUD_PROVIDER}, return_code, reason_code);
+            });
         } else {
-            callback(event, return_code, reason_code);
+            callback(CloudEvent{ORCA_CLOUD_PROVIDER}, return_code, reason_code);
         }
     }
 }
@@ -2743,11 +2764,12 @@ void OrcaCloudServiceAgent::invoke_http_error_callback(unsigned http_code, const
     }
 
     if (callback) {
-        CloudEvent event{ORCA_CLOUD_PROVIDER};
         if (queue_fn) {
-            queue_fn([callback, event, http_code, http_body]() { callback(event, http_code, http_body); });
+            queue_fn([callback, http_code, http_body]() {
+                callback(CloudEvent{ORCA_CLOUD_PROVIDER}, http_code, http_body);
+            });
         } else {
-            callback(event, http_code, http_body);
+            callback(CloudEvent{ORCA_CLOUD_PROVIDER}, http_code, http_body);
         }
     }
 }
@@ -2755,6 +2777,13 @@ void OrcaCloudServiceAgent::invoke_http_error_callback(unsigned http_code, const
 // ============================================================================
 // Callback Registration
 // ============================================================================
+
+int OrcaCloudServiceAgent::set_on_user_login_fn(OnUserLoginFn fn)
+{
+    std::lock_guard<std::mutex> lock(callback_mutex);
+    on_user_login_fn = fn;
+    return BAMBU_NETWORK_SUCCESS;
+}
 
 int OrcaCloudServiceAgent::set_on_server_connected_fn(AppOnServerConnectedFn fn)
 {
@@ -2992,12 +3021,10 @@ int OrcaCloudServiceAgent::get_my_profile(std::string token, unsigned int* http_
 
 int OrcaCloudServiceAgent::get_my_token(std::string ticket, unsigned int* http_code, std::string* http_body)
 {
-    BOOST_LOG_TRIVIAL(debug) << "OrcaCloudServiceAgent: get_my_token (stub) - Orca cloud uses code-based OAuth, not tickets";
-    if (http_code)
-        *http_code = 0;
-    if (http_body)
-        *http_body = "";
-    return -1;
+    (void)ticket;
+    if (http_code) *http_code = 200;
+    if (http_body) *http_body = "{}";
+    return BAMBU_NETWORK_SUCCESS;
 }
 
 int OrcaCloudServiceAgent::track_enable(bool enable)
@@ -3079,15 +3106,23 @@ int OrcaCloudServiceAgent::get_model_mall_rating_result(int job_id,
     return BAMBU_NETWORK_SUCCESS;
 }
 
-std::string OrcaCloudServiceAgent::get_cloud_service_host() { return api_base_url; }
+int OrcaCloudServiceAgent::set_extra_http_header(std::map<std::string, std::string> headers)
+{
+    std::lock_guard<std::mutex> lock(headers_mutex);
+    extra_headers = headers;
+    return BAMBU_NETWORK_SUCCESS;
+}
+
+std::string OrcaCloudServiceAgent::get_cloud_service_host()
+{
+    return api_base_url;
+}
 
 std::string OrcaCloudServiceAgent::get_cloud_login_url(const std::string& language)
 {
-    std::string url = cloud_base_url + ORCA_CLOUD_LOGIN_PATH;
-    if (!language.empty()) {
-        url += "?lang=" + language;
-    }
-    return url;
+    // Orca uses a local HTML file for the login flow
+    boost::filesystem::path login_path = boost::filesystem::path(resources_dir()) / "web" / "login" / "orca_login.html";
+    return "file://" + login_path.make_preferred().string();
 }
 
 // Percent-encodes every byte outside the RFC 3986 unreserved set (A-Za-z0-9-._~), so token values

@@ -29,7 +29,11 @@
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 
+#include <boost/algorithm/string/predicate.hpp>
+
 class wxWindow;
+
+#include <cmath>
 
 namespace Slic3r {
 namespace GUI {
@@ -47,13 +51,45 @@ wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(32 * wxGetApp().em_unit(), -
 
 int Bed_2D::calculate_grid_step(const BoundingBox& bb, const double& scale)
 {
-    // Orca: use 500 x 500 bed size as baseline.
-    int min_edge = (bb.size() * (1 / scale)).minCoeff(); // Get short edge 
-                                           // if the grid is too dense, we increase the step
-    return   min_edge >= 6000 ? 100        // Short edge >= 6000mm  Main Grid: 5 x 100 = 500mm
-           : min_edge >= 1200 ? 50         // Short edge >= 1200mm  Main Grid: 5 x 50  = 250mm
-           : min_edge >= 600  ? 20         // Short edge >= 600mm   Main Grid: 5 x 20  = 100mm
-           : 10;                           // Short edge <  600mm   Main Grid: 5 x 10  =  50mm
+    const int min_edge = int(std::lround((bb.size().cast<double>() * (1.0 / scale)).minCoeff()));
+    if (min_edge <= 0)
+        return 20;
+
+    // 10 mm cells when they tile the bed. 300 mm is 30×30, not 12 mm.
+    if (min_edge % 10 == 0 && min_edge <= 400)
+        return 10;
+
+    // Prefer 5 major cells along the short edge when they tile it exactly.
+    constexpr int k_major_count = 5;
+    constexpr int k_minor_per_major = 5;
+    if (min_edge % k_major_count == 0) {
+        const int major = min_edge / k_major_count;
+        if (major % k_minor_per_major == 0)
+            return major / k_minor_per_major;
+        return std::max(1, major);
+    }
+
+    return   min_edge >= 6000 ? 100
+           : min_edge >= 1200 ? 50
+           : min_edge >= 600  ? 20
+           : 20;
+}
+
+ExPolygon Bed_2D::polygon_for_grid(const ExPolygon& poly)
+{
+    auto bundle = wxGetApp().preset_bundle;
+    const auto *model = bundle == nullptr ? nullptr
+        : bundle->printers.get_edited_preset().config.opt<ConfigOptionString>("printer_model");
+    // Matches the fillet on Co_Print_Quadro_buildplate_model.stl (center inset 6 mm).
+    constexpr double k_quadro_corner_radius_mm = 6.0;
+    if (model == nullptr || !boost::algorithm::icontains(model->value, "Quadro") || poly.contour.points.size() != 4)
+        return poly;
+
+    const float radius = float(scale_(k_quadro_corner_radius_mm));
+    const ExPolygons rounded = offset2_ex(ExPolygons{ poly }, -radius, radius, jtRound, scale_(0.25));
+    if (rounded.size() != 1 || rounded.front().contour.empty())
+        return poly;
+    return rounded.front();
 }
 
 std::vector<Polylines> Bed_2D::generate_grid(const ExPolygon& poly, const BoundingBox& bb, const Vec2d& origin, const double& step, const double& scale)

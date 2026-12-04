@@ -1099,7 +1099,7 @@ public:
         m_picking_enabled = enable;
         // Orca: invalidate hover state when dragging is toggled, otherwise if we turned off dragging
         // while hovering above a volume, the hovering state won't update even if mouse has moved away.
-        // Fixes https://github.com/OrcaSlicer/OrcaSlicer/pull/9979#issuecomment-3065575889
+        // Fixes https://github.com/CoPrintSlicer/CoPrintSlicer/pull/9979#issuecomment-3065575889
         m_hover_volume_idxs.clear();
     }
     void enable_moving(bool enable) { m_moving_enabled = enable; }
@@ -1544,6 +1544,7 @@ private:
     void _capture_scene_cache(const Camera& camera);
     void _render_background();
     void _render_bed(const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom, bool show_axes);
+    void _render_bed_svg_overlay(const Transform3d& view_matrix, const Transform3d& projection_matrix, bool bottom);
     // Build the light-space depth shadow map (consumed by gouraud/phong for object & self shadows)
     // and cast it onto the build plate. Realistic view only.
     void _render_shadows(const Transform3d& view_matrix, const Transform3d& projection_matrix);

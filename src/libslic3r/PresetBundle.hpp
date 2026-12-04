@@ -381,6 +381,8 @@ public:
 
     // Whether using bbl network for print upload
     bool use_bbl_network();
+    // CoPrint/Moonraker: print target is chosen in Start Print dialog (DeviceManager), not print_host preset.
+    bool use_device_print_flow() { return !use_bbl_network(); }
     // Whether using bbl's device tab
     bool use_bbl_device_tab();
 
@@ -456,6 +458,9 @@ public:
     // then move the new slots ahead of the mixed tail, as Sidebar::add_custom_filament does.
     void            set_num_filaments(unsigned int n, std::string new_col = "");
     void         update_num_filaments(unsigned int to_del_flament_id);
+    bool            current_printer_is_quadro() const;
+    std::string     default_filament_colour_for_slot(size_t index) const;
+    void            fill_default_filament_colours(std::vector<std::string> &colors, size_t count) const;
 
     void get_ams_cobox_infos(AMSComboInfo &combox_info);
     unsigned int sync_ams_list(std::vector<std::pair<DynamicPrintConfig *,std::string>> &unknowns, bool use_map, std::map<int, AMSMapInfo> &maps, bool enable_append, MergeFilamentInfo &merge_info, bool color_only = false);
@@ -588,7 +593,21 @@ public:
     // Load configuration that comes from a model file containing configuration, such as 3MF et al.
     // This method is called by the Plater.
     void                        load_config_model(const std::string &name, DynamicPrintConfig config, Semver file_version = Semver(), PublishedConfig *published_config = nullptr)
-        { this->load_config_file_config(name, true, std::move(config), file_version, false, published_config); }
+        { this->load_config_file_config(name, true, std::move(config), file_version, false, published_config, std::string()); }
+    // coprint_target_printer: optional Co Print printer preset to adopt for foreign projects.
+    void                        load_config_model(const std::string &name, DynamicPrintConfig config, Semver file_version, const std::string &coprint_target_printer)
+        { this->load_config_file_config(name, true, std::move(config), file_version, false, nullptr, coprint_target_printer); }
+    void                        load_config_model(const std::string &name, DynamicPrintConfig config, Semver file_version, PublishedConfig *published_config, const std::string &coprint_target_printer)
+        { this->load_config_file_config(name, true, std::move(config), file_version, false, published_config, coprint_target_printer); }
+
+    // True when printer_settings_id or printer_model already identifies a Co Print machine.
+    static bool                 config_uses_coprint_printer(const DynamicPrintConfig &config);
+    // Resolve a loaded Co Print printer preset name from a 3MF/project config, or empty.
+    std::string                 coprint_printer_preset_from_config(const DynamicPrintConfig &config) const;
+
+    // CoPrint: remap foreign printer/filament/process presets to Co Print identity
+    // after opening an external project, while preserving filament colors and slot count.
+    void                        enforce_coprint_identity(const std::string &preferred_printer_preset = {});
 
     // Load an external config file containing the print, filament and printer presets.
     // Instead of a config file, a G-code may be loaded containing the full set of parameters.
@@ -945,7 +964,7 @@ private:
     // Load print, filament & printer presets from a config. If it is an external config, then the name is extracted from the external path.
     // and the external config is just referenced, not stored into user profile directory.
     // If it is not an external config, then the config will be stored into the user profile directory.
-    void                        load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version = Semver(), bool selected = false, PublishedConfig *published_config = nullptr);
+    void                        load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version = Semver(), bool selected = false, PublishedConfig *published_config = nullptr, const std::string &coprint_target_printer = {});
     /*ConfigSubstitutions         load_config_file_config_bundle(
         const std::string &path, const boost::property_tree::ptree &tree, ForwardCompatibilitySubstitutionRule compatibility_rule);*/
 
@@ -974,6 +993,13 @@ ENABLE_ENUM_BITMASK_OPERATORS(PresetBundle::LoadConfigBundleAttribute)
 // open-coding the lookup at ghost-color, tooltip, click-gate and cache-key call sites so they all
 // agree with what the slicer sees.
 ConfigOptionInts effective_physical_extruder_map(const PresetBundle& pb);
+
+// "0.12mm Fine @BBL A1" or a bare "0.12". Empty when the text has no layer height.
+std::optional<double> layer_height_mm_from_profile_name(const std::string &name);
+// Speed, acceleration, jerk and machine limits stay on the target printer profile.
+bool                  is_coprint_kinematic_key(const std::string &key);
+// Exact height wins (Fine before High Quality). Otherwise the nearest height.
+std::string           pick_coprint_process_name(const std::vector<std::pair<std::string, double>> &candidates, double target_mm);
 
 } // namespace Slic3r
 

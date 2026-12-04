@@ -226,6 +226,8 @@ public:
     void load_ams_list(MachineObject* obj);
     std::map<int, DynamicPrintConfig> build_filament_ams_list(MachineObject* obj);
     void sync_ams_list(bool is_from_big_sync_btn = false);
+    void sync_quadro_filaments_from_printer();
+    void apply_quadro_filaments_from_printer();
     bool sync_extruder_list();
     bool is_fila_switch_ready();
     void reset_fila_switch();
@@ -243,6 +245,7 @@ public:
     // Sidebar nozzle-count badge on the extruder cards (multi-nozzle printers only).
     void set_extruder_nozzle_count(int extruder_id, int nozzle_count);
     void enable_nozzle_count_edit(bool enable);
+    void show_SEMM_buttons(bool bshow);
     void update_dynamic_filament_list();
 
     PlaterPresetComboBox *  printer_combox();
@@ -277,6 +280,7 @@ public:
     void                    update_ui_from_settings();
 	bool                    show_object_list(bool show) const;
     void                    finish_param_edit();
+    int                     editing_filament_idx() const;
 
     /**
      * @brief Automatically calculates flushing volumes
@@ -574,6 +578,7 @@ public:
     void merge(size_t obj_idx, std::vector<int> &vol_indeces);
 
     void send_to_printer(bool isall = false);
+    void send_gcode_to_device(bool upload_only = true);
     void export_gcode(bool prefer_removable);
     void export_gcode_3mf(bool export_all = false);
     void send_gcode_finish(wxString name);
@@ -625,7 +630,7 @@ public:
     /* -1: send current gcode if not specified
      * -2: send all gcode to target machine */
     int send_gcode(int plate_idx = -1, Export3mfProgressFn proFn = nullptr);
-    void send_gcode_legacy(int plate_idx = -1, Export3mfProgressFn proFn = nullptr);
+    void send_gcode_legacy(int plate_idx = -1, Export3mfProgressFn proFn = nullptr, bool use_3mf = false);
     int export_config_3mf(int plate_idx = -1, Export3mfProgressFn proFn = nullptr);
     //BBS jump to nonitor after print job finished
     void send_calibration_job_finished(wxCommandEvent &evt);
@@ -774,7 +779,8 @@ public:
     void drop_selection();
     void search(bool plater_is_active, Preset::Type  type, wxWindow *tag, TextInput *etag, wxWindow *stag);
     void mirror(Axis axis);
-    void split_object(bool auto_drop = true);
+    void split_object();
+    void split_object(bool auto_drop);
     void split_object(int obj_idx, bool auto_drop = true);
     void split_volume();
     void optimize_rotation();
@@ -790,6 +796,7 @@ public:
     bool can_delete() const;
     bool can_delete_all() const;
     bool can_add_model() const;
+    bool can_fix_through_netfabb() const;
     bool can_add_plate() const;
     bool can_delete_plate() const;
     // Undoable rename; use for user edits instead of PartPlate::set_plate_name().

@@ -1,0 +1,69 @@
+{
+  "brands": ["Generic", "Co Print"],
+  "types": {
+    "PLA": {
+      "temp_min": 190,
+      "temp_max": 240,
+      "pressure_advance": 0.044,
+      "flow_temp": 220
+    },
+    "PLA-HF": {
+      "temp_min": 190,
+      "temp_max": 240,
+      "pressure_advance": 0.06
+    },
+    "PLA-CF": {
+      "temp_min": 190,
+      "temp_max": 240,
+      "pressure_advance": 0.06
+    },
+    "PETG": {
+      "temp_min": 190,
+      "temp_max": 240,
+      "pressure_advance": 0.06
+    },
+    "PETG-CF": {
+      "temp_min": 190,
+      "temp_max": 240,
+      "pressure_advance": 0.06
+    },
+    "ABS": {
+      "temp_min": 190,
+      "temp_max": 240,
+      "pressure_advance": 0.06
+    },
+    "TPU": {
+      "temp_min": 190,
+      "temp_max": 240,
+      "pressure_advance": 0.06
+    }
+  },
+  "colors": {
+    "White": "#ffffff",
+    "Beige": "#f0b89e",
+    "Light Gray": "#959696",
+    "Yellow": "#fcf503",
+    "Sunflower Yellow": "#dead02",
+    "Pumpkin Orange": "#e07502",
+    "Orange": "#e05502",
+    "Gold": "#d19004",
+    "Bright Green": "#8ece03",
+    "Green": "#02a32a",
+    "Dark Green": "#014d06",
+    "Pink": "#c7485d",
+    "Magenta": "#ab0567",
+    "Red": "#ff1900",
+    "Maroon": "#570202",
+    "Purple": "#2c1c63",
+    "Turquoise": "#25b0a6",
+    "Cyan": "#069fc9",
+    "Cobalt Blue": "#069fc9",
+    "Blue": "#0000b5",
+    "Brown": "#82402f",
+    "Cocoa": "#402e1d",
+    "Bronze": "#cd7f32",
+    "Gray": "#575757",
+    "Silver": "#959696",
+    "Black": "#000000"
+  }
+}

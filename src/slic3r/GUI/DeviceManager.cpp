@@ -737,6 +737,8 @@ MachineObject::~MachineObject()
         delete *m_command_error_code_dlgs.begin();/*element will auto remove from m_command_error_code_dlgs on deleted*/
     }
 
+    m_token.reset();
+
     {
         delete m_lamp;
         m_lamp = nullptr;
@@ -1694,14 +1696,42 @@ int MachineObject::command_stop_buzzer()
 
 int MachineObject::command_set_bed(int temp)
 {
-    if (!m_agent) return -1;
-    return command_with_dialog(m_agent->command_set_bed(get_dev_id(), temp, m_support_mqtt_bet_ctrl, MachineObject::m_sequence_id++, is_lan_mode_printer()));
+    const bool moonraker = m_agent && m_agent->get_printer_agent()
+        && m_agent->get_printer_agent()->get_agent_info().id == "moonraker";
+    if (m_agent && !moonraker)
+        return command_with_dialog(m_agent->command_set_bed(get_dev_id(), temp, m_support_mqtt_bet_ctrl, MachineObject::m_sequence_id++, is_lan_mode_printer()));
+
+    if (m_support_mqtt_bet_ctrl)
+    {
+        json j;
+        j["print"]["command"] = "set_bed_temp";
+        j["print"]["temp"] = temp;
+        j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+        const int ret = this->publish_json(j);
+        if (ret == 0 && m_bed)
+            m_bed->set_target_temp(static_cast<float>(temp));
+        return ret;
+    }
+
+    std::string gcode_str = (boost::format("M140 S%1%\n") % temp).str();
+    const int   ret        = this->publish_gcode(gcode_str);
+    if (ret == 0 && m_bed)
+        m_bed->set_target_temp(static_cast<float>(temp));
+    return ret;
 }
 
 int MachineObject::command_set_nozzle(int temp)
 {
-    if (!m_agent) return -1;
-    return command_with_dialog(m_agent->command_set_nozzle(get_dev_id(), temp, MachineObject::m_sequence_id++, is_lan_mode_printer()));
+    const bool moonraker = m_agent && m_agent->get_printer_agent()
+        && m_agent->get_printer_agent()->get_agent_info().id == "moonraker";
+    if (m_agent && !moonraker)
+        return command_with_dialog(m_agent->command_set_nozzle(get_dev_id(), temp, MachineObject::m_sequence_id++, is_lan_mode_printer()));
+
+    std::string gcode_str = (boost::format("M104 S%1%\n") % temp).str();
+    const int   ret       = this->publish_gcode(gcode_str);
+    if (ret == 0 && m_extder_system)
+        m_extder_system->set_extder_target_temp(MAIN_EXTRUDER_ID, temp);
+    return ret;
 }
 
 int MachineObject::command_set_nozzle_new(int nozzle_id, int temp)
@@ -1714,7 +1744,10 @@ int MachineObject::command_set_nozzle_new(int nozzle_id, int temp)
     j["print"]["extruder_index"] = nozzle_id;
     j["print"]["target_temp"]    = temp;
 
-    return this->publish_json(j, 1);
+    const int ret = this->publish_json(j, 1);
+    if (ret == 0 && m_extder_system)
+        m_extder_system->set_extder_target_temp(nozzle_id, temp);
+    return ret;
 }
 
 int MachineObject::command_refresh_nozzle(){
@@ -2023,10 +2056,80 @@ int MachineObject::command_ams_air_print_detect(bool air_print_detect)
 
 int MachineObject::command_axis_control(std::string axis, double unit, double input_val, int speed)
 {
-    if (!m_agent) return -1;
-    return command_with_dialog(m_agent->command_axis_control(get_dev_id(), axis, unit, input_val, speed, is_core_xy(),
-                                                             m_support_mqtt_axis_control, MachineObject::m_sequence_id++,
-                                                             is_lan_mode_printer()));
+    const bool moonraker_agent = m_agent && m_agent->get_printer_agent()
+        && m_agent->get_printer_agent()->get_agent_info().id == "moonraker";
+    if (m_agent && !moonraker_agent)
+        return command_with_dialog(m_agent->command_axis_control(get_dev_id(), axis, unit, input_val, speed, is_core_xy(),
+                                                                 m_support_mqtt_axis_control, MachineObject::m_sequence_id++,
+                                                                 is_lan_mode_printer()));
+
+    auto normalize_decimal_separator = [](std::string s) {
+        for (char &ch : s) {
+            if (ch == ',')
+                ch = '.';
+        }
+        return s;
+    };
+
+    const bool moonraker_klipper_jog =
+        m_agent && m_agent->get_printer_agent() && m_agent->get_printer_agent()->get_agent_info().id == "moonraker" &&
+        !m_support_mqtt_axis_control;
+    if (moonraker_klipper_jog) {
+        if (axis != "X" && axis != "Y" && axis != "Z" && axis != "E")
+            return -1;
+        double value = input_val * unit;
+        if (!is_core_xy()) {
+            if (axis.compare("Y") == 0 || axis.compare("Z") == 0)
+                value = -1.0 * value;
+        }
+        char move_cmd[64];
+        std::snprintf(move_cmd, sizeof(move_cmd), "G1 %s%.3f F%d", axis.c_str(), value, speed);
+        const std::string gcode = "G91\n" + normalize_decimal_separator(move_cmd) + "\nG90\n";
+        return this->publish_gcode(gcode);
+    }
+
+    if (m_support_mqtt_axis_control)
+    {
+        json j;
+        j["print"]["command"] = "xyz_ctrl";
+        j["print"]["axis"] = axis;
+        j["print"]["dir"] = input_val > 0 ? 1 : -1;
+        j["print"]["mode"] = (std::abs(input_val) >= 10) ? 1 : 0;
+        j["print"]["sequence_id"] = std::to_string(MachineObject::m_sequence_id++);
+        return this->publish_json(j);
+    }
+
+    double value = input_val;
+    if (!is_core_xy()) {
+        if ( axis.compare("Y") == 0
+            || axis.compare("Z")  == 0) {
+            value = -1.0 * input_val;
+        }
+    }
+
+    if (axis.compare("X") == 0
+        || axis.compare("Y") == 0
+        || axis.compare("Z") == 0) {
+        char move_cmd[64];
+        std::snprintf(move_cmd, sizeof(move_cmd), "G1 %s%0.1f F%d", axis.c_str(), value * unit, speed);
+        const std::string gcode =
+            "M211 S\n"
+            "M211 X1 Y1 Z1\n"
+            "M1002 push_ref_mode\n"
+            "G91\n" + normalize_decimal_separator(move_cmd) + "\n"
+            "M1002 pop_ref_mode\n"
+            "M211 R\n";
+        return this->publish_gcode(gcode);
+    }
+    else if (axis.compare("E") == 0) {
+        char extrude_cmd[64];
+        std::snprintf(extrude_cmd, sizeof(extrude_cmd), "G0 %s%0.1f F%d", axis.c_str(), value * unit, speed);
+        const std::string gcode = "M83\n" + normalize_decimal_separator(extrude_cmd) + "\n";
+        return this->publish_gcode(gcode);
+    }
+    else {
+        return -1;
+    }
 }
 
 int MachineObject::command_extruder_control(int nozzle_id, double val)
@@ -2710,6 +2813,7 @@ int MachineObject::connect()
     std::string input = get_dev_ip();
 
     bool use_ssl = input.rfind("https", 0) == 0;
+    bool preset_set_ssl = false;
 
     // This strips out the http/https prefix
     std::string host = Http::get_host_from_url(input, &port);
@@ -2738,6 +2842,7 @@ int MachineObject::connect()
             !print_host.empty() && dev_id_from_address(print_host, config.opt_string("printhost_port")) == get_dev_id()) {
             password = config.opt_string("printhost_apikey");
             use_ssl  = boost::istarts_with(print_host, "https://");
+            preset_set_ssl = true;
             if (password != get_access_code())
                 set_access_code(password);
         }
@@ -2745,6 +2850,11 @@ int MachineObject::connect()
 
     if (host.empty())
         host = get_dev_ip();
+
+    // Moonraker-style agents remember the user's http/https choice on the machine. A bare
+    // address has no scheme, so use that flag. Bambu connections keep the URL/preset result.
+    if (connects_through_moonraker_agent(agent_id) && !preset_set_ssl && input.rfind("http", 0) != 0)
+        use_ssl = local_use_ssl;
 
     if (m_agent) {
         try {
@@ -3010,7 +3120,9 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                                 if (print_json.is_need_request()) {
                                     BOOST_LOG_TRIVIAL(trace) << "parse_json: need request pushall, count = " << parse_msg_count;
                                     // request new push
-                                    GUI::wxGetApp().CallAfter([this]{
+                                    GUI::wxGetApp().CallAfter([this, token = std::weak_ptr<int>(m_token)]{
+                                        if (token.expired())
+                                            return;
                                         this->command_request_push_all();
                                     });
                                     return -1;
@@ -3181,12 +3293,15 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     if ((!check_version_valid() && get_version_retry-- >= 0)
                         && get_version_result) {
                             BOOST_LOG_TRIVIAL(info) << "get_version_retry = " << get_version_retry;
-                            boost::thread retry = boost::thread([this] {
+                            boost::thread retry = boost::thread([this, token = std::weak_ptr<int>(m_token)] {
                                 boost::this_thread::sleep_for(boost::chrono::milliseconds(RETRY_INTERNAL));
-                                GUI::wxGetApp().CallAfter([this] {
+                                GUI::wxGetApp().CallAfter([this, token] {
+                                    if (token.expired())
+                                        return;
                                     this->command_get_version(false);
                             });
                         });
+                            retry.detach();
                     }
                 }
                 std::string version = parse_version();
@@ -3477,9 +3592,11 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                     }
                     if (jj.contains("mc_remaining_time")) {
                         if (jj["mc_remaining_time"].is_string())
-                            mc_left_time = stoi(j["print"]["mc_remaining_time"].get<std::string>()) * 60;
+                            mc_left_time = stoi(jj["mc_remaining_time"].get<std::string>()) * 60;
                         else if (jj["mc_remaining_time"].is_number_integer())
-                            mc_left_time = j["print"]["mc_remaining_time"].get<int>() * 60;
+                            mc_left_time = jj["mc_remaining_time"].get<int>() * 60;
+                        else if (jj["mc_remaining_time"].is_number())
+                            mc_left_time = static_cast<int>(std::round(jj["mc_remaining_time"].get<double>())) * 60;
                     }
                     if (jj.contains("print_error")) {
                         if (jj["print_error"].is_number())
@@ -3572,7 +3689,9 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                                 }
                                 if (last_online_version != online_version) {
                                     last_online_version = online_version;
-                                    GUI::wxGetApp().CallAfter([this] {
+                                    GUI::wxGetApp().CallAfter([this, token = std::weak_ptr<int>(m_token)] {
+                                        if (token.expired())
+                                            return;
                                         this->command_get_version();
                                         });
                                 }
@@ -3597,6 +3716,20 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 
                     if (jj.contains("subtask_name")) {
                         subtask_name = jj["subtask_name"].get<std::string>();
+                    }
+
+                    // Moonraker file metadata: thumbnail and estimated print time
+                    if (jj.contains("slice_info_thumbnail_url") || jj.contains("slice_info_prediction")) {
+                        if (slice_info == nullptr)
+                            slice_info = new BBLSliceInfo();
+                        if (jj.contains("slice_info_thumbnail_url") && jj["slice_info_thumbnail_url"].is_string()) {
+                            const std::string url = jj["slice_info_thumbnail_url"].get<std::string>();
+                            if (!url.empty())
+                                slice_info->thumbnail_url = url;
+                        }
+                        if (jj.contains("slice_info_prediction") && jj["slice_info_prediction"].is_number()) {
+                            slice_info->prediction = jj["slice_info_prediction"].get<int>();
+                        }
                     }
 
                     if (!key_field_only) {
@@ -3866,7 +3999,9 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                             if (jj["upgrade_state"].contains("dis_state")) {
                                 if ((int)upgrade_display_state != jj["upgrade_state"]["dis_state"].get<int>()
                                     && jj["upgrade_state"]["dis_state"].get<int>() == 3) {
-                                    GUI::wxGetApp().CallAfter([this] {
+                                    GUI::wxGetApp().CallAfter([this, token = std::weak_ptr<int>(m_token)] {
+                                        if (token.expired())
+                                            return;
                                         this->command_get_version();
                                         });
                                 }
@@ -3993,6 +4128,30 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
                                     for (auto res : ipcam["resolution_supported"])
                                         resolution_supported.emplace_back(res.get<std::string>());
                                     camera_resolution_supported.swap(resolution_supported);
+                                }
+                                if (ipcam.contains("stream_url") && ipcam["stream_url"].is_string()) {
+                                    camera_stream_urls = { ipcam["stream_url"].get<std::string>() };
+                                }
+                                if (ipcam.contains("snapshot_url") && ipcam["snapshot_url"].is_string()) {
+                                    camera_snapshot_urls = { ipcam["snapshot_url"].get<std::string>() };
+                                }
+                                if (ipcam.contains("streams") && ipcam["streams"].is_array()) {
+                                    std::vector<std::string> stream_urls;
+                                    std::vector<std::string> snapshot_urls;
+                                    for (const auto &stream : ipcam["streams"]) {
+                                        if (!stream.is_object())
+                                            continue;
+                                        if (stream.value("enabled", true) == false)
+                                            continue;
+                                        const std::string stream_url = stream.value("stream_url", "");
+                                        const std::string snapshot_url = stream.value("snapshot_url", "");
+                                        if (!stream_url.empty())
+                                            stream_urls.emplace_back(stream_url);
+                                        if (!snapshot_url.empty())
+                                            snapshot_urls.emplace_back(snapshot_url);
+                                    }
+                                    camera_stream_urls.swap(stream_urls);
+                                    camera_snapshot_urls.swap(snapshot_urls);
                                 }
                                 if (ipcam.contains("liveview")) {
                                     char const *local_protos[] = {"none", "disabled", "local", "rtsps", "rtsp"};

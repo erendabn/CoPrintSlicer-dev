@@ -190,6 +190,16 @@ void NetworkAgentFactory::register_all_agents()
                                             // for K-series boards with CFS support.
     register_agent<MoonrakerPrinterAgent>();
 
+    // CoPrint printers use the same local Moonraker/Klipper transport.
+    register_printer_agent(COPRINT_PRINTER_AGENT_ID, "CoPrint",
+                           [](std::shared_ptr<ICloudServiceAgent> cloud_agent,
+                              const std::string&                  log_dir) -> std::shared_ptr<IPrinterAgent> {
+                               auto agent = std::make_shared<MoonrakerPrinterAgent>(log_dir);
+                               if (cloud_agent)
+                                   agent->set_cloud_agent(cloud_agent);
+                               return agent;
+                           });
+
     // Keep BBL as a built-in option. Python printer-agent plugins with the
     // same AgentInfo ID are listed separately under the plugin registry key.
     {

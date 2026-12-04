@@ -89,6 +89,10 @@ class MachineInfoPanel : public wxPanel
 {
 protected:
     wxPanel *       m_panel_caption;
+    wxBoxSizer*     m_top_sizer = nullptr;
+    wxBoxSizer*     m_main_sizer = nullptr;
+    wxBoxSizer*     m_main_left_sizer = nullptr;
+    wxBoxSizer*     m_main_right_sizer = nullptr;
     wxStaticBitmap *m_upgrade_status_img;
     wxStaticText *  m_caption_text;
     wxStaticBitmap *m_printer_img;
@@ -231,6 +235,7 @@ public:
     void msw_rescale();
     void update(MachineObject *obj);
     void update_version_text(MachineObject *obj);
+    void fetch_coprint_model_info(MachineObject *obj);
     void update_ams_ext(MachineObject *obj);
     void show_status(int status, std::string upgrade_status_str = "");
     void show_ams(bool show = false, bool force_update = false);
@@ -243,6 +248,10 @@ public:
     MachineObject *m_obj{nullptr};
     FirmwareInfo  m_ota_info;
     FirmwareInfo  m_ams_info;
+    std::string   m_coprint_info_host;
+    wxString      m_coprint_model_text;
+    bool          m_coprint_info_fetching { false };
+    bool          m_coprint_info_requested { false };
 
     bool is_upgrading = false;
 

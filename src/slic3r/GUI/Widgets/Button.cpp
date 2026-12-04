@@ -56,7 +56,8 @@ Button::Button(wxWindow* parent, wxString text, wxString icon, long style, int i
 bool Button::Create(wxWindow* parent, wxString text, wxString icon, long style, int iconSize, wxWindowID btn_id)
 {
     StaticBox::Create(parent, btn_id, wxDefaultPosition, wxDefaultSize, style);
-    state_handler.attach(std::vector<StateColor const*>{&text_color});
+    SetCursor(wxCursor(wxCURSOR_HAND));
+    state_handler.attach(std::vector<StateColor const *>{&text_color});
     state_handler.update_binds();
     // BBS set default font
     SetFont(Label::Body_14);
@@ -149,6 +150,13 @@ void Button::SetTextColorNormal(wxColor const& color)
 
 bool Button::Enable(bool enable)
 {
+    if (!enable) {
+        pressedDown = false;
+        if (HasCapture())
+            ReleaseMouse();
+        state_handler.set_state(0, StateHandler::Pressed | StateHandler::Hovered);
+    }
+
     bool result = wxWindow::Enable(enable);
     if (result) {
         wxCommandEvent e(EVT_ENABLE_CHANGED);
@@ -392,6 +400,7 @@ void Button::render(wxDC& dc)
         dc.SetPen(wxPen(*wxLIGHT_GREY));
         dc.DrawRectangle(pt, textSize.GetSize());
 #endif
+        // Removed macOS-specific Y offsets for consistent vertical centering across all platforms
         dc.DrawText(text, pt);
     }
     if (m_show_indicator) {
@@ -476,15 +485,23 @@ void Button::mouseReleased(wxMouseEvent& event)
         pressedDown = false;
         if (HasCapture())
             ReleaseMouse();
-        if (wxRect({0, 0}, GetSize()).Contains(event.GetPosition()))
+        const wxPoint pos = event.GetPosition();
+        const wxRect bounds({0, 0}, GetSize());
+        state_handler.set_state(0, StateHandler::Pressed);
+        if (!bounds.Contains(pos))
+            state_handler.set_state(0, StateHandler::Hovered);
+        wxRect hit_rect = bounds;
+        hit_rect.Inflate(FromDIP(8));
+        if (hit_rect.Contains(pos))
             sendButtonEvent();
     }
 }
 
 void Button::mouseCaptureLost(wxMouseCaptureLostEvent& event)
 {
-    wxMouseEvent evt;
-    mouseReleased(evt);
+    pressedDown = false;
+    state_handler.set_state(0, StateHandler::Pressed);
+    Refresh();
 }
 
 void Button::keyDownUp(wxKeyEvent& event)
@@ -565,9 +582,7 @@ void Button::OnParentMotion(wxMouseEvent& event)
             tipWindow->SetLabel(tip);
         }
 
-        // Position tooltip relative to the button widget itself rather than
-        // using wxGetMousePosition() which returns (0,0) on Wayland.
-        tipWindow->Position(this->ClientToScreen(wxPoint(0, 0)), this->GetSize());
+        tipWindow->Position(wxGetMousePosition(), wxSize(0, 0));
         tipWindow->Popup();
     } else {
         if (tipWindow) {

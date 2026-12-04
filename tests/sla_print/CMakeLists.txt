@@ -11,6 +11,14 @@ endif ()
 
 set_property(TARGET ${_TEST_NAME}_tests PROPERTY FOLDER "tests")
 
-orcaslicer_copy_test_dlls()
+if (WIN32)
+	if ("${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
+		coprintslicer_copy_dlls(COPY_DLLS "Debug" "d" output_dlls_Debug)
+	elseif("${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
+		coprintslicer_copy_dlls(COPY_DLLS "RelWithDebInfo" "" output_dlls_Release)
+	else()
+		coprintslicer_copy_dlls(COPY_DLLS "Release" "" output_dlls_Release)
+	endif()
+endif()
 
-orcaslicer_discover_tests(${_TEST_NAME}_tests)
+catch_discover_tests(${_TEST_NAME}_tests)

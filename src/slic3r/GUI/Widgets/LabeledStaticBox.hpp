@@ -46,6 +46,8 @@ public:
 
     void SetBorderColor(StateColor const &color);
 
+    void SetTextColor(StateColor const &color);
+
     bool SetFont(const wxFont &set_font) override;
 
     bool Enable(bool enable) override;

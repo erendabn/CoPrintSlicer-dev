@@ -1471,7 +1471,7 @@ void AMSMaterialsSetting::Popup(wxString filament, wxString sn, wxString temp_mi
         }
         
         static const std::vector<wxString> sorted_vendors { "Generic" };
-        static const std::vector<wxString> sorted_types { "PLA", "PETG", "ABS", "TPU" };
+        static const std::vector<wxString> sorted_types { "PLA", "PLA-HF", "PLA-CF", "PETG", "ABS", "TPU" };
         auto priority_rank = [](const std::vector<wxString>& priorities, const wxString& value) {
             const auto iter = std::find_if(priorities.begin(), priorities.end(), [&value](const wxString& priority) {
                 return priority.CmpNoCase(value) == 0;

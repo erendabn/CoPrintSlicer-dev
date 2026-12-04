@@ -103,6 +103,9 @@ struct KeyChord;
 #ifdef __WXGTK__
 class ResizeEdgePanel;
 #endif
+namespace DeviceDashboard {
+class MoonrakerDeviceController;
+}
 
 enum QuickSlice
 {
@@ -330,7 +333,7 @@ protected:
     virtual void on_dpi_changed(const wxRect &suggested_rect) override;
     virtual void on_sys_color_changed() override;
 
-#ifdef __WXMSW__
+#if defined(_WIN32) || defined(__WXMSW__)
     WXLRESULT MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lParam) override;
 #endif
 
@@ -362,7 +365,8 @@ public:
         eSendToPrinterAll    = 6,
         eUploadGcode         = 7,
         eExportAllSlicedFile = 8,
-        ePrintMultiMachine   = 9
+        ePrintMultiMachine   = 9,
+        eSendGcodeFile       = 10
     };
 
     void update_layout();
@@ -385,6 +389,7 @@ public:
 
 	void        update_title_colour_after_set_title();
     void        show_option(bool show);
+    void        update_device_refresh_button();
     void        init_tabpanel();
     void        create_preset_tabs();
     //BBS: GUI refactor
@@ -498,7 +503,14 @@ public:
     // True while either of the two tabs backed by m_plater is selected.
     bool is_prepare_or_preview_tab() const;
     PluginPages& plugin_pages() { return m_plugin_pages; }
+    DeviceDashboard::MoonrakerDeviceController* coprint_device_controller();
+    // Create home / project / camera / printer WebViews after this frame is shown.
+    void ensure_startup_web_views();
 
+private:
+    void ensure_printer_web_view_created();
+
+public:
     PA_Calibration_Dlg* m_pa_calib_dlg{ nullptr };
     FlowRateCalibrationDialog* m_flow_rate_calib_dlg{ nullptr };
     Temp_Calibration_Dlg* m_temp_calib_dlg{ nullptr };
@@ -556,6 +568,9 @@ public:
     SideButton* m_slice_option_btn{ nullptr };
     SideButton* m_print_btn{ nullptr };
     SideButton* m_print_option_btn{ nullptr };
+    wxPanel*    m_print_panel{ nullptr };
+    wxPanel*    m_device_refresh_panel{ nullptr };
+    SideButton* m_device_refresh_btn{ nullptr };
 
     SidePopup*  m_slice_option_pop_up{ nullptr };
 

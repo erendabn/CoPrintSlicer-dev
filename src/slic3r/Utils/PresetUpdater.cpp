@@ -20,6 +20,7 @@
 #include "libslic3r/Config.hpp"
 #include <set>
 #include <string>
+#include <regex>
 #include <thread>
 #include <mutex>
 #include <unordered_map>
@@ -46,6 +47,7 @@
 #include "libslic3r_version.h"
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/UpdateDialogs.hpp"
 #include "slic3r/GUI/Plater.hpp"
@@ -142,9 +144,14 @@ struct Update
 	//BBS: add directory support
 	void install() const
 	{
-        if (is_directory) {
-            copy_directory_recursively(source, target, file_filter);
-        } else {
+	    if (is_directory) {
+            if (!fs::exists(source) || !fs::is_directory(source)) {
+                BOOST_LOG_TRIVIAL(info) << format("PresetUpdater: skip missing directory %1%", source);
+                return;
+            }
+            copy_directory_recursively(source, target, file_filter, true);
+        }
+        else {
             copy_file_fix(source, target);
 
             // A vendor must be installed in exactly one form. Remove the
@@ -281,6 +288,7 @@ struct PresetUpdater::priv
 	void parse_version_string(const std::string& body) const;
     void sync_resources(std::string http_url, std::map<std::string, Resource> &resources, bool check_patch = false,  std::string current_version="", std::string changelog_file="");
     void sync_vendor_config(const std::string& vendor_id);
+    void sync_config();
     void check_new_vendors(const std::set<std::string>& system_vendors,
                             std::function<void(std::vector<std::string>, bool)> callback);
     void sync_tooltip(std::string http_url, std::string language);
@@ -309,8 +317,13 @@ PresetUpdater::priv::priv()
 	enabled_version_check = true;
 	set_download_prefs(GUI::wxGetApp().app_config);
 	// Install indicies from resources. Only installs those that are either missing or older than in resources.
-	check_installed_vendor_profiles();
-    perform_updates(get_printer_config_updates(), false);
+	// Do not let a missing vendor folder (Custom.json without Custom/) abort OnInit.
+	try {
+		check_installed_vendor_profiles();
+		perform_updates(get_printer_config_updates(), false);
+	} catch (const std::exception &e) {
+		BOOST_LOG_TRIVIAL(error) << format("[Orca Updater]:startup profile install failed: %1%", e.what());
+	}
 	// Load indices from the cache directory.
 	//index_db = Index::load_db();
 }
@@ -639,7 +652,7 @@ void PresetUpdater::priv::sync_resources(std::string http_url, std::map<std::str
 
                 boost::nowide::ofstream c;
                 c.open(changelog_file, std::ios::out | std::ios::trunc);
-                c << j.dump(1, '\t') << std::endl;
+                c << std::setw(4) << j << std::endl;
                 c.close();
             }
             catch(std::exception &err) {
@@ -654,7 +667,126 @@ void PresetUpdater::priv::sync_resources(std::string http_url, std::map<std::str
     }
 }
 
-// Orca: per-vendor config update check
+void PresetUpdater::priv::sync_config()
+{
+    auto cache_profile_path        = cache_path;
+    auto cache_profile_update_file = cache_path / "profiles_update.json";
+    std::string asset_name;
+    if (fs::exists(cache_profile_update_file)) {
+        try {
+            boost::nowide::ifstream f(cache_profile_update_file.string());
+            json                    data = json::parse(f);
+            if (data.contains("name"))
+                asset_name = data["name"].get<std::string>();
+            f.close();
+        } catch (const std::exception& ex) {
+            BOOST_LOG_TRIVIAL(error) << "[Orca Updater]: failed to read profiles_update.json when sync_config: " << ex.what() << std::endl;
+        } catch (...) {
+            // catch any other errors (that we have no information about)
+            BOOST_LOG_TRIVIAL(error) << "[Orca Updater]: unknown failure when reading profiles_update.json in sync_config" << std::endl;
+        }
+    }
+    AppConfig *app_config = GUI::wxGetApp().app_config;
+
+    auto profile_update_url = app_config->profile_update_url() + "/" + SoftFever_VERSION;
+    // parse the assets section and get the latest asset by comparing the name
+
+    Http::get(profile_update_url)
+        .on_error([cache_profile_path, cache_profile_update_file](std::string body, std::string error, unsigned http_status) {
+            // Orca: we check the response body to see if it's "Not Found", if so, it means for the current Orca version we don't have OTA
+            // updates, we can delete the cache file
+            if (!body.empty()) {
+                try {
+                    json j = json::parse(body);
+                    if (j.contains("message") && j["message"].get<std::string>() == "Not Found") {
+                        // The current Orca version does not have any OTA updates, delete the cache file
+                        if (fs::exists(cache_profile_path / "profiles"))
+                            fs::remove_all(cache_profile_path / "profiles");
+                        if (fs::exists(cache_profile_update_file))
+                            fs::remove(cache_profile_update_file);
+                    }
+                } catch (...) {}
+            }
+            BOOST_LOG_TRIVIAL(info) << format("Error getting: `%1%`: HTTP %2%, %3%", "sync_config_orca", http_status, error);
+        })
+        .timeout_connect(5)
+        .on_complete([this, asset_name, cache_profile_path, cache_profile_update_file](std::string body, unsigned http_status) {
+            // Http response OK
+            if (http_status != 200)
+                return;
+            try {
+                json j = json::parse(body);
+
+                struct update
+                {
+                    std::string url;
+                    std::string name;
+                    int         ver = -9999;
+                } latest_update;
+
+                if (!(j.contains("message") && j["message"].get<std::string>() == "Not Found")) {
+                    json assets = j.at("assets");
+                    if (assets.is_array()) {
+                        for (auto asset : assets) {
+                            std::string name          = asset["name"].get<std::string>();
+                            int         versionNumber = -1;
+                            std::regex  regexPattern("coprintslicer-profiles_ota_.*\\.([0-9]+)\\.zip$");
+                            std::smatch matches;
+                            if (std::regex_search(name, matches, regexPattern) && matches.size() > 1) {
+                                versionNumber = std::stoi(matches[1].str());
+                            }
+                            if (versionNumber > 0 && versionNumber > latest_update.ver) {
+                                latest_update.url  = asset["browser_download_url"].get<std::string>();
+                                latest_update.name = name;
+                                latest_update.ver  = versionNumber;
+                            }
+                        }
+                    }
+                }
+
+                if (cancel)
+                    return;
+
+                if (latest_update.ver > 0) {
+                    if (latest_update.name == asset_name)
+                        return;
+                    if (fs::exists(cache_profile_path / "profiles"))
+                        fs::remove_all(cache_profile_path / "profiles");
+                    fs::create_directories(cache_profile_path / "profiles");
+                    // download the file
+                    std::string download_url  = latest_update.url;
+                    std::string download_file = (cache_path / (latest_update.name + TMP_EXTENSION)).string();
+                    if (!get_file(download_url, download_file)) {
+                        return;
+                    }
+
+                    // extract the file downloaded
+                    BOOST_LOG_TRIVIAL(info) << "[Orca Updater]start to unzip the downloaded file " << download_file;
+                    if (!extract_file(download_file, cache_profile_path)) {
+                        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater]extract downloaded file"
+                                                   << " failed, path: " << download_file;
+                        return;
+                    }
+                    BOOST_LOG_TRIVIAL(info) << "[Orca Updater]finished unzip the downloaded file " << download_file;
+                    boost::nowide::ofstream f(cache_profile_update_file.string());
+                    json                    data;
+                    data["name"] = latest_update.name;
+                    f << data << std::endl;
+                    f.close();
+                } else {
+                    // The current Orca version does not have any OTA updates, delete the cache file
+                    if (fs::exists(cache_profile_path / "profiles"))
+                        fs::remove_all(cache_profile_path / "profiles");
+                    if (fs::exists(cache_profile_update_file))
+                        fs::remove(cache_profile_update_file);
+                }
+
+            } catch (...) {}
+        })
+        .perform_sync();
+}
+
+
 void PresetUpdater::priv::sync_vendor_config(const std::string& vendor_id)
 {
     if (!enabled_config_update) return;
@@ -666,7 +798,11 @@ void PresetUpdater::priv::sync_vendor_config(const std::string& vendor_id)
     };
 
     AppConfig *app_config = GUI::wxGetApp().app_config;
-    std::string url = app_config->profile_update_url()
+    const std::string profile_url = app_config->profile_update_url();
+    // CoPrint profile zips come from the GitHub release feed handled by sync_config().
+    if (profile_url.find("github.com") != std::string::npos)
+        return;
+    std::string url = profile_url
         + "?vendor=" + Http::url_encode(vendor_id)
         + "&orca_version=" + Http::url_encode(SoftFever_VERSION);
 
@@ -783,6 +919,7 @@ void PresetUpdater::priv::sync_vendor_config(const std::string& vendor_id)
     });
 }
 
+
 void PresetUpdater::priv::sync_tooltip(std::string http_url, std::string language)
 {
     try {
@@ -824,22 +961,14 @@ bool PresetUpdater::priv::get_cached_plugins_version(std::string& cached_version
 
 #if defined(_MSC_VER) || defined(_WIN32)
     network_library = cache_folder.string() + "/bambu_networking.dll";
-    player_library  = cache_folder.string() + "/BambuSource.dll";
-    live555_library = cache_folder.string() + "/live555.dll";
 #elif defined(__WXMAC__)
     network_library = cache_folder.string() + "/libbambu_networking.dylib";
-    player_library  = cache_folder.string() + "/libBambuSource.dylib";
-    live555_library = cache_folder.string() + "/liblive555.dylib";
 #else
     network_library = cache_folder.string() + "/libbambu_networking.so";
-    player_library  = cache_folder.string() + "/libBambuSource.so";
-    live555_library = cache_folder.string() + "/liblive555.so";
 #endif
 
     std::string changelog_file = cache_folder.string() + "/network_plugins.json";
     if (boost::filesystem::exists(network_library)
-        && boost::filesystem::exists(player_library)
-        && boost::filesystem::exists(live555_library)
         && boost::filesystem::exists(changelog_file))
     {
         has_plugins = true;
@@ -870,7 +999,7 @@ void PresetUpdater::priv::sync_plugins(std::string http_url, std::string plugin_
         BOOST_LOG_TRIVIAL(info) << "non need to sync plugins for there is no plugins currently.";
         return;
     }
-    std::string curr_version = GUI::wxGetApp().use_legacy_network_plugin() ? BAMBU_NETWORK_AGENT_VERSION_LEGACY : get_latest_network_version();
+    std::string curr_version = NetworkAgent::use_legacy_network ? BAMBU_NETWORK_AGENT_VERSION_LEGACY : get_latest_network_version();
     std::string using_version = curr_version.substr(0, 9) + "00";
     auto cache_plugin_folder = cache_path / "plugins";
 
@@ -931,7 +1060,7 @@ void PresetUpdater::priv::sync_plugins(std::string http_url, std::string plugin_
     }
 
 #if defined(__WINDOWS__)
-    if (GUI::wxGetApp().is_running_on_arm64() && !GUI::wxGetApp().use_legacy_network_plugin()) {
+    if (GUI::wxGetApp().is_running_on_arm64() && !NetworkAgent::use_legacy_network) {
         //set to arm64 for plugins
         std::map<std::string, std::string> current_headers = Slic3r::Http::get_extra_headers();
         current_headers["X-BBL-OS-Type"] = "windows_arm";
@@ -951,7 +1080,7 @@ void PresetUpdater::priv::sync_plugins(std::string http_url, std::string plugin_
         BOOST_LOG_TRIVIAL(warning) << format("[Orca Updater] sync_plugins: %1%", e.what());
     }
 #if defined(__WINDOWS__)
-    if (GUI::wxGetApp().is_running_on_arm64() && !GUI::wxGetApp().use_legacy_network_plugin()) {
+    if (GUI::wxGetApp().is_running_on_arm64() && !NetworkAgent::use_legacy_network) {
         //set back
         std::map<std::string, std::string> current_headers = Slic3r::Http::get_extra_headers();
         current_headers["X-BBL-OS-Type"] = "windows";
@@ -1051,17 +1180,32 @@ void PresetUpdater::priv::sync_printer_config(std::string http_url)
 
 bool PresetUpdater::priv::install_bundles_rsrc(const std::vector<std::string>& bundles, bool snapshot) const
 {
-	// Use the Core library function to install bundles
-	// This function is now in libslic3r so both Core and GUI can use it
-	if (!Slic3r::install_vendor_bundles_from_resources(bundles)) {
-		BOOST_LOG_TRIVIAL(error) << "Failed to install bundles from resources";
-		return false;
+	Updates updates;
+
+	BOOST_LOG_TRIVIAL(info) << format("Installing %1% bundles from resources ...", bundles.size());
+
+	for (const auto &bundle : bundles) {
+		auto path_in_rsrc = (this->rsrc_path / bundle).replace_extension(".json");
+		auto path_in_vendors = (this->vendor_path / bundle).replace_extension(".json");
+		updates.updates.emplace_back(std::move(path_in_rsrc), std::move(path_in_vendors), Version(), bundle, "", "");
+
+        //BBS: add directory support
+        auto print_in_rsrc = this->rsrc_path / bundle;
+		auto print_in_vendors = this->vendor_path / bundle;
+        // Custom.json is an empty stub with no Custom/ directory. Skip the
+        // folder copy instead of throwing from directory_iterator.
+        if (!fs::exists(print_in_rsrc) || !fs::is_directory(print_in_rsrc)) {
+            BOOST_LOG_TRIVIAL(info) << format("[Orca Updater]:skip missing vendor folder %1%", print_in_rsrc.string());
+            continue;
+        }
+		updates.updates.emplace_back(std::move(print_in_rsrc), std::move(print_in_vendors), Version(), bundle, "", "",[](const std::string name){
+        // return false if name is end with .stl, case insensitive
+        return boost::iends_with(name, ".stl") || boost::iends_with(name, ".png") || boost::iends_with(name, ".svg") ||
+               boost::iends_with(name, ".jpeg") || boost::iends_with(name, ".jpg") || boost::iends_with(name, ".3mf");
+        }, false, true);
 	}
 
-	// Snapshot logic is currently commented out in perform_updates, so we don't need to handle it here
-	// If snapshot logic is needed in the future, it can be added here
-
-	return true;
+	return perform_updates(std::move(updates), snapshot);
 }
 
 
@@ -1365,8 +1509,10 @@ PresetUpdater::~PresetUpdater()
 		p->thread.join();
 	}
 	if (p) {
+		// A still-joinable std::thread calls std::terminate() from its destructor,
+		// which is the abort on every normal quit.
 		p->vendor_check_cancel = true;
-		for (auto& t : p->vendor_check_threads)
+		for (auto &t : p->vendor_check_threads)
 			if (t.joinable())
 				t.join();
 	}
@@ -1382,6 +1528,9 @@ void PresetUpdater::sync(std::string http_url, std::string language, std::string
 	p->thread = std::thread([this, http_url, language, plugin_version]() {
 		try {
 			this->p->sync_version();
+			if (p->cancel)
+				return;
+			this->p->sync_config();
 			if (p->cancel)
 				return;
 			// Vendor profile updates are triggered by check_vendor_update()

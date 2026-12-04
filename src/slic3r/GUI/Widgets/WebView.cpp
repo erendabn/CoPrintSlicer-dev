@@ -2,9 +2,12 @@
 #include "slic3r/GUI/Widgets/StateColor.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/Utils/MacDarkMode.hpp"
+#include "libslic3r/Utils.hpp"
 
 #include <algorithm>
+#include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/system/error_code.hpp>
 
 #include <cassert>
 #include <chrono>
@@ -43,6 +46,7 @@
 #include <wx/versioninfo.h>
 
 namespace fs = boost::filesystem;
+#include <wx/utils.h>
 #if defined(__WIN32__) || defined(__WXMAC__)
 #include "wx/private/jsscriptwrapper.h"
 #endif
@@ -323,6 +327,17 @@ wxWebView* WebView::CreateWebView(wxWindow * parent, wxString const & url)
         wxLogMessage("Using fixed edge version");
     }
 #endif
+#ifdef __WIN32__
+    // Point WebView2 at a writable user-data folder before the first Create().
+    // Default is next to the exe, which is read-only on a DMG / some portable layouts
+    // and is the usual first-launch crash.
+    if (!Slic3r::data_dir().empty()) {
+        const auto webview_dir = boost::filesystem::path(Slic3r::data_dir()) / "webview";
+        boost::system::error_code ec;
+        boost::filesystem::create_directories(webview_dir, ec);
+        wxSetEnv("WEBVIEW2_USER_DATA_FOLDER", wxString::FromUTF8(webview_dir.string().c_str()));
+    }
+#endif
     auto url2  = url;
 #ifdef __WIN32__
     url2.Replace("\\", "/");
@@ -371,8 +386,11 @@ wxWebView* WebView::CreateWebView(wxWindow * parent, wxString const & url)
 #endif
 #ifdef __WXMAC__
         WKWebView * wkWebView = (WKWebView *) webView->GetNativeBackend();
-        Slic3r::GUI::WKWebView_setTransparentBackground(wkWebView);
+        if (wkWebView)
+            Slic3r::GUI::WKWebView_setTransparentBackground(wkWebView);
 #endif
+        // Attach ref data before adding the script handler so CallAfter can see the guard.
+        webView->SetRefData(new WebViewRef(webView));
         auto addScriptMessageHandler = [] (wxWebView *webView) {
             // Skip if SendAPIKey() already registered "wx"; a duplicate add throws an
             // uncatchable NSException on WKWebView, killing the app at startup.
@@ -409,8 +427,8 @@ wxWebView* WebView::CreateWebView(wxWindow * parent, wxString const & url)
     } else {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": failed. Use fake web view.";
         webView = new FakeWebView;
+        webView->SetRefData(new WebViewRef(webView));
     }
-    webView->SetRefData(new WebViewRef(webView));
     g_webviews.push_back(webView);
     return webView;
 }
@@ -479,17 +497,28 @@ wxString WebView::RedactUrl(const wxString& url)
 
 void WebView::LoadUrl(wxWebView * webView, wxString const &url)
 {
+    if (!webView)
+        return;
     auto url2  = url;
 #ifdef __WIN32__
     url2.Replace("\\", "/");
 #endif
     if (!url2.empty()) { url2 = wxURI(url2).BuildURI(); }
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << RedactUrl(url2).ToUTF8();
+#ifdef __WXMAC__
+    if (url2.StartsWith("file://")) {
+        if (Slic3r::GUI::WKWebView_loadFileURL(webView->GetNativeBackend(), url2))
+            return;
+        BOOST_LOG_TRIVIAL(warning) << "WKWebView could not open local page " << url2.ToUTF8().data();
+    }
+#endif
     webView->LoadURL(url2);
 }
 
 bool WebView::RunScript(wxWebView *webView, wxString const &javascript)
 {
+    if (!webView)
+        return false;
     if (Slic3r::GUI::wxGetApp().app_config->get("internal_developer_mode") == "true"
             && javascript.find("studio_userlogin") == wxString::npos)
         wxLogMessage("Running JavaScript:\n%s\n", javascript);
@@ -502,6 +531,8 @@ bool WebView::RunScript(wxWebView *webView, wxString const &javascript)
         return webView2->ExecuteScript(javascript, NULL) == 0;
 #elif defined __WXMAC__
         WKWebView * wkWebView = (WKWebView *) webView->GetNativeBackend();
+        if (!wkWebView)
+            return false;
         Slic3r::GUI::WKWebView_evaluateJavaScript(wkWebView, javascript, nullptr);
         return true;
 #else

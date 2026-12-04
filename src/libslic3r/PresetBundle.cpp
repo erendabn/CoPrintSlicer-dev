@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <boost/filesystem/path.hpp>
@@ -67,9 +68,14 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <system_error>
+
+#include <sstream>
+#include <iomanip>
+#include <cmath>
 #include <unordered_set>
 #include <boost/filesystem.hpp>
 #include <boost/algorithm/clamp.hpp>
+#include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/range/adaptor/transformed.hpp>
 #include <boost/nowide/convert.hpp>
@@ -815,6 +821,10 @@ void PresetBundle::setup_directories()
     std::initializer_list<boost::filesystem::path> paths = {
         data_dir,
         data_dir / "ota",
+        data_dir / "log",
+        data_dir / "cache",
+        data_dir / "plugins",
+        data_dir / "webview",
 		data_dir / PRESET_SYSTEM_DIR,
         data_dir / PRESET_USER_DIR,
         // Store the print/filament/printer presets at the same location as the upstream Slic3r.
@@ -1021,6 +1031,588 @@ VendorType PresetBundle::get_current_vendor_type()
             t = VendorType::Klipper_Qidi;
     }
     return t;
+}
+
+namespace {
+
+int coprint_process_quality_rank(const std::string &name)
+{
+    auto has = [&](const char *token) { return name.find(token) != std::string::npos; };
+    if (has("Extra Fine")) return 4;
+    if (has("Fine")) return 0;
+    if (has("Standard")) return 1;
+    if (has("Optimal")) return 2;
+    if (has("High Quality")) return 3;
+    if (has("Strength")) return 5;
+    if (has("Fast")) return 6;
+    if (has("Extra Draft")) return 8;
+    if (has("Draft")) return 7;
+    return 9;
+}
+
+} // namespace
+
+std::optional<double> layer_height_mm_from_profile_name(const std::string &name)
+{
+    size_t i = 0;
+    while (i < name.size() && std::isspace(static_cast<unsigned char>(name[i])))
+        ++i;
+    const size_t start = i;
+    bool saw_digit = false;
+    while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
+        saw_digit = true;
+        ++i;
+    }
+    if (i < name.size() && name[i] == '.') {
+        ++i;
+        while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
+            saw_digit = true;
+            ++i;
+        }
+    }
+    if (!saw_digit)
+        return std::nullopt;
+    if (i < name.size() && name[i] == 'm') {
+        if (i + 1 >= name.size() || name[i + 1] != 'm')
+            return std::nullopt;
+    } else if (i < name.size() && !std::isspace(static_cast<unsigned char>(name[i])) && name[i] != '@') {
+        return std::nullopt;
+    }
+
+    double value = 0.0;
+    double place = 0.1;
+    bool fraction = false;
+    for (size_t k = start; k < i; ++k) {
+        if (name[k] == '.') {
+            fraction = true;
+            continue;
+        }
+        const int digit = name[k] - '0';
+        if (!fraction)
+            value = value * 10.0 + digit;
+        else {
+            value += digit * place;
+            place *= 0.1;
+        }
+    }
+    if (value <= 0.0 || value > 2.0)
+        return std::nullopt;
+    return value;
+}
+
+bool is_coprint_kinematic_key(const std::string &key)
+{
+    return key.find("speed") != std::string::npos
+        || key.find("acceleration") != std::string::npos
+        || key.find("jerk") != std::string::npos
+        || key.find("machine_max_") != std::string::npos;
+}
+
+std::string pick_coprint_process_name(const std::vector<std::pair<std::string, double>> &candidates, double target_mm)
+{
+    if (candidates.empty() || target_mm <= 0.0)
+        return {};
+    constexpr double tol = 1e-4;
+    const std::pair<std::string, double> *best = nullptr;
+    bool best_exact = false;
+    for (const auto &candidate : candidates) {
+        if (candidate.second <= 0.0)
+            continue;
+        const bool exact = std::fabs(candidate.second - target_mm) <= tol;
+        if (best == nullptr) {
+            best = &candidate;
+            best_exact = exact;
+            continue;
+        }
+        if (exact && !best_exact) {
+            best = &candidate;
+            best_exact = true;
+            continue;
+        }
+        if (exact != best_exact)
+            continue;
+        if (exact) {
+            if (coprint_process_quality_rank(candidate.first) < coprint_process_quality_rank(best->first))
+                best = &candidate;
+            continue;
+        }
+        const double dist = std::fabs(candidate.second - target_mm);
+        const double best_dist = std::fabs(best->second - target_mm);
+        if (dist + tol < best_dist
+            || (std::fabs(dist - best_dist) <= tol
+                && coprint_process_quality_rank(candidate.first) < coprint_process_quality_rank(best->first)))
+            best = &candidate;
+    }
+    return best == nullptr ? std::string{} : best->first;
+}
+
+namespace {
+bool is_coprint_printer_preset(const Preset &preset)
+{
+    if (boost::algorithm::icontains(preset.name, "Co Print"))
+        return true;
+    const std::string model = preset.config.opt_string("printer_model");
+    return boost::algorithm::istarts_with(model, "Co Print");
+}
+
+bool is_quadro_printer_preset(const Preset &preset)
+{
+    if (boost::algorithm::icontains(preset.name, "Quadro"))
+        return true;
+    return boost::algorithm::icontains(preset.config.opt_string("printer_model"), "Quadro");
+}
+
+// T1 blue, T2 red, T3 green, T4 yellow.
+const char *quadro_default_filament_colour(size_t index)
+{
+    static const char *kColors[] = { "#4E74AD", "#D24133", "#349C50", "#E1AA17" };
+    return kColors[index % 4];
+}
+
+bool is_coprint_filament_preset(const Preset *preset)
+{
+    if (preset == nullptr)
+        return false;
+    // Installed names are "Co Print TPU (Quadro)", not "CoPrint ...".
+    if (boost::algorithm::istarts_with(preset->name, "CoPrint ") ||
+        boost::algorithm::istarts_with(preset->name, "Co Print ") ||
+        boost::algorithm::icontains(preset->name, "CoPrint Generic") ||
+        boost::algorithm::icontains(preset->name, "Co Print"))
+        return true;
+    const std::string vendor = preset->config.opt_string("filament_vendor", 0u);
+    return boost::algorithm::iequals(vendor, "Co Print") || boost::algorithm::iequals(vendor, "CoPrint");
+}
+
+bool is_foreign_printer_preset(const Preset &preset)
+{
+    if (is_coprint_printer_preset(preset))
+        return false;
+    // Anything else (BBL/project-embedded/other vendors) is foreign for CoPrintSlicer.
+    return true;
+}
+
+std::string map_filament_type_to_coprint_generic(const std::string &filament_type, bool is_quadro)
+{
+    const std::string t      = boost::algorithm::to_upper_copy(filament_type);
+    const std::string suffix = is_quadro ? " (Quadro)" : " (ChromaSet)";
+    if (t.find("TPU") != std::string::npos)
+        return "Co Print TPU" + suffix;
+    if (t.find("PETG") != std::string::npos)
+        return "Co Print PETG" + suffix;
+    if (t.find("ASA") != std::string::npos)
+        return "Co Print ASA" + suffix;
+    if (t.find("ABS") != std::string::npos)
+        return "Co Print ABS" + suffix;
+    if (t.find("PLA-CF") != std::string::npos || t.find("PLA_CF") != std::string::npos || t.find("PLACF") != std::string::npos)
+        return "Co Print PLA-CF" + suffix;
+    if (t.find("PLA-HF") != std::string::npos || t.find("PLA_HF") != std::string::npos || t.find("PLAHF") != std::string::npos)
+        return "Co Print PLA-HF" + suffix;
+    return "Co Print PLA" + suffix;
+}
+
+std::string format_nozzle_diameter(double diameter)
+{
+    std::ostringstream oss;
+    oss << std::fixed;
+    if (std::fabs(diameter - std::round(diameter)) < 1e-6)
+        oss << std::setprecision(0) << diameter;
+    else if (std::fabs(diameter * 10.0 - std::round(diameter * 10.0)) < 1e-6)
+        oss << std::setprecision(1) << diameter;
+    else
+        oss << std::setprecision(2) << diameter;
+    return oss.str();
+}
+
+const Preset *find_coprint_printer(PresetCollection &printers, const std::string &nozzle)
+{
+    // Preference: ChromaSet (matching nozzle) → Quadro (matching) → any ChromaSet → any Quadro → any Co Print.
+    // Invisible presets are allowed; caller must force is_visible before select_preset_by_name.
+    const std::string preferred_names[] = {
+        "Co Print ChromaSet " + nozzle + " nozzle",
+        "Co Print Quadro " + nozzle + " nozzle",
+        "Co Print ChromaSet 0.4 nozzle",
+        "Co Print Quadro 0.4 nozzle",
+        "Co Print Quadro 0.2 nozzle",
+        "Co Print Quadro 0.6 nozzle",
+    };
+
+    auto pick = [](const Preset *candidate, bool prefer_visible) -> const Preset * {
+        if (candidate == nullptr || !is_coprint_printer_preset(*candidate))
+            return nullptr;
+        if (candidate->is_project_embedded || candidate->is_external)
+            return nullptr;
+        if (prefer_visible && !candidate->is_visible)
+            return nullptr;
+        return candidate;
+    };
+
+    // Pass 1: exact names, prefer visible.
+    for (bool prefer_visible : {true, false}) {
+        for (const std::string &name : preferred_names) {
+            if (const Preset *p = pick(printers.find_preset(name, false), prefer_visible))
+                return p;
+        }
+    }
+
+    // Pass 2: scan all Co Print printers (visible first, then any).
+    for (bool prefer_visible : {true, false}) {
+        const Preset *any_chromaset = nullptr;
+        const Preset *any_quadro    = nullptr;
+        const Preset *any_coprint   = nullptr;
+        for (const Preset &p : printers) {
+            if (p.is_default || !is_coprint_printer_preset(p))
+                continue;
+            if (p.is_project_embedded || p.is_external)
+                continue;
+            if (prefer_visible && !p.is_visible)
+                continue;
+            if (p.name.find("ChromaSet") != std::string::npos) {
+                if (any_chromaset == nullptr)
+                    any_chromaset = &p;
+            } else if (p.name.find("Quadro") != std::string::npos) {
+                if (any_quadro == nullptr)
+                    any_quadro = &p;
+            } else if (any_coprint == nullptr) {
+                any_coprint = &p;
+            }
+        }
+        if (any_chromaset)
+            return any_chromaset;
+        if (any_quadro)
+            return any_quadro;
+        if (any_coprint)
+            return any_coprint;
+    }
+    return nullptr;
+}
+
+bool select_coprint_printer(PresetCollection &printers, const Preset &target)
+{
+    // select_preset_by_name only accepts visible presets; hidden/deleted Co Print
+    // profiles would otherwise fall through to the first visible Bambu project preset.
+    Preset *mutable_target = printers.find_preset(target.name, false);
+    if (mutable_target == nullptr)
+        return false;
+    mutable_target->is_visible = true;
+    const bool ok = printers.select_preset_by_name(mutable_target->name, true);
+    printers.get_selected_preset().is_visible = true;
+    printers.get_edited_preset().is_visible   = true;
+    return ok && is_coprint_printer_preset(printers.get_edited_preset());
+}
+
+bool config_name_or_model_is_coprint(const std::string &printer_id, const std::string &printer_model)
+{
+    if (boost::algorithm::icontains(printer_id, "Co Print"))
+        return true;
+    return boost::algorithm::istarts_with(printer_model, "Co Print");
+}
+
+const Preset *find_named_coprint_printer(const PresetCollection &printers, const std::string &name)
+{
+    if (name.empty())
+        return nullptr;
+    const Preset *preset = printers.find_preset(name, false);
+    if (preset == nullptr || !is_coprint_printer_preset(*preset))
+        return nullptr;
+    if (preset->is_project_embedded || preset->is_external)
+        return nullptr;
+    return preset;
+}
+
+std::string coprint_default_print_profile(const Preset &printer)
+{
+    if (const auto *defaults = printer.config.option<ConfigOptionStrings>("default_print_profile");
+        defaults && !defaults->values.empty())
+        return defaults->values.front();
+    if (const auto *one = printer.config.option<ConfigOptionString>("default_print_profile"))
+        return one->value;
+    return {};
+}
+
+double source_layer_height_mm(const DynamicPrintConfig &config)
+{
+    if (const auto *lh = config.option<ConfigOptionFloat>("layer_height"))
+        if (lh->value > 0.0)
+            return lh->value;
+    if (const auto *id = config.option<ConfigOptionString>("print_settings_id"))
+        if (const auto from_name = layer_height_mm_from_profile_name(id->value))
+            return *from_name;
+    return 0.0;
+}
+
+bool process_name_matches_printer(const std::string &process_name, const std::string &printer_name)
+{
+    const bool chromaset = printer_name.find("ChromaSet") != std::string::npos || printer_name.find("Chroma") != std::string::npos;
+    if (chromaset)
+        return process_name.find("ChromaSet") != std::string::npos || process_name.find("Chroma") != std::string::npos;
+    if (printer_name.find("0.2 nozzle") != std::string::npos)
+        return process_name.find("@CP Quadro 0.2") != std::string::npos;
+    if (printer_name.find("0.6 nozzle") != std::string::npos)
+        return process_name.find("@CP Quadro 0.6") != std::string::npos;
+    if (process_name.find("@CP Quadro 0.2") != std::string::npos || process_name.find("@CP Quadro 0.6") != std::string::npos)
+        return false;
+    return process_name.find("@CP Quadro") != std::string::npos;
+}
+
+bool preset_lists_printer(const Preset &process, const std::string &printer_name)
+{
+    const auto *compat = process.config.option<ConfigOptionStrings>("compatible_printers");
+    if (compat == nullptr)
+        return false;
+    return std::find(compat->values.begin(), compat->values.end(), printer_name) != compat->values.end();
+}
+
+std::string match_coprint_process(const PresetCollection &prints, const std::string &printer_name, double layer_mm)
+{
+    std::vector<std::pair<std::string, double>> candidates;
+    for (const Preset &process : prints) {
+        if (process.is_default || process.is_external || process.is_project_embedded)
+            continue;
+        const auto *compat = process.config.option<ConfigOptionStrings>("compatible_printers");
+        const bool compat_empty = compat == nullptr || compat->values.empty();
+        if (!preset_lists_printer(process, printer_name)
+            && !(compat_empty && process_name_matches_printer(process.name, printer_name)))
+            continue;
+        double height = 0.0;
+        if (const auto from_name = layer_height_mm_from_profile_name(process.name))
+            height = *from_name;
+        else if (const auto *opt = process.config.option<ConfigOptionFloat>("layer_height"))
+            height = opt->value;
+        if (height > 0.0)
+            candidates.emplace_back(process.name, height);
+    }
+    return pick_coprint_process_name(candidates, layer_mm);
+}
+
+void apply_coprint_target_to_config(DynamicPrintConfig &config, const Preset &coprint_printer, const PresetCollection &prints)
+{
+    if (auto *printer_id = config.option<ConfigOptionString>("printer_settings_id", true))
+        printer_id->value = coprint_printer.name;
+    if (auto *model = config.option<ConfigOptionString>("printer_model", true))
+        model->value = coprint_printer.config.opt_string("printer_model");
+    if (auto *variant = config.option<ConfigOptionString>("printer_variant", true))
+        variant->value = coprint_printer.config.opt_string("printer_variant");
+
+    std::string chosen = coprint_default_print_profile(coprint_printer);
+    if (const double layer_mm = source_layer_height_mm(config); layer_mm > 0.0) {
+        const std::string matched = match_coprint_process(prints, coprint_printer.name, layer_mm);
+        if (!matched.empty())
+            chosen = matched;
+    }
+    if (!chosen.empty()) {
+        if (auto *print_id = config.option<ConfigOptionString>("print_settings_id", true))
+            print_id->value = chosen;
+    }
+
+    if (auto *filament_ids = config.option<ConfigOptionStrings>("filament_settings_id", true)) {
+        const bool is_quadro = boost::algorithm::icontains(coprint_printer.name, "Quadro");
+        const auto *filament_types = config.option<ConfigOptionStrings>("filament_type");
+        for (size_t i = 0; i < filament_ids->values.size(); ++i) {
+            std::string ftype = "PLA";
+            if (filament_types && i < filament_types->values.size())
+                ftype = filament_types->values[i];
+            filament_ids->values[i] = map_filament_type_to_coprint_generic(ftype, is_quadro);
+        }
+    }
+    if (auto *inherits = config.option<ConfigOptionStrings>("inherits_group", true)) {
+        if (inherits->values.empty())
+            inherits->values.emplace_back(chosen);
+        else
+            inherits->values[0] = chosen;
+        for (size_t i = 1; i < inherits->values.size(); ++i)
+            inherits->values[i].clear();
+    }
+    // Only keys the project lists as changed from its own system profile. Source-profile
+    // defaults stay on the chosen Co Print process, and kinematic keys stay there too.
+    if (auto *diff = config.option<ConfigOptionStrings>("different_settings_to_system", true)) {
+        if (!diff->values.empty()) {
+            std::vector<std::string> keys;
+            Slic3r::unescape_strings_cstyle(diff->values[0], keys);
+            keys.erase(std::remove_if(keys.begin(), keys.end(), is_coprint_kinematic_key), keys.end());
+            diff->values[0] = Slic3r::escape_strings_cstyle(keys);
+        }
+        for (size_t i = 1; i < diff->values.size(); ++i)
+            diff->values[i].clear();
+    }
+    // Source printer names would mark the adapted process incompatible with Quadro.
+    if (auto *print_printers = config.option<ConfigOptionStrings>("print_compatible_printers", true))
+        print_printers->values.clear();
+}
+} // namespace
+
+bool PresetBundle::config_uses_coprint_printer(const DynamicPrintConfig &config)
+{
+    std::string printer_id;
+    std::string printer_model;
+    if (const auto *opt = config.option<ConfigOptionString>("printer_settings_id"))
+        printer_id = opt->value;
+    if (const auto *opt = config.option<ConfigOptionString>("printer_model"))
+        printer_model = opt->value;
+    return config_name_or_model_is_coprint(printer_id, printer_model);
+}
+
+std::string PresetBundle::coprint_printer_preset_from_config(const DynamicPrintConfig &config) const
+{
+    std::string printer_id;
+    if (const auto *opt = config.option<ConfigOptionString>("printer_settings_id"))
+        printer_id = opt->value;
+    if (const Preset *preset = printers.find_preset(printer_id, false);
+        preset != nullptr && is_coprint_printer_preset(*preset) && !preset->is_project_embedded && !preset->is_external)
+        return preset->name;
+
+    if (!config_uses_coprint_printer(config))
+        return {};
+
+    std::string model;
+    if (const auto *opt = config.option<ConfigOptionString>("printer_model"))
+        model = opt->value;
+    std::string nozzle = "0.4";
+    if (const auto *opt = config.option<ConfigOptionFloats>("nozzle_diameter"); opt && !opt->values.empty())
+        nozzle = format_nozzle_diameter(opt->values.front());
+    if (!model.empty()) {
+        const std::string guess = model + " " + nozzle + " nozzle";
+        if (const Preset *preset = printers.find_preset(guess, false);
+            preset != nullptr && is_coprint_printer_preset(*preset) && !preset->is_project_embedded && !preset->is_external)
+            return preset->name;
+    }
+    if (boost::algorithm::icontains(printer_id, "Co Print"))
+        return printer_id;
+    return {};
+}
+
+void PresetBundle::enforce_coprint_identity(const std::string &preferred_printer_preset)
+{
+    bool changed = false;
+
+    // 1) Printer MUST be Co Print ChromaSet or Quadro. Never keep Bambu/other vendors.
+    //    A preferred target (user dialog / last-used / embedded Co Print) wins over auto ChromaSet.
+    {
+        Preset &current_printer = this->printers.get_edited_preset();
+        const Preset *target = find_named_coprint_printer(this->printers, preferred_printer_preset);
+        if (target != nullptr && current_printer.name != target->name) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": using preferred printer '" << current_printer.name
+                                       << "' -> '" << target->name << "'";
+            if (select_coprint_printer(this->printers, *target))
+                changed = true;
+            else
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed to select Co Print printer '" << target->name << "'";
+        } else if (is_foreign_printer_preset(current_printer)) {
+            std::string nozzle = "0.4";
+            if (const auto *opt = current_printer.config.option<ConfigOptionFloats>("nozzle_diameter");
+                opt && !opt->values.empty())
+                nozzle = format_nozzle_diameter(opt->values.front());
+
+            target = find_coprint_printer(this->printers, nozzle);
+            if (target != nullptr) {
+                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": forcing printer '" << current_printer.name
+                                           << "' -> '" << target->name << "' (visible=" << target->is_visible << ")";
+                if (select_coprint_printer(this->printers, *target))
+                    changed = true;
+                else
+                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed to select Co Print printer '" << target->name << "'";
+            } else {
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__
+                                         << ": no Co Print ChromaSet/Quadro printer preset found; refusing to keep '"
+                                         << current_printer.name << "'";
+            }
+        }
+    }
+
+    // 2) Filaments MUST be Co Print *; never keep Bambu/other vendor filaments.
+    //    Slot count and project colours stay as loaded from the 3MF.
+    const bool is_quadro = boost::algorithm::icontains(this->printers.get_edited_preset().name, "Quadro");
+    for (size_t i = 0; i < this->filament_presets.size(); ++i) {
+        const Preset *current = this->filaments.find_preset(this->filament_presets[i], false);
+        if (is_coprint_filament_preset(current))
+            continue;
+
+        // Missing slot used to default to PLA, which replaced TPU/custom on
+        // filament 1 after 3MF load. Infer the type from the stored name
+        // ("... TPU ...") so remap lands on the matching Co Print generic.
+        const std::string filament_type = current
+            ? current->config.opt_string("filament_type", 0u)
+            : this->filament_presets[i];
+        const std::string target_name   = map_filament_type_to_coprint_generic(filament_type, is_quadro);
+        Preset *target                  = this->filaments.find_preset(target_name, false);
+        if (target == nullptr) {
+            const std::string suffix = is_quadro ? " (Quadro)" : " (ChromaSet)";
+            for (const std::string &fallback : {"Co Print PLA" + suffix, "Co Print PETG" + suffix, "Co Print ABS" + suffix, "Co Print TPU" + suffix}) {
+                target = this->filaments.find_preset(fallback, false);
+                if (target)
+                    break;
+            }
+        }
+        if (target == nullptr) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": no CoPrint Generic filament for slot " << i
+                                     << " (type=" << filament_type << ")";
+            continue;
+        }
+
+        target->is_visible = true;
+        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": forcing filament[" << i << "] '"
+                                   << this->filament_presets[i] << "' (" << filament_type << ") -> '" << target->name << "'";
+        this->filament_presets[i] = target->name;
+        changed                   = true;
+    }
+
+    if (!this->filament_presets.empty()) {
+        if (Preset *first = this->filaments.find_preset(this->filament_presets.front(), false)) {
+            first->is_visible = true;
+            this->filaments.select_preset_by_name(first->name, true);
+        }
+    }
+
+    // 3) Process profile: a foreign process that was not matched onto a Co Print
+    //    profile still falls back to the printer default. An adapted process
+    //    (name or inherits is a Co Print profile) keeps its layer height and diffs.
+    {
+        const Preset &print_preset = this->prints.get_edited_preset();
+        const Preset &printer      = this->printers.get_edited_preset();
+        if (is_coprint_printer_preset(printer)) {
+            auto is_coprint_process_name = [](const std::string &n) {
+                return n.find("@CP") != std::string::npos || boost::algorithm::icontains(n, "Co Print");
+            };
+            const bool already_coprint_process =
+                is_coprint_process_name(print_preset.name) || is_coprint_process_name(print_preset.inherits());
+            const bool foreign_print =
+                print_preset.is_external || print_preset.is_project_embedded ||
+                print_preset.name.find("@BBL") != std::string::npos ||
+                print_preset.name.find("Bambu") != std::string::npos ||
+                (!print_preset.is_default && !boost::algorithm::icontains(print_preset.name, "Co Print") &&
+                 print_preset.name.find("@CP ") == std::string::npos &&
+                 print_preset.name.find("@CP") == std::string::npos);
+            if (foreign_print && !already_coprint_process) {
+                if (const auto *defaults = printer.config.option<ConfigOptionStrings>("default_print_profile");
+                    defaults && !defaults->values.empty()) {
+                    if (Preset *proc = this->prints.find_preset(defaults->values.front(), false)) {
+                        proc->is_visible = true;
+                        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": forcing process '" << print_preset.name
+                                                   << "' -> '" << proc->name << "'";
+                        this->prints.select_preset_by_name(proc->name, true);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Final safety: never leave a foreign printer selected if a Co Print alternative exists.
+    if (is_foreign_printer_preset(this->printers.get_edited_preset())) {
+        if (const Preset *fallback = find_coprint_printer(this->printers, "0.4")) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": final safety remap to '" << fallback->name << "'";
+            if (!select_coprint_printer(this->printers, *fallback)) {
+                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": final safety select failed for '" << fallback->name << "'";
+            } else {
+                changed = true;
+            }
+        }
+    }
+
+    this->update_compatible(PresetSelectCompatibleType::Never);
+    this->update_multi_material_filament_presets();
+    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": done changed=" << changed
+                            << " printer=" << this->printers.get_edited_preset().name
+                            << " filaments=" << this->filament_presets.size();
 }
 
 bool PresetBundle::use_bbl_network()
@@ -1968,16 +2560,19 @@ bool PresetBundle::apply_vendor_config(
     // Find vendors that need installation
     std::vector<std::string> install_bundles;
     for (const auto &it : new_vendors) {
-        if (it.second.size() > 0) {
-            if (!is_vendor_installed(it.first)) {
-                install_bundles.emplace_back(it.first);
-            }
-        }
+        if (it.second.size() > 0)
+            install_bundles.emplace_back(it.first);
+    }
+    if (std::find(install_bundles.begin(), install_bundles.end(), PresetBundle::ORCA_FILAMENT_LIBRARY) == install_bundles.end()) {
+        auto ofl_rsrc = (fs::path(Slic3r::resources_dir()) / "profiles" / PresetBundle::ORCA_FILAMENT_LIBRARY).replace_extension(".json");
+        if (fs::exists(ofl_rsrc))
+            install_bundles.emplace_back(PresetBundle::ORCA_FILAMENT_LIBRARY);
     }
 
     // Install bundles from resources
     if (!install_bundles.empty()) {
-        BOOST_LOG_TRIVIAL(info) << "Installing " << install_bundles.size() << " vendor bundles from resources";
+        BOOST_LOG_TRIVIAL(info) << "Installing/refreshing " << install_bundles.size()
+                                << " vendor bundles from resources";
         if (!Slic3r::install_vendor_bundles_from_resources(install_bundles)) {
             BOOST_LOG_TRIVIAL(error) << "Failed to install vendor bundles";
             return false;
@@ -2072,24 +2667,77 @@ bool PresetBundle::apply_vendor_config(
         app_config->set_vendors(merged_vendors);
     }
 
+    // CoPrint installs only "Co Print"/"Custom" into AppData; OrcaFilamentLibrary is often
+    // missing. Without it, load_system_presets_from_json never reset()s the bundle, so a
+    // second load_presets() after the wizard treats every printer as a duplicate and leaves
+    // stale is_visible=false until the app is restarted. Reset first so this path matches a
+    // clean startup reload.
+    this->reset(false);
+
     // Load presets with new configuration
     this->load_presets(*app_config, ForwardCompatibilitySubstitutionRule::Enable,
         {preferred_printer_model, preferred_printer_variant, preferred_filament, std::string()});
+
+    // Re-assert visibility from the wizard vendor map. Some first-run paths leave
+    // system presets loaded but still marked invisible, so they never appear in the
+    // printer dropdown until the user re-adds them from Home.
+    this->load_installed_printers(*app_config);
+    this->load_installed_filaments(*app_config);
+
+    // Force every wizard-selected printer visible by matching AppConfig vendors directly.
+    // Do not rely only on Preset::vendor->id: empty vendor stubs (from vendors[name]) or
+    // mismatched ids leave Quadro/ChromaSet invisible until restart.
+    const auto &installed_vendors = app_config->vendors();
+    for (Preset &preset : this->printers) {
+        if (!preset.is_system)
+            continue;
+        const std::string &model = preset.config.opt_string("printer_model");
+        const std::string &variant = preset.config.opt_string("printer_variant");
+        if (model.empty() || variant.empty())
+            continue;
+        for (const auto &[vendor_name, models] : installed_vendors) {
+            auto mit = models.find(model);
+            if (mit != models.end() && mit->second.find(variant) != mit->second.end()) {
+                preset.is_visible = true;
+                break;
+            }
+        }
+    }
+    for (const auto &[filament_name, _] : supplemented_filaments) {
+        if (Preset *preset = this->filaments.find_preset(filament_name, false))
+            preset->is_visible = true;
+    }
 
     // Ensure active filament compatibility
     // If the active filament is not in the wizard-selected filaments, switch to the first
     // compatible wizard-selected filament. This handles the first-run case where load_presets
     // falls back to "Generic PLA" even though the user selected a different filament.
     if (!supplemented_filaments.empty()) {
-        bool active_filament_selected = supplemented_filaments.count(this->filament_presets.front()) > 0;
+        bool active_filament_selected = !this->filament_presets.empty()
+            && supplemented_filaments.count(this->filament_presets.front()) > 0;
         if (!active_filament_selected) {
             for (const auto& [filament_name, _] : supplemented_filaments) {
-                const Preset* preset = this->filaments.find_preset(filament_name);
-                if (preset && preset->is_visible && preset->is_compatible) {
-                    this->filaments.select_preset_by_name(filament_name, true);
-                    this->filament_presets.front() = this->filaments.get_selected_preset_name();
-                    break;
+                if (Preset *preset = this->filaments.find_preset(filament_name, false)) {
+                    preset->is_visible = true;
+                    if (preset->is_compatible) {
+                        this->filaments.select_preset_by_name(filament_name, true);
+                        if (!this->filament_presets.empty())
+                            this->filament_presets.front() = this->filaments.get_selected_preset_name();
+                        break;
+                    }
                 }
+            }
+        }
+    }
+
+    // If the preferred printer is still not selected/visible, force it now.
+    if (!preferred_printer_model.empty()) {
+        if (const Preset *preferred = this->printers.find_system_preset_by_model_and_variant(
+                preferred_printer_model, preferred_printer_variant)) {
+            if (Preset *mutable_preferred = this->printers.find_preset(preferred->name, false)) {
+                mutable_preferred->is_visible = true;
+                this->printers.select_preset_by_name(mutable_preferred->name, true);
+                this->update_compatible(PresetSelectCompatibleType::Always);
             }
         }
     }
@@ -3363,6 +4011,10 @@ std::pair<PresetsConfigSubstitutions, std::string> PresetBundle::load_vendors(co
     std::vector<const VendorSource*> other_vendors;
     other_vendors.reserve(vendors.size());
     for (const VendorSource& vendor : vendors) {
+        if (vendor.name != ORCA_FILAMENT_LIBRARY && vendor.name != "Co Print" && vendor.name != "Custom") {
+            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": skipping non-CoPrint system vendor '" << vendor.name << "'";
+            continue;
+        }
         if (vendor.name == ORCA_FILAMENT_LIBRARY)
             orca_lib = &vendor;
         else
@@ -3943,7 +4595,7 @@ void PresetBundle::update_selections(AppConfig &config)
     if (!f_colors.empty()) {
         boost::algorithm::split(filament_colors, f_colors, boost::algorithm::is_any_of(","));
     }
-    filament_colors.resize(filament_presets.size(), "#26A69A");
+    fill_default_filament_colours(filament_colors, filament_presets.size());
     project_config.option<ConfigOptionStrings>("filament_colour")->values = filament_colors;
 
     std::vector<std::string> multi_filament_colors;
@@ -4042,7 +4694,8 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     const Preset *initial_printer = printers.find_preset(initial_printer_profile_name);
     // If executed due to a Config Wizard update, preferred_printer contains the first newly installed printer, otherwise nullptr.
     const Preset *preferred_printer = printers.find_system_preset_by_model_and_variant(preferred_selection.printer_model_id, preferred_selection.printer_variant);
-    printers.select_preset_by_name(preferred_printer ? preferred_printer->name : initial_printer_profile_name, true);
+    const std::string active_printer_profile_name = preferred_printer ? preferred_printer->name : initial_printer_profile_name;
+    printers.select_preset_by_name(active_printer_profile_name, true);
     Preset &selected_printer = printers.get_edited_preset();
     if (selected_printer.printer_technology() == ptFFF) {
         BedType bed_type = selected_printer.get_default_bed_type(this);
@@ -4055,26 +4708,29 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     }
     CNumericLocalesSetter locales_setter;
 
-    // Orca: load from orca_presets
-    // const auto os_presets = config.get_machine_settings(initial_printer_profile_name);
-    std::string initial_print_profile_name        = config.get_printer_setting(initial_printer_profile_name, PRESET_PRINT_NAME);
-    std::string initial_filament_profile_name     = config.get_printer_setting(initial_printer_profile_name, PRESET_FILAMENT_NAME);
+    // Orca: load from orca_presets for the printer that was actually activated.
+    // Using the old initial name here left wizard-selected Quadro/ChromaSet without its
+    // default process/filament because first-run configs often have empty placeholders.
+    std::string initial_print_profile_name        = config.get_printer_setting(active_printer_profile_name, PRESET_PRINT_NAME);
+    std::string initial_filament_profile_name     = config.get_printer_setting(active_printer_profile_name, PRESET_FILAMENT_NAME);
 
-    //BBS: set default print/filament profiles to BBL's default setting
+    // When the wizard installs/activates a printer, prefer that printer's bundled defaults
+    // if no usable process/filament selection exists yet (empty or placeholder names).
     if (preferred_printer)
     {
         const std::string& prefered_print_profile = preferred_printer->config.opt_string("default_print_profile");
-        if ((!initial_print_profile_name.compare("Default Setting")) && (prefered_print_profile.size() > 0))
+        if ((initial_print_profile_name.empty() || initial_print_profile_name == "Default Setting") && !prefered_print_profile.empty())
             initial_print_profile_name = prefered_print_profile;
 
-        const std::vector<std::string>& prefered_filament_profiles = preferred_printer->config.option<ConfigOptionStrings>("default_filament_profile")->values;
-        if ((!initial_filament_profile_name.compare(ORCA_DEFAULT_FILAMENT_PLACEHOLDER)) && (prefered_filament_profiles.size() > 0)) {
-            // Check if preferred filament is visible
-            const Preset* preferred_preset = this->filaments.find_preset(prefered_filament_profiles[0], false);
-            if (preferred_preset && preferred_preset->is_visible) {
-                initial_filament_profile_name = prefered_filament_profiles[0];
+        const auto *prefered_filament_opt = preferred_printer->config.option<ConfigOptionStrings>("default_filament_profile");
+        if (prefered_filament_opt && !prefered_filament_opt->values.empty() &&
+            (initial_filament_profile_name.empty() || initial_filament_profile_name == ORCA_DEFAULT_FILAMENT_PLACEHOLDER)) {
+            // Prefer the printer's default filament and force it visible so wizard selection
+            // lands on CoPrint Generic * instead of a missing/foreign filament.
+            if (Preset *preferred_preset = this->filaments.find_preset(prefered_filament_opt->values[0], false)) {
+                preferred_preset->is_visible = true;
+                initial_filament_profile_name = preferred_preset->name;
             }
-            // If not visible, keep the default ORCA_DEFAULT_FILAMENT_PLACEHOLDER which will be resolved later
         }
     }
 
@@ -4092,7 +4748,7 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     for (unsigned int i = 1; i < 1000; ++ i) {
         char name[64];
         sprintf(name, "filament_%02u", i);
-        auto f_name = config.get_printer_setting(initial_printer_profile_name, name);
+        auto f_name = config.get_printer_setting(active_printer_profile_name, name);
         if (f_name.empty())
             break;
         this->filament_presets.emplace_back(remove_ini_suffix(f_name));
@@ -4102,23 +4758,23 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
 
     // Load data from AppConfig to ProjectConfig when Studio is initialized.
     std::vector<std::string> filament_colors;
-    auto f_colors = config.get_printer_setting(initial_printer_profile_name, "filament_colors");
+    auto f_colors = config.get_printer_setting(active_printer_profile_name, "filament_colors");
     if (!f_colors.empty()) {
         boost::algorithm::split(filament_colors, f_colors, boost::algorithm::is_any_of(","));
     }
-    filament_colors.resize(filament_presets.size(), "#26A69A");
+    fill_default_filament_colours(filament_colors, filament_presets.size());
     project_config.option<ConfigOptionStrings>("filament_colour")->values = filament_colors;
 
     std::vector<std::string> multi_filament_colors;
-    if (config.has_printer_setting(initial_printer_profile_name, "filament_multi_colors")) {
-        boost::algorithm::split(multi_filament_colors, config.get_printer_setting(initial_printer_profile_name, "filament_multi_colors"), boost::algorithm::is_any_of(","));
+    if (config.has_printer_setting(active_printer_profile_name, "filament_multi_colors")) {
+        boost::algorithm::split(multi_filament_colors, config.get_printer_setting(active_printer_profile_name, "filament_multi_colors"), boost::algorithm::is_any_of(","));
     }
     if (multi_filament_colors.size() == 0) project_config.option<ConfigOptionStrings>("filament_multi_colour")->values = filament_colors;
     else project_config.option<ConfigOptionStrings>("filament_multi_colour")->values = multi_filament_colors;
 
     std::vector<std::string> filament_color_types;
-    if (config.has_printer_setting(initial_printer_profile_name, "filament_color_types")) {
-        boost::algorithm::split(filament_color_types, config.get_printer_setting(initial_printer_profile_name, "filament_color_types"), boost::algorithm::is_any_of(","));
+    if (config.has_printer_setting(active_printer_profile_name, "filament_color_types")) {
+        boost::algorithm::split(filament_color_types, config.get_printer_setting(active_printer_profile_name, "filament_color_types"), boost::algorithm::is_any_of(","));
     }
     filament_color_types.resize(filament_presets.size(), "1");
     project_config.option<ConfigOptionStrings>("filament_colour_type")->values = filament_color_types;
@@ -4133,24 +4789,24 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     project_config.option<ConfigOptionInts>("filament_volume_map")->values = filament_volume_maps;
 
     std::vector<std::string> extruder_ams_count_str;
-    if (config.has_printer_setting(initial_printer_profile_name, "extruder_ams_count")) {
-        boost::algorithm::split(extruder_ams_count_str, config.get_printer_setting(initial_printer_profile_name, "extruder_ams_count"), boost::algorithm::is_any_of(","));
+    if (config.has_printer_setting(active_printer_profile_name, "extruder_ams_count")) {
+        boost::algorithm::split(extruder_ams_count_str, config.get_printer_setting(active_printer_profile_name, "extruder_ams_count"), boost::algorithm::is_any_of(","));
     }
     this->extruder_ams_counts = get_extruder_ams_count(extruder_ams_count_str);
 
     std::vector<std::string> matrix;
-    if (config.has_printer_setting(initial_printer_profile_name, "flush_volumes_matrix")) {
-        boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_volumes_matrix"), boost::algorithm::is_any_of("|"));
+    if (config.has_printer_setting(active_printer_profile_name, "flush_volumes_matrix")) {
+        boost::algorithm::split(matrix, config.get_printer_setting(active_printer_profile_name, "flush_volumes_matrix"), boost::algorithm::is_any_of("|"));
         auto flush_volumes_matrix = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
         project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values = std::vector<double>(flush_volumes_matrix.begin(), flush_volumes_matrix.end());
     }
-    if (config.has_printer_setting(initial_printer_profile_name, "flush_volumes_vector")) {
-        boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_volumes_vector"), boost::algorithm::is_any_of("|"));
+    if (config.has_printer_setting(active_printer_profile_name, "flush_volumes_vector")) {
+        boost::algorithm::split(matrix, config.get_printer_setting(active_printer_profile_name, "flush_volumes_vector"), boost::algorithm::is_any_of("|"));
         auto flush_volumes_vector = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
         project_config.option<ConfigOptionFloats>("flush_volumes_vector")->values = std::vector<double>(flush_volumes_vector.begin(), flush_volumes_vector.end());
     }
-    if (config.has_printer_setting(initial_printer_profile_name, "flush_multiplier")) {
-        boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_multiplier"), boost::algorithm::is_any_of("|"));
+    if (config.has_printer_setting(active_printer_profile_name, "flush_multiplier")) {
+        boost::algorithm::split(matrix, config.get_printer_setting(active_printer_profile_name, "flush_multiplier"), boost::algorithm::is_any_of("|"));
         auto flush_multipliers = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
         project_config.option<ConfigOptionFloats>("flush_multiplier")->values = std::vector<double>(flush_multipliers.begin(), flush_multipliers.end());
     }
@@ -4163,16 +4819,19 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
     this->update_compatible(PresetSelectCompatibleType::Always);
     this->update_multi_material_filament_presets();
 
-    if (initial_printer != nullptr && (preferred_printer == nullptr || initial_printer == preferred_printer)) {
-        // Don't run the following code, as we want to activate default filament / SLA material profiles when installing and selecting a new printer.
-        // Only run this code if just a filament / SLA material was installed by Config Wizard for an active Printer.
+    // Prefer wizard-selected filament whenever it is compatible with the active printer.
+    // Previously this ran only when the printer did not change, so first-time Quadro installs
+    // ignored the filament page after the printer switch.
+    {
         auto printer_technology = printers.get_selected_preset().printer_technology();
         if (printer_technology == ptFFF && ! preferred_selection.filament.empty()) {
             std::string preferred_preset_name = get_preset_name_by_alias(Preset::Type::TYPE_FILAMENT, preferred_selection.filament);
-            if (auto it = filaments.find_preset_internal(preferred_preset_name);
-                it != filaments.end() && (it->name == preferred_preset_name ) && it->is_visible && it->is_compatible) {
-                filaments.select_preset_by_name_strict(preferred_preset_name);
-                this->filament_presets.front() = filaments.get_selected_preset_name();
+            if (Preset *preferred_filament = filaments.find_preset(preferred_preset_name, false)) {
+                preferred_filament->is_visible = true;
+                if (preferred_filament->is_compatible) {
+                    filaments.select_preset_by_name_strict(preferred_filament->name);
+                    this->filament_presets.front() = filaments.get_selected_preset_name();
+                }
             }
         } else if (printer_technology == ptSLA && ! preferred_selection.sla_material.empty()) {
             std::string preferred_preset_name = get_preset_name_by_alias(Preset::Type::TYPE_SLA_MATERIAL, preferred_selection.sla_material);
@@ -4325,6 +4984,27 @@ void PresetBundle::export_selections(AppConfig &config)
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": printer %1%, print %2%, filaments[0] %3% ")%printers.get_selected_preset_name() % prints.get_selected_preset_name() %filament_presets[0];
 }
 
+bool PresetBundle::current_printer_is_quadro() const
+{
+    if (printers.size() == 0)
+        return false;
+    return is_quadro_printer_preset(printers.get_selected_preset());
+}
+
+std::string PresetBundle::default_filament_colour_for_slot(size_t index) const
+{
+    return current_printer_is_quadro() ? quadro_default_filament_colour(index) : "#26A69A";
+}
+
+void PresetBundle::fill_default_filament_colours(std::vector<std::string> &colors, size_t count) const
+{
+    colors.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (colors[i].empty())
+            colors[i] = default_filament_colour_for_slot(i);
+    }
+}
+
 void PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
 {
     unsigned old_filament_count = this->filament_presets.size();
@@ -4361,10 +5041,11 @@ void PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
     resize_mixed_filament_metadata(project_config, old_slot_count, n);
 
     //BBS set new filament color to new_color
-    if (!new_color.empty()) {
+    if (old_slot_count < n) {
         for (size_t i = old_slot_count; i < n; i++) {
-            filament_color->values[i] = new_color;
-            filament_multi_color->values[i] = new_color;
+            const std::string color = new_color.empty() ? default_filament_colour_for_slot(i) : new_color;
+            filament_color->values[i] = color;
+            filament_multi_color->values[i] = color;
             filament_color_type->values[i]  = "1";  // default color type
         }
     }
@@ -4609,7 +5290,7 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                         maps.erase(j);
                     }
                 }
-                ams_filament_presets.push_back("Generic PLA");//for unknow matieral
+                ams_filament_presets.push_back("Co Print PLA (ChromaSet)");//for unknow matieral
                 auto default_unknown_color = "#CECECE";
                 ams_filament_colors.push_back(default_unknown_color);
                 ams_filament_color_types.push_back("1");
@@ -4643,11 +5324,20 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": filament_id %1% not found or system or compatible") % filament_id;
             if (!filament_type.empty()) {
                 auto original_type = filament_type;
-                filament_type = "Generic " + filament_type;
-                iter = std::find_if(filaments.begin(), filaments.end(), [&filament_type](auto &f) {
-                    return f.is_compatible && f.is_system
-                        && boost::algorithm::starts_with(f.name, filament_type);
+                // Prefer CoPrint generics, then legacy "Generic *" names.
+                const std::string coprint_generic = "CoPrint Generic " + filament_type;
+                iter = std::find_if(filaments.begin(), filaments.end(), [&coprint_generic](auto &f) {
+                    return f.is_compatible && f.is_system && f.name == coprint_generic;
                 });
+                if (iter == filaments.end()) {
+                    filament_type = "Generic " + filament_type;
+                    iter = std::find_if(filaments.begin(), filaments.end(), [&filament_type](auto &f) {
+                        return f.is_compatible && f.is_system
+                            && boost::algorithm::starts_with(f.name, filament_type);
+                    });
+                } else {
+                    filament_type = coprint_generic;
+                }
                 if (iter == filaments.end()) {
                     // Similarity fallback: find a generic preset whose filament_type
                     // appears as a whole word in the AMS type (e.g. "ASA" in "ASA Sparkle").
@@ -4667,13 +5357,17 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                     // Find the longest-matching preset type to prefer e.g. "PA-CF" over "PA".
                     size_t best_len = 0;
                     for (auto it = filaments.begin(); it != filaments.end(); ++it) {
-                        if (!it->is_compatible || !it->is_system || !boost::algorithm::starts_with(it->name, "Generic "))
+                        if (!it->is_compatible || !it->is_system)
+                            continue;
+                        const bool is_generic = boost::algorithm::starts_with(it->name, "Generic ")
+                                             || boost::algorithm::starts_with(it->name, "CoPrint Generic ");
+                        if (!is_generic)
                             continue;
                         auto preset_type = boost::to_upper_copy(it->config.opt_string("filament_type", 0u));
                         if (preset_type.size() > best_len && contains_word(upper_type, preset_type)) {
                             iter = it;
                             best_len = preset_type.size();
-                            filament_type = "Generic " + it->config.opt_string("filament_type", 0u);
+                            filament_type = it->name;
                         }
                     }
                 }
@@ -4691,7 +5385,8 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
                 }
                 iter = std::find_if(filaments.begin(), filaments.end(), [](auto &f) {
                     return f.is_compatible && f.is_system
-                        && boost::algorithm::starts_with(f.name, "Generic ");
+                        && (boost::algorithm::starts_with(f.name, "CoPrint Generic ")
+                            || boost::algorithm::starts_with(f.name, "Generic "));
                 });
                 if (iter == filaments.end())
                     iter = std::find_if(filaments.begin(), filaments.end(), [](auto &f) {
@@ -6169,8 +6864,19 @@ void PresetBundle::convert_filament_preset_name(const std::string& machine_name,
 }
 // Load a config file from a boost property_tree. This is a private method called from load_config_file.
 // is_external == false on if called from ConfigWizard
-void PresetBundle::load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version, bool selected, PublishedConfig *published_config)
+void PresetBundle::load_config_file_config(const std::string &name_or_path, bool is_external, DynamicPrintConfig &&config, Semver file_version, bool selected, PublishedConfig *published_config, const std::string &coprint_target_printer)
 {
+    // CoPrintSlicer: rewrite foreign project identity before any external preset is installed/selected.
+    // Native Co Print projects keep their printer/filaments. Foreign projects are remapped only when
+    // a target printer was chosen (dialog / restore last-used). Never auto-pick ChromaSet here.
+    if (is_external && !config_uses_coprint_printer(config)) {
+        const Preset *coprint_printer = find_named_coprint_printer(this->printers, coprint_target_printer);
+        if (coprint_printer != nullptr) {
+            apply_coprint_target_to_config(config, *coprint_printer, this->prints);
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": sanitized external printer -> '" << coprint_printer->name << "'";
+        }
+    }
+
     PrinterTechnology printer_technology = Preset::printer_technology(config);
 
     // A "published" 3MF project keeps the user's currently-selected presets and overlays only
@@ -6475,6 +7181,9 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
 
 	this->update_compatible(PresetSelectCompatibleType::Never);
     this->update_multi_material_filament_presets();
+    if (is_external)
+        this->enforce_coprint_identity(coprint_target_printer);
+
     // The call above does not resize the colour and map arrays, which must match filament_presets.
     if (printer_technology == ptFFF && this->filament_presets.size() > this->project_config.option<ConfigOptionStrings>("filament_colour")->values.size())
         this->set_num_filaments(this->filament_presets.size());

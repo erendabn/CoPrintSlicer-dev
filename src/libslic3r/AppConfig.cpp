@@ -58,8 +58,8 @@ using namespace nlohmann;
 
 namespace Slic3r {
 
-static const std::string VERSION_CHECK_URL = "https://check-version.orcaslicer.com/latest";
-static const std::string PROFILE_UPDATE_URL = "https://check-version.orcaslicer.com/profile";
+static const std::string VERSION_CHECK_URL = "https://api.github.com/repos/coprint/CoPrintSlicer/releases";
+static const std::string PROFILE_UPDATE_URL = "https://api.github.com/repos/coprint/coprintslicer-profiles/releases/tags";
 
 constexpr const char* CONFIG_ORCA_UPDATER_URL = "orca_updater_url";
 
@@ -112,11 +112,6 @@ bool AppConfig::get_stealth_mode()
         return true;
     }
     return get_bool("stealth_mode");
-}
-
-bool AppConfig::get_hide_login_side_panel()
-{
-    return get_bool("hide_login_side_panel");
 }
 
 void AppConfig::reset()
@@ -262,6 +257,9 @@ void AppConfig::set_defaults()
     if (get("use_perspective_camera").empty())
         set_bool("use_perspective_camera", true);
 
+    if (get("show_plate_gridlines").empty())
+        set_bool("show_plate_gridlines", true);
+
     if (get("auto_perspective").empty())
         set_bool("auto_perspective", false);
 
@@ -270,6 +268,9 @@ void AppConfig::set_defaults()
 
     if (get("camera_navigation_style").empty())
         set("camera_navigation_style", "0");
+
+    if (get("swap_mouse_buttons").empty())
+        set_bool("swap_mouse_buttons", false);
 
     if (get("left_mouse_drag_action").empty())
         set("left_mouse_drag_action", "2");
@@ -435,8 +436,10 @@ void AppConfig::set_defaults()
 //#endif
 
 #ifdef SUPPORT_DARK_MODE
+#if COPRINT_DARK_MODE_ENABLED
     if (get("dark_color_mode").empty())
         set("dark_color_mode", "0");
+#endif
 #endif
 
 //#ifdef SUPPORT_SYS_MENU
@@ -445,15 +448,16 @@ void AppConfig::set_defaults()
 //#endif
 #endif // _WIN32
 
+#if !COPRINT_DARK_MODE_ENABLED
+    set("dark_color_mode", "0");
+#endif
+
     // BBS
     /*if (get("3mf_include_gcode").empty())
         set_bool("3mf_include_gcode", true);*/
 
     if (get("developer_mode").empty())
         set_bool("developer_mode", false);
-
-    if (get("show_unsupported_presets").empty())
-        set_bool("show_unsupported_presets", false);
 
     if (get("enable_ssl_for_mqtt").empty())
         set_bool("enable_ssl_for_mqtt", true);
@@ -462,7 +466,7 @@ void AppConfig::set_defaults()
         set_bool("enable_ssl_for_ftp", true);
 
     if (get("log_severity_level").empty())
-        set("log_severity_level", "info");
+        set("log_severity_level", "warning");
 
     if (get("internal_developer_mode").empty())
         set_bool("internal_developer_mode", false);
@@ -481,17 +485,9 @@ void AppConfig::set_defaults()
     if (get("stealth_mode").empty()) {
         set_bool("stealth_mode", false);
     }
-    if (get("hide_login_side_panel").empty()) {
-        set_bool("hide_login_side_panel", false);
-    }
     if (get("allow_abnormal_storage").empty()) {
         set_bool("allow_abnormal_storage", false);
     }
-
-    if (get("preset_bundle_auto_update").empty()) {
-        set_bool("preset_bundle_auto_update", false);
-    }
-
 #ifdef __linux__
     if (get(SETTING_USE_ENCRYPTED_TOKEN_FILE).empty())
         set_bool(SETTING_USE_ENCRYPTED_TOKEN_FILE, true);
@@ -527,10 +523,6 @@ void AppConfig::set_defaults()
 
     if (get("show_daily_tips").empty()) {
         set_bool("show_daily_tips", true);
-    }
-
-    if (get("show_shared_profiles_notification").empty()) {
-        set_bool("show_shared_profiles_notification", true);
     }
 
     if (get("auto_calculate_flush").empty()){
@@ -1026,18 +1018,6 @@ std::string AppConfig::load(bool read_only)
             if (it_section->second.empty())
                 m_storage.erase(it_section);
         }
-
-        // Default for new installs
-        if (get(SETTING_CLOUD_PROVIDERS).empty()) {
-            // Migrate add bbl cloud if installed_networking is true
-            bool enable_bbl_cloud = get_bool("installed_networking");
-            if (enable_bbl_cloud) {
-                // Legacy Bambu-only user: give them both providers
-                set(SETTING_CLOUD_PROVIDERS, "orca;bbl");
-            } else {
-                set(SETTING_CLOUD_PROVIDERS, "orca");
-            }
-        }
     }
 
     // Override missing or keys with their defaults.
@@ -1048,10 +1028,8 @@ std::string AppConfig::load(bool read_only)
 
 void AppConfig::save()
 {
-    if (!is_main_thread_active()) {
-        BOOST_LOG_TRIVIAL(fatal) << "Calling AppConfig::save() from a worker thread!";
+    if (! is_main_thread_active())
         throw CriticalException("Calling AppConfig::save() from a worker thread!");
-    }
 
     // The config is first written to a file with a PID suffix and then moved
     // to avoid race conditions with multiple instances of Slic3r
@@ -1842,36 +1820,42 @@ void AppConfig::clear_remind_network_update_later()
     set_bool(SETTING_NETWORK_PLUGIN_REMIND_LATER, false);
 }
 
+bool AppConfig::get_hide_login_side_panel()
+{
+    return get_bool("hide_login_side_panel");
+}
+
 std::vector<std::string> AppConfig::get_cloud_providers() const
 {
-    std::vector<std::string> result;
-    std::string providers = get(SETTING_CLOUD_PROVIDERS);
-    if (providers.empty()) {
-        result.push_back("orca");
-        return result;
-    }
+    std::vector<std::string> providers;
+    std::string value = get("cloud_providers");
+    if (value.empty())
+        value = "orca";
 
-    std::stringstream ss(providers);
-    std::string provider;
-    while (std::getline(ss, provider, ';')) {
-        if (!provider.empty())
-            result.push_back(provider);
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t pos = value.find(';', start);
+        std::string provider = value.substr(start, pos == std::string::npos ? std::string::npos : pos - start);
+        if (!provider.empty() && std::find(providers.begin(), providers.end(), provider) == providers.end())
+            providers.push_back(provider);
+        if (pos == std::string::npos)
+            break;
+        start = pos + 1;
     }
-    // Ensure "orca" is always present
-    if (std::find(result.begin(), result.end(), "orca") == result.end()) {
-        result.insert(result.begin(), "orca");
-    }
-    return result;
+    return providers;
 }
 
 void AppConfig::set_cloud_providers(const std::vector<std::string>& providers)
 {
     std::string joined;
-    for (size_t i = 0; i < providers.size(); ++i) {
-        if (i > 0) joined += ";";
-        joined += providers[i];
+    for (const auto& provider : providers) {
+        if (provider.empty())
+            continue;
+        if (!joined.empty())
+            joined += ";";
+        joined += provider;
     }
-    set(SETTING_CLOUD_PROVIDERS, joined);
+    set("cloud_providers", joined.empty() ? "orca" : joined);
 }
 
 bool AppConfig::has_cloud_provider(const std::string& provider) const
@@ -1883,16 +1867,13 @@ bool AppConfig::has_cloud_provider(const std::string& provider) const
 void AppConfig::add_cloud_provider(const std::string& provider)
 {
     auto providers = get_cloud_providers();
-    if (std::find(providers.begin(), providers.end(), provider) == providers.end()) {
+    if (std::find(providers.begin(), providers.end(), provider) == providers.end())
         providers.push_back(provider);
-        set_cloud_providers(providers);
-    }
+    set_cloud_providers(providers);
 }
 
 void AppConfig::remove_cloud_provider(const std::string& provider)
 {
-    if (provider == "orca")
-        return; // Cannot remove orca
     auto providers = get_cloud_providers();
     providers.erase(std::remove(providers.begin(), providers.end(), provider), providers.end());
     set_cloud_providers(providers);

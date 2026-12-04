@@ -109,22 +109,33 @@ ProjectPanel::ProjectPanel(wxWindow *parent, wxWindowID id, const wxPoint &pos, 
 
     wxBoxSizer* main_sizer = new wxBoxSizer(wxVERTICAL);
 
-    create_browser();
     m_reset_on_show = WebView::NeedsRecreateOnShow();
-    //m_browser->Hide();
-    main_sizer->Add(m_browser, wxSizerFlags().Expand().Proportion(1));
-
-    Bind(EVT_PROJECT_RELOAD, &ProjectPanel::on_reload, this);
-
+    // Native WebView is created in ensure_browser() after MainFrame is shown.
     m_auxiliary = new AuxiliaryPanel(this);
     m_auxiliary->Hide();
     main_sizer->Add(m_auxiliary, wxSizerFlags().Expand().Proportion(1));
     add_build_steps_of(*m_auxiliary);
     Bind(EVT_AUXILIARY_DONE, [this](wxCommandEvent& e) { update_model_data();});
+    Bind(EVT_PROJECT_RELOAD, &ProjectPanel::on_reload, this);
 
     SetSizer(main_sizer);
     Layout();
     Fit();
+}
+
+void ProjectPanel::ensure_browser()
+{
+    if (m_browser)
+        return;
+
+    create_browser();
+    if (!m_browser) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("load web view of project page failed");
+        return;
+    }
+    if (wxSizer *sizer = GetSizer())
+        sizer->Insert(0, m_browser, wxSizerFlags().Expand().Proportion(1));
+    Layout();
 }
 
 ProjectPanel::~ProjectPanel()
@@ -174,10 +185,10 @@ static std::string convert_newlines_to_br(const std::string& text) {
 void ProjectPanel::onWebNavigating(wxWebViewEvent& evt)
 {
     wxString tmpUrl = evt.GetURL();
-    //wxString NowUrl = m_browser->GetCurrentURL();
 
     if (boost::starts_with(tmpUrl, "http://") || boost::starts_with(tmpUrl, "https://")) {
-        m_browser->Stop();
+        if (m_browser)
+            m_browser->Stop();
         evt.Veto();
         wxLaunchDefaultApplication(tmpUrl);
     }
@@ -394,7 +405,8 @@ void ProjectPanel::OnScriptMessage(wxWebViewEvent& evt)
 
 void ProjectPanel::show_info_editor(bool show)
 {
-    m_browser->Show(!show);
+    if (m_browser)
+        m_browser->Show(!show);
     m_auxiliary->Show(show);
     Layout();
 }
@@ -571,14 +583,19 @@ wxString ProjectPanel::to_base64(std::string file_path)
 
 void ProjectPanel::RunScript(std::string content)
 {
+    if (!m_browser)
+        return;
     WebView::RunScript(m_browser, content);
 }
 
 bool ProjectPanel::Show(bool show)
 {
-    if (show && std::exchange(m_reset_on_show, false))
-        reset_browser();
-    if (show) update_model_data();
+    if (show) {
+        ensure_browser();
+        if (std::exchange(m_reset_on_show, false))
+            reset_browser();
+        update_model_data();
+    }
     return wxPanel::Show(show);
 }
 

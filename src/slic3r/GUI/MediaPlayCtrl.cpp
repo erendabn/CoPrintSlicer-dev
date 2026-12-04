@@ -90,7 +90,7 @@ MediaPlayCtrl::MediaPlayCtrl(wxWindow *parent, wxMediaCtrl3 *media_ctrl, const w
     , m_active_media_controller(media_ctrl)
 {
     SetLabel("MediaPlayCtrl");
-    SetBackgroundColour(*wxWHITE);
+    SetBackgroundColour(wxColour(38, 38, 38));
     m_media_ctrl->Bind(wxEVT_MEDIA_STATECHANGED, &MediaPlayCtrl::onStateChanged, this);
     m_media_ctrl->SetIdleImage(from_u8(resources_dir() + "/images/live_stream_default.png"));
 
@@ -98,10 +98,10 @@ MediaPlayCtrl::MediaPlayCtrl(wxWindow *parent, wxMediaCtrl3 *media_ctrl, const w
     m_button_play->SetCanFocus(false);
 
     m_label_status = new Label(this, "");
-    m_label_status->SetForegroundColour(wxColour("#323A3C"));
+    m_label_status->SetForegroundColour(wxColour("#BBBBBB"));
 
     m_label_stat = new Label(this, "");
-    m_label_stat->SetForegroundColour(wxColour("#323A3C"));
+    m_label_stat->SetForegroundColour(wxColour("#BBBBBB"));
     m_media_ctrl->Bind(EVT_MEDIA_CTRL_STAT, [this](auto & e) {
 #if !BBL_RELEASE_TO_PUBLIC
         wxSize size = m_media_ctrl->GetVideoSize();
@@ -296,7 +296,12 @@ void MediaPlayCtrl::SetMachineObject(MachineObject* obj)
             m_remote_proto = 0;
             m_device_busy = false;
         }
-        Enable(obj && obj->is_info_ready() && obj->m_push_count > 0);
+        const bool moonraker_agent = wxGetApp().getAgent() && wxGetApp().getAgent()->get_printer_agent() &&
+            wxGetApp().getAgent()->get_printer_agent()->get_agent_info().id == "moonraker";
+        // Moonraker never fills Bambu-style module_vers; allow live tab once push_status arrives.
+        const bool ready_for_controls =
+            obj && obj->m_push_count > 0 && (obj->is_info_ready() || (moonraker_agent && obj->is_lan_mode_printer()));
+        Enable(ready_for_controls);
         if (machine == m_machine)
             return;
 
@@ -464,13 +469,33 @@ void MediaPlayCtrl::Play()
         m_failed_retry = 0;
         return;
     }
-    if (!m_camera_exists) {
+    const bool moonraker_agent = agent && agent->get_printer_agent() &&
+        agent->get_printer_agent()->get_agent_info().id == "moonraker";
+
+    if (!m_camera_exists && !moonraker_agent) {
         Stop(_L("Printer camera is malfunctioning."));
         return;
     }
 
     BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl::Play: " << m_lan_proto << m_remote_proto << m_disable_lan;
     std::string  agent_version = agent ? agent->get_version() : "";
+
+    // Moonraker fallback:
+    // Bambu-style liveview flags are not provided, but Mainsail webcam stream exists.
+    if (moonraker_agent && !m_lan_ip.empty()) {
+        const std::string url = "http://" + m_lan_ip + "/webcam/?action=stream";
+        BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl Moonraker external fallback URL: " << url;
+        m_url = from_u8(url);
+        if (!m_user_triggered) {
+            SetStatus(_L("Moonraker webcam is available. Click play to open stream in browser."), false);
+            return;
+        }
+        wxLaunchDefaultBrowser(m_url);
+        m_user_triggered = false;
+        SetStatus(_L("Opened webcam stream in browser."), false);
+        return;
+    }
+
     if (m_lan_proto > LiveviewLocal::LVL_Disable && (m_lan_mode || !m_remote_proto) && !m_disable_lan && !m_lan_ip.empty()) {
         m_disable_lan = m_remote_proto && !m_lan_mode; // try remote next time
         std::string url;
@@ -802,7 +827,7 @@ void MediaPlayCtrl::ToggleStream()
         }
     }
     if (!url.empty() && wxGetApp().app_config->get("not_show_vcamera_stop_prev") != "1") {
-        MessageDialog dlg(this->GetParent(), _L("Another virtual camera is running.\nOrca Slicer supports only a single virtual camera.\nDo you want to stop this virtual camera?"), _L("Warning"),
+        MessageDialog dlg(this->GetParent(), _L("Another virtual camera is running.\nCoPrintSlicer supports only a single virtual camera.\nDo you want to stop this virtual camera?"), _L("Warning"),
                                  wxYES | wxCANCEL | wxICON_INFORMATION);
         dlg.show_dsa_button();
         auto          res = dlg.ShowModal();
@@ -955,7 +980,7 @@ void MediaPlayCtrl::load()
         std::string file_h264 = data_dir() + "/video.h264";
         std::string file_info = data_dir() + "/video.info";
         BOOST_LOG_TRIVIAL(info) << "MediaPlayCtrl dump video to " << file_h264;
-        // closed by BambuSource
+        // closed by the stream backend process
         FILE *dump_h264_file = boost::nowide::fopen(file_h264.c_str(), "wb");
         FILE *dump_info_file = boost::nowide::fopen(file_info.c_str(), "wb");
         m_url                = m_url + "&dump_h264=" + boost::lexical_cast<std::string>(dump_h264_file);
@@ -1055,14 +1080,13 @@ bool MediaPlayCtrl::start_stream_service(bool *need_install)
         boost::filesystem::path start_dir(boost::filesystem::path(data_dir()) / "plugins");
 #ifdef __WXMSW__
         auto plugins_dir = boost::nowide::widen(data_dir()) + L"\\plugins\\";
-        for (auto dll : {L"BambuSource.dll", L"live555.dll"}) {
-            auto file_dll  = tools_dir + dll;
-            auto file_dll2 = plugins_dir + dll;
-            if (!boost::filesystem::exists(file_dll) || boost::filesystem::last_write_time(file_dll) != boost::filesystem::last_write_time(file_dll2))
-                boost::filesystem::copy_file(file_dll2, file_dll, boost::filesystem::copy_options::overwrite_existing);
-        }
-        boost::process::child process_source(file_source, file_url2.ToStdWstring(), boost::process::start_dir(tools_dir),
-                                             boost::process::windows::create_no_window,
+        auto file_dll  = tools_dir + L"live555.dll";
+        auto file_dll2 = plugins_dir + L"live555.dll";
+        if (boost::filesystem::exists(file_dll2) &&
+            (!boost::filesystem::exists(file_dll) || boost::filesystem::last_write_time(file_dll) != boost::filesystem::last_write_time(file_dll2)))
+            boost::filesystem::copy_file(file_dll2, file_dll, boost::filesystem::copy_options::overwrite_existing);
+        boost::process::child process_source(file_source, file_url2.ToStdWstring(), boost::process::start_dir(tools_dir), 
+                                             boost::process::windows::create_no_window, 
                                              boost::process::std_out > intermediate, boost::process::limit_handles);
         boost::process::child process_ffmpeg(file_ffmpeg, configss, boost::process::windows::create_no_window,
                                              boost::process::std_in < intermediate, boost::process::limit_handles);

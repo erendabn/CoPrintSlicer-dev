@@ -411,8 +411,8 @@ cat << EOF >@SLIC3R_APP_CMD@
 DIR=\$(dirname "\$(readlink -f "\$0")")
 export APPDIR="\${APPDIR:-\$DIR}"
 
-# FIXME: OrcaSlicer segfault workarounds
-# 1) OrcaSlicer will segfault on systems where locale info is not as expected (i.e. Holo-ISO arch-based distro)
+# FIXME: CoPrintSlicer segfault workarounds
+# 1) CoPrintSlicer will segfault on systems where locale info is not as expected (i.e. Holo-ISO arch-based distro)
 export LC_ALL=C
 
 if [ "\$XDG_SESSION_TYPE" = "wayland" ] && [ "\$ZINK_DISABLE_OVERRIDE" != "1" ]; then
@@ -439,12 +439,14 @@ exec "\$DIR/libexec/@SLIC3R_APP_CMD@-env" "\$DIR/bin/@SLIC3R_APP_CMD@" "\$@"
 EOF
 
     chmod ug+x @SLIC3R_APP_CMD@
-    cp -fl @SLIC3R_APP_CMD@ "$APPDIR/@SLIC3R_APP_CMD@"
-
-    if [ -x "${CHECK_SCRIPT}" ] && [ -z "${ORCA_SKIP_APPIMAGE_AUDIT}" ]; then
-        "${CHECK_SCRIPT}" "$APPDIR" "$BIN_DIR/@SLIC3R_APP_CMD@"
-    fi
-# } &> $ROOT/Build.log # Capture all command output
+    cp -fl @SLIC3R_APP_CMD@ package/@SLIC3R_APP_CMD@
+    # Nothing uses this tar? Remove if nobody has complained and it's been a while since this comment added.
+    # Original commit was https://github.com/CoPrintSlicer/CoPrintSlicer/commit/f5a4862da52fc68f77b5201ddf330a9800d83228
+    # and it doesn't appear to have been used there either.
+    #pushd package > /dev/null
+    #tar -cvf ../@SLIC3R_APP_KEY@.tar .  &>/dev/null
+    #popd > /dev/null
+#} &> $ROOT/Build.log # Capture all command output
 echo "done"
 
 if [[ -n "$BUILD_IMAGE" ]]

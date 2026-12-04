@@ -145,13 +145,13 @@ static const wxColour STATIC_BOX_LINE_COL = wxColour(238, 238, 238);
 static const wxColour BUTTON_NORMAL1_COL = wxColour(238, 238, 238);
 static const wxColour BUTTON_NORMAL2_COL = wxColour(206, 206, 206);
 static const wxColour BUTTON_PRESS_COL   = wxColour(172, 172, 172);
-static const wxColour BUTTON_HOVER_COL   = wxColour(0, 150, 136);
+static const wxColour BUTTON_HOVER_COL   = wxColour(255, 193, 7);
 
 static const wxColour DISCONNECT_TEXT_COL = wxColour(171, 172, 172);
 static const wxColour NORMAL_TEXT_COL     = wxColour(48,58,60);
 static const wxColour NORMAL_FAN_TEXT_COL = wxColour(107, 107, 107);
 static const wxColour WARNING_INFO_BG_COL = wxColour(255, 111, 0);
-static const wxColour STAGE_TEXT_COL      = wxColour(0, 150, 136);
+static const wxColour STAGE_TEXT_COL      = wxColour(255, 193, 7);
 
 static const wxColour GROUP_STATIC_LINE_COL = wxColour(206, 206, 206);
 
@@ -164,6 +164,16 @@ static wxColour GROUP_TITLE_FONT_COL = wxColour(172, 172, 172);
 static wxColour TEXT_LIGHT_FONT_COL  = wxColour(107, 107, 107);
 
 static wxImage fail_image;
+
+static bool is_moonraker_machine(MachineObject* obj)
+{
+    if (obj == nullptr || !obj->is_lan_mode_printer())
+        return false;
+
+    auto* agent = wxGetApp().getAgent();
+    return agent != nullptr && agent->get_printer_agent() != nullptr &&
+           agent->get_printer_agent()->get_agent_info().id == "moonraker";
+}
 
 
 /* size */
@@ -750,12 +760,12 @@ void PrintingTaskPanel::create_panel(wxWindow* parent)
     m_staticText_progress_percent = new wxStaticText(penel_text, wxID_ANY, "0", wxDefaultPosition, wxDefaultSize, 0);
     m_staticText_progress_percent->SetFont(::Label::Head_18);
     m_staticText_progress_percent->SetMaxSize(wxSize(-1, FromDIP(20)));
-    m_staticText_progress_percent->SetForegroundColour(wxColour(0, 150, 136));
+    m_staticText_progress_percent->SetForegroundColour(wxColour(255, 193, 7));
 
     m_staticText_progress_percent_icon = new wxStaticText(penel_text, wxID_ANY, "%", wxDefaultPosition, wxDefaultSize, 0);
     m_staticText_progress_percent_icon->SetFont(::Label::Body_11);
     m_staticText_progress_percent_icon->SetMaxSize(wxSize(-1, FromDIP(13)));
-    m_staticText_progress_percent_icon->SetForegroundColour(wxColour(0, 150, 136));
+    m_staticText_progress_percent_icon->SetForegroundColour(wxColour(255, 193, 7));
 
     sizer_percent->Add(m_staticText_progress_percent, 0, 0, 0);
 
@@ -1583,6 +1593,14 @@ wxBoxSizer *StatusBasePanel::create_monitoring_page()
     m_camera_switch_button->SetMinSize(wxSize(FromDIP(38), FromDIP(24)));
     m_camera_switch_button->SetBackgroundColour(STATUS_TITLE_BG);
     m_camera_switch_button->Bind(wxEVT_LEFT_DOWN, &StatusBasePanel::on_camera_switch_toggled, this);
+    m_camera_switch_button->Bind(wxEVT_RIGHT_DOWN, [this](auto& e) {
+        if (!m_custom_camera_view)
+            return;
+        const std::string js_request_pip = R"(
+            document.querySelector('video').requestPictureInPicture();
+        )";
+        m_custom_camera_view->RunScript(js_request_pip);
+    });
     m_camera_switch_button->Hide();
 
     m_bitmap_sdcard_img->SetToolTip(_L("Storage"));
@@ -1606,32 +1624,87 @@ wxBoxSizer *StatusBasePanel::create_monitoring_page()
     bSizer_monitoring_title->Fit(m_panel_monitoring_title);
     sizer->Add(m_panel_monitoring_title, 0, wxEXPAND | wxALL, 0);
 
-//    media_ctrl_panel              = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);
-//    media_ctrl_panel->SetBackgroundColour(*wxBLACK);
-//    wxBoxSizer *bSizer_monitoring = new wxBoxSizer(wxVERTICAL);
-    m_media_ctrl = new wxMediaCtrl3(this);
-    m_media_ctrl->SetMinSize(wxSize(PAGE_MIN_WIDTH, FromDIP(288)));
+    media_ctrl_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize);
+    media_ctrl_panel->SetBackgroundColour(*wxBLACK);
+    wxBoxSizer *bSizer_monitoring = new wxBoxSizer(wxVERTICAL);
 
-    m_custom_camera_view = WebView::CreateWebView(this, wxEmptyString);
-    m_custom_camera_view->EnableContextMenu(false);
-    m_web_media_controller = std::make_unique<WebMediaController>(m_custom_camera_view);
+    m_media_ctrl = new wxMediaCtrl3(media_ctrl_panel);
+    m_media_ctrl->SetMinSize(wxSize(PAGE_MIN_WIDTH, FromDIP(288)));
+    m_media_ctrl->SetBackgroundColour(*wxBLACK);
+
+    bSizer_monitoring->Add(m_media_ctrl, 1, wxEXPAND | wxALL, 0);
+    media_ctrl_panel->SetSizer(bSizer_monitoring);
+    media_ctrl_panel->Layout();
 
     m_media_play_ctrl = new MediaPlayCtrl(this, m_media_ctrl, wxDefaultPosition, wxSize(-1, FromDIP(40)));
-    m_media_play_ctrl->SetWebMediaController(m_web_media_controller.get());
-    m_custom_camera_view->Hide();
 
-    sizer->Add(m_media_ctrl, 1, wxEXPAND | wxALL, 0);
-    sizer->Add(m_custom_camera_view, 1, wxEXPAND | wxALL, 0);
+    sizer->Add(media_ctrl_panel, 1, wxEXPAND | wxALL, 0);
     sizer->Add(m_media_play_ctrl, 0, wxEXPAND | wxALL, 0);
-//    media_ctrl_panel->SetSizer(bSizer_monitoring);
-//    media_ctrl_panel->Layout();
-//
-//    sizer->Add(media_ctrl_panel, 1, wxEXPAND | wxALL, 1);
+
+    return sizer;
+}
+
+void StatusBasePanel::ensure_custom_camera_webview()
+{
+    if (m_custom_camera_view)
+        return;
+
+    m_custom_camera_view = WebView::CreateWebView(this, wxEmptyString);
+    if (!m_custom_camera_view)
+        return;
+
+    m_custom_camera_view->EnableContextMenu(false);
+    m_web_media_controller = std::make_unique<WebMediaController>(m_custom_camera_view);
+    if (m_media_play_ctrl)
+        m_media_play_ctrl->SetWebMediaController(m_web_media_controller.get());
+    Bind(wxEVT_WEBVIEW_NAVIGATING, [this](wxWebViewEvent&) {
+        wxGetApp().CallAfter([this] {
+            if (!m_custom_camera_view)
+                return;
+            const std::string js_cleanup_video_element = R"(
+                document.body.style.overflow='hidden';
+                const video = document.querySelector('video');
+                if (!video) return;
+                video.setAttribute('style', 'width: 100% !important;');
+                video.removeAttribute('controls');
+                video.addEventListener('leavepictureinpicture', () => {
+                    window.wx.postMessage('leavepictureinpicture');
+                });
+                video.addEventListener('enterpictureinpicture', () => {
+                    window.wx.postMessage('enterpictureinpicture');
+                });
+            )";
+            m_custom_camera_view->RunScript(js_cleanup_video_element);
+        });
+    }, m_custom_camera_view->GetId());
+    m_custom_camera_view->Hide();
+    m_custom_camera_view->Bind(wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, [this](wxWebViewEvent& evt) {
+        if (!m_custom_camera_view)
+            return;
+        if (evt.GetString() == "leavepictureinpicture") {
+            // When leaving PiP, video gets paused in some cases and toggling play
+            // programmatically does not work.
+            m_custom_camera_view->Reload();
+        }
+        else if (evt.GetString() == "enterpictureinpicture") {
+            show_custom_camera(std::string());
+        }
+    });
+
+    if (wxSizer *sizer = media_ctrl_panel ? media_ctrl_panel->GetContainingSizer() : nullptr) {
+        size_t insert_at = sizer->GetItemCount();
+        for (size_t i = 0; i < sizer->GetItemCount(); ++i) {
+            if (sizer->GetItem(i)->GetWindow() == m_media_play_ctrl) {
+                insert_at = i;
+                break;
+            }
+        }
+        sizer->Insert(insert_at, m_custom_camera_view, 1, wxEXPAND | wxALL, 0);
+        sizer->Layout();
+    }
 
     if (const std::string url = CameraPopup::custom_source_url(); !url.empty())
         apply_custom_camera_source(url);
-
-    return sizer;
 }
 
 // An empty URL means no custom source: the printer's own stream is shown again.
@@ -1941,7 +2014,7 @@ wxBoxSizer *StatusBasePanel::create_misc_control(wxWindow *parent)
         StateColor(std::make_pair(DISCONNECT_TEXT_COL, (int)StateColor::Disabled), std::make_pair(NORMAL_FAN_TEXT_COL, (int)StateColor::Normal)));
 
     m_switch_fan->Bind(wxEVT_ENTER_WINDOW, [this](auto& e) {
-        m_fan_panel->SetBackgroundColor(wxColour(0, 150, 136));
+        m_fan_panel->SetBackgroundColor(wxColour(255, 193, 7));
         });
 
     m_switch_fan->Bind(wxEVT_LEAVE_WINDOW, [this, parent](auto& e) {
@@ -2991,7 +3064,7 @@ void StatusPanel::update(MachineObject *obj)
     }
 
     /*STUDIO-12573*/
-    if (!obj->is_fdm_type()) {
+    if (!obj->is_fdm_type() && !is_moonraker_machine(obj)) {
         m_switch_lamp->Enable(false);
     }
 
@@ -3184,9 +3257,9 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
     if (!obj) return;
 
     DevBed* bed = obj->GetBed();
-    int bed_cur_temp = bed->GetBedTemp();
-    int bed_target_temp = bed->GetBedTempTarget();
-    m_tempCtrl_bed->SetCurrTemp((int) bed_cur_temp);
+    float bed_cur_temp = bed->GetBedTemp();
+    float bed_target_temp = bed->GetBedTempTarget();
+    m_tempCtrl_bed->SetCurrTemp(bed_cur_temp);
 
     auto limit = obj->get_bed_temperature_limit();
     if (obj->bed_temp_range.size() > 1) {
@@ -3206,7 +3279,7 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
     if (m_temp_bed_timeout > 0) {
         m_temp_bed_timeout--;
     } else {
-        if (!bed_temp_input) { m_tempCtrl_bed->SetTagTemp((int) bed_target_temp); }
+        if (!bed_temp_input) { m_tempCtrl_bed->SetTagTemp(bed_target_temp); }
     }
 
     if ((bed_target_temp - bed_cur_temp) >= TEMP_THRESHOLD_VAL) {
@@ -3257,7 +3330,7 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
             if (main_extder)
             {
                 m_tempCtrl_nozzle->SetTagTemp(main_extder->GetTargetTemp());
-                m_tempCtrl_nozzle->SetCurrTemp((int)main_extder->GetCurrentTemp());
+                m_tempCtrl_nozzle->SetCurrTemp(main_extder->GetCurrentTemp());
                 if (main_extder->GetTargetTemp() - main_extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL)
                 {
                     m_tempCtrl_nozzle->SetIconActive();
@@ -3279,7 +3352,7 @@ void StatusPanel::update_temp_ctrl(MachineObject *obj)
             if (deputy_extder)
             {
                 m_tempCtrl_nozzle_deputy->SetTagTemp(deputy_extder->GetTargetTemp());
-                m_tempCtrl_nozzle_deputy->SetCurrTemp((int)deputy_extder->GetCurrentTemp());
+                m_tempCtrl_nozzle_deputy->SetCurrTemp(deputy_extder->GetCurrentTemp());
                 if (deputy_extder->GetTargetTemp() - deputy_extder->GetCurrentTemp() > TEMP_THRESHOLD_VAL)
                 {
                     m_tempCtrl_nozzle_deputy->SetIconActive();
@@ -5289,9 +5362,12 @@ bool StatusPanel::is_stage_list_info_changed(MachineObject *obj)
 void StatusPanel::set_default()
 {
     BOOST_LOG_TRIVIAL(trace) << "status_panel: set_default";
+    // Monitoring widgets are staged, and the custom camera view is created only when shown.
+    if (!m_bitmap_timelapse_img)
+        return;
     const std::string custom_url = CameraPopup::custom_source_url();
     sync_custom_camera_source(custom_url);
-    if (m_custom_camera_view->IsShown() && custom_url.empty()) {
+    if (m_custom_camera_view && m_custom_camera_view->IsShown() && custom_url.empty()) {
         m_custom_camera_view->Hide();
         m_media_ctrl->Show();
         m_media_play_ctrl->StopWebStream();

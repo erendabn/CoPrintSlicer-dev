@@ -94,11 +94,11 @@ public:
     // settle a pending restore.
     void restore_last_machine();
     bool has_pending_last_machine_restore() const { return m_restore_last_machine; }
-    void update_user_machine_list_info(const std::string& provider);
+    void update_user_machine_list_info(const std::string& provider = "");
     void parse_user_print_info(std::string body);
     void reload_printer_settings();
 
-    MachineObject* get_user_machine(std::string dev_id, const std::string& provider);
+    MachineObject* get_user_machine(std::string dev_id, const std::string& provider = "");
 
     // subscribe
     void add_user_subscribe();
@@ -110,9 +110,11 @@ public:
 
     /* my machine*/
     MachineObject* get_my_machine(std::string dev_id);
+    /** Resolves LAN printer when agent dev_id / host:port forms differ from map keys (e.g. saved config). */
+    MachineObject* find_lan_machine_for_agent_messages(const std::string& dev_id);
     std::map<std::string, MachineObject*> get_my_machine_list(const std::string& agent_id = "");
     std::map<std::string, MachineObject*> get_my_cloud_machine_list(const std::string& agent_id = "");
-    void modify_device_name(std::string dev_id, std::string dev_name, const std::string& provider);
+    void modify_device_name(std::string dev_id, std::string dev_name, const std::string& provider = "");
 
     // id of the currently live IPrinterAgent (IPrinterAgent::get_agent_info().id), or empty if
     // m_agent has no printer agent set yet. Pass to get_my_machine_list()/get_my_cloud_machine_list()
@@ -121,7 +123,7 @@ public:
 
     /* create machine or update machine properties */
     void on_machine_alive(std::string json_str);
-    int query_bind_status(std::string& msg, const std::string& provider);
+    int query_bind_status(std::string& msg, const std::string& provider = "");
 
     // mutil-device
     void EnableMultiMachine(bool enable = true);
@@ -154,7 +156,7 @@ public:
     // to remove
     MachineObject* insert_local_device(const BBLocalMachine& machine,
         std::string connection_type, std::string bind_state, std::string version,
-        std::string access_code);
+        std::string access_code, bool allow_forgotten = false);
     static void update_local_machine(const MachineObject& m);
     static void update_local_machine(const MachineObject& m, AppConfig* config);
 };

@@ -108,6 +108,13 @@ namespace Slic3r
         m_extders.emplace_back(ext);
     }
 
+    void DevExtderSystem::set_extder_target_temp(int extder_id, int temp)
+    {
+        if (extder_id < 0 || extder_id >= static_cast<int>(m_extders.size()))
+            return;
+        m_extders[extder_id].set_target_temp(static_cast<float>(temp));
+    }
+
     bool DevExtderSystem::CanQuitSwitching() const
     {
         if (!IsSwitchingFailed())
@@ -201,6 +208,24 @@ namespace Slic3r
 
     void ExtderSystemParser::ParseV1_0(const nlohmann::json& print_json, DevExtderSystem* system)
     {
+        // Multi-extruder Moonraker format: populate all tools from nozzle_tempers array
+        if (print_json.contains("nozzle_tempers") && print_json["nozzle_tempers"].is_array()) {
+            const auto& temps = print_json["nozzle_tempers"];
+            const int count = static_cast<int>(temps.size());
+            if (count > 1) {
+                system->m_extders.clear();
+                for (int i = 0; i < count; ++i) {
+                    DevExtder ext(system, i);
+                    ext.m_cur_temp    = temps[i].value("cur", 0.0f);
+                    ext.m_target_temp = temps[i].value("tgt", 0.0f);
+                    ext.m_fan_speed   = temps[i].value("fan", -1.0f);
+                    system->m_extders.push_back(ext);
+                }
+                system->m_total_extder_count = count;
+                return;
+            }
+        }
+
         if (system->GetTotalExtderCount() != 1)
         {
             return;
@@ -214,6 +239,12 @@ namespace Slic3r
         if (print_json.contains("nozzle_target_temper") && print_json["nozzle_target_temper"].is_number())
         {
             system->m_extders[MAIN_EXTRUDER_ID].m_target_temp = print_json["nozzle_target_temper"].get<float>();
+        }
+
+        if (print_json.contains("fan_gear") && print_json["fan_gear"].is_number_unsigned()) {
+            const auto fan_gear = print_json["fan_gear"].get<std::uint32_t>();
+            system->m_extders[MAIN_EXTRUDER_ID].m_fan_speed =
+                static_cast<float>((fan_gear & 0x000000FF) / 255.0);
         }
 
         if (print_json.contains("ams") && print_json["ams"].contains("tray_tar"))

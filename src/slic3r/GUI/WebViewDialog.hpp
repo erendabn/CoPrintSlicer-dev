@@ -48,6 +48,8 @@ public:
     WebViewPanel(wxWindow *parent);
     virtual ~WebViewPanel();
 
+    // WKWebView / WebView2 must not be created before the top-level frame is shown.
+    void ensure_browser();
     void load_url(wxString& url);
 
     void UpdateState();
@@ -137,6 +139,7 @@ public:
     bool Show(bool show = true) override;
 private:
     void create_browser();
+    void try_load_home();
     void create_cloud_browser();
     void reset_browser();
     // Consumes the cloud pane's webview events so they stay off the homepage handlers.
@@ -158,7 +161,9 @@ private:
     // Re-applies the content sizer's proportions and min sizes for the cloud state.
     void apply_cloud_layout(bool cloud_on);
 
-    wxWebView* m_browser;
+    wxWebView* m_browser{nullptr};
+    bool m_home_loaded{false};
+    int  m_home_load_tries{0};
     wxWebView* m_cloud_browser{nullptr};
     wxBoxSizer* m_content_sizer{nullptr};
     wxString m_home_url;

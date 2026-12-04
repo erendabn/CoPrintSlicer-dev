@@ -9,6 +9,7 @@
 #include <boost/filesystem/path.hpp>
 #include <boost/log/trivial.hpp>
 #include <algorithm>
+#include <memory>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
 
@@ -20,6 +21,7 @@
 #include "libslic3r/Utils.hpp"
 #include <wx/log.h>
 #include "libslic3r/Config.hpp"
+#include "slic3r/Utils/MacDarkMode.hpp"
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include "Plater.hpp"
 #include <wx/filefn.h>
@@ -147,15 +149,12 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     // Create the info panel
     m_info = new wxInfoBar(this);
     topsizer->Add(m_info, wxSizerFlags().Expand());
-    // Create the webview
-    create_browser();
     m_reset_on_show = WebView::NeedsRecreateOnShow();
     SetSizer(topsizer);
 
-    // The homepage shell is the left nav column; when OrcaCloud opens, its page lives in a
+    // The homepage shell is the left nav column; when CoPrint Cloud opens, its page lives in a
     // second native pane beside it (the site refuses to be framed).
     m_content_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_content_sizer->Add(m_browser, wxSizerFlags().Expand().Proportion(1));
     topsizer->Add(m_content_sizer, wxSizerFlags().Expand().Proportion(1));
 
     // Log backend information
@@ -287,6 +286,66 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     update_mode();
  }
 
+void WebViewPanel::ensure_browser()
+{
+    if (m_browser)
+        return;
+
+    create_browser();
+    if (m_browser == nullptr) {
+        wxLogError("Could not init m_browser");
+        return;
+    }
+    if (m_content_sizer)
+        m_content_sizer->Add(m_browser, wxSizerFlags().Expand().Proportion(1));
+    m_browser->Show();
+    Layout();
+    m_browser->Bind(wxEVT_SIZE, [this](wxSizeEvent &evt) {
+        evt.Skip();
+        try_load_home();
+    });
+    Bind(wxEVT_SIZE, [this](wxSizeEvent &evt) {
+        evt.Skip();
+        try_load_home();
+    });
+    try_load_home();
+}
+
+void WebViewPanel::try_load_home()
+{
+    if (m_home_loaded || m_browser == nullptr || m_home_url.empty())
+        return;
+    // A WKWebView loaded before it has a real frame stays blank for the session.
+    wxSize sz = GetClientSize();
+    if ((sz.GetWidth() < 200 || sz.GetHeight() < 200) && GetParent() != nullptr) {
+        const wxSize parent_sz = GetParent()->GetClientSize();
+        if (parent_sz.GetWidth() >= 200 && parent_sz.GetHeight() >= 200)
+            sz = parent_sz;
+    }
+    if (sz.GetWidth() < 200 || sz.GetHeight() < 200) {
+        if (m_home_load_tries < 60) {
+            ++m_home_load_tries;
+            CallAfter([this] { try_load_home(); });
+        } else if (m_home_load_tries == 60) {
+            ++m_home_load_tries;
+            BOOST_LOG_TRIVIAL(warning) << "homepage: web view has no size, page not loaded";
+        }
+        return;
+    }
+    m_home_loaded = true;
+    if (GetClientSize().GetWidth() >= 200)
+        Layout();
+    if (m_browser->GetClientSize().GetWidth() < 200)
+        m_browser->SetSize(sz);
+    WebView::LoadUrl(m_browser, m_home_url);
+#ifdef __WXMAC__
+    CallAfter([this] {
+        if (m_browser)
+            WKWebView_force_display(m_browser->GetNativeBackend());
+    });
+#endif
+}
+
 WebViewPanel::~WebViewPanel()
 {
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << " Start";
@@ -305,11 +364,11 @@ WebViewPanel::~WebViewPanel()
 
 void WebViewPanel::create_browser()
 {
-    // Created empty and loaded after the strings are added, so the first load already has them.
+    // Created empty. The caller inserts it into the sizer, then loads, so the first
+    // load already has the strings and a real view size.
     m_browser = WebView::CreateWebView(this, wxEmptyString);
-    m_browser->AddUserScript(wxString::FromUTF8(WebViewHostDialog::localized_strings_script(home_page_strings())));
-    WebView::LoadUrl(m_browser, m_home_url);
-    m_browser->Hide();
+    if (m_browser)
+        m_browser->AddUserScript(wxString::FromUTF8(WebViewHostDialog::localized_strings_script(home_page_strings())));
 }
 
 // The cloud page gets its own native view, created on first use and kept alive afterwards
@@ -583,7 +642,13 @@ void WebViewPanel::reset_browser()
 
     m_browser->Destroy(); // also removes it from the sizer
     create_browser();
-    m_content_sizer->Insert(size_t(0), m_browser, wxSizerFlags().Expand().Proportion(1));
+    if (m_browser && m_content_sizer)
+        m_content_sizer->Insert(size_t(0), m_browser, wxSizerFlags().Expand().Proportion(1));
+    Layout();
+    if (m_browser && !m_home_url.empty()) {
+        m_browser->Show();
+        WebView::LoadUrl(m_browser, m_home_url);
+    }
 
     if (m_cloud_browser) {
         m_cloud_browser->Destroy();
@@ -600,6 +665,8 @@ void WebViewPanel::reset_browser()
 
 bool WebViewPanel::Show(bool show)
 {
+    if (show)
+        ensure_browser();
     if (show && std::exchange(m_reset_on_show, false))
         reset_browser();
     return wxPanel::Show(show);
@@ -609,10 +676,14 @@ void WebViewPanel::load_url(wxString& url)
 {
     this->Show();
     this->Raise();
-    m_url->ChangeValue(url);
+    ensure_browser();
+    if (m_url)
+        m_url->ChangeValue(url);
 
-    if (wxGetApp().get_mode() == comDevelop)
+    if (wxGetApp().get_mode() == comDevelop && m_url)
         wxLogMessage(m_url->GetValue());
+    if (!m_browser)
+        return;
     m_browser->LoadURL(url);
     m_browser->SetFocus();
     UpdateState();
@@ -624,6 +695,8 @@ void WebViewPanel::load_url(wxString& url)
     */
 void WebViewPanel::UpdateState()
 {
+    if (!m_browser)
+        return;
 #if !BBL_RELEASE_TO_PUBLIC
     if (m_browser->CanGoBack()) {
         m_button_back->Enable(true);
@@ -654,6 +727,8 @@ void WebViewPanel::UpdateState()
 void WebViewPanel::OnIdle(wxIdleEvent& WXUNUSED(evt))
 {
 #if !BBL_RELEASE_TO_PUBLIC
+    if (!m_browser)
+        return;
     if (m_browser->IsBusy())
     {
         wxSetCursor(wxCURSOR_ARROWWAIT);
@@ -840,9 +915,9 @@ void WebViewPanel::OpenModelDetail(std::string id, NetworkAgent *agent)
     {
         if (url.find("?") != std::string::npos) 
         { 
-            url += "&from=orcaslicer";
+            url += "&from=coprintslicer";
         } else {
-            url += "?from=orcaslicer";
+            url += "?from=coprintslicer";
         }
         
         wxLaunchDefaultBrowser(url); 
@@ -989,7 +1064,12 @@ void WebViewPanel::OnNavigationRequest(wxWebViewEvent& evt)
     */
 void WebViewPanel::OnNavigationComplete(wxWebViewEvent& evt)
 {
-    m_browser->Show();
+    if (m_browser) {
+        m_browser->Show();
+#ifdef __WXMAC__
+        WKWebView_force_display(m_browser->GetNativeBackend());
+#endif
+    }
     Layout();
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << WebView::RedactUrl(evt.GetURL()).ToUTF8().data();
     if (wxGetApp().get_mode() == comDevelop)
@@ -1295,7 +1375,9 @@ void WebViewPanel::OnError(wxWebViewEvent& evt)
         WX_ERROR_CASE(wxWEBVIEW_NAV_ERR_OTHER);
     }
 
-    BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": [" << category << "] " << evt.GetString().ToUTF8().data();
+    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": [" << category << "] " << evt.GetString().ToUTF8().data();
+    if (m_browser)
+        m_browser->Show();
 
     if (wxGetApp().get_mode() == comDevelop) 
     {

@@ -94,7 +94,8 @@ public:
     ~ProjectPanel();
     void shutdown();
 
-    
+    // WKWebView / WebView2 must not be created before the top-level frame is shown.
+    void ensure_browser();
     void onWebNavigating(wxWebViewEvent& evt);
     void on_reload(wxCommandEvent& evt);
     void on_size(wxSizeEvent &event);

@@ -159,9 +159,9 @@ ColorRGBA PartPlate::SELECT_COLOR		= { 0.2666f, 0.2784f, 0.2784f, 1.0f }; //{ 0.
 ColorRGBA PartPlate::UNSELECT_COLOR		= { 0.82f, 0.82f, 0.82f, 1.0f };
 ColorRGBA PartPlate::UNSELECT_DARK_COLOR		= { 0.384f, 0.384f, 0.412f, 1.0f };
 ColorRGBA PartPlate::DEFAULT_COLOR		= { 0.5f, 0.5f, 0.5f, 1.0f };
-ColorRGBA PartPlate::LINE_TOP_COLOR		= { 0.89f, 0.89f, 0.89f, 1.0f };
+ColorRGBA PartPlate::LINE_TOP_COLOR		= { 133.0f / 255.0f, 139.0f / 255.0f, 136.0f / 255.0f, 1.0f }; // #858B88
 ColorRGBA PartPlate::LINE_TOP_DARK_COLOR		= { 0.431f, 0.431f, 0.463f, 1.0f };
-ColorRGBA PartPlate::LINE_TOP_SEL_COLOR  = { 0.5294f, 0.5451, 0.5333f, 1.0f};
+ColorRGBA PartPlate::LINE_TOP_SEL_COLOR  = { 133.0f / 255.0f, 139.0f / 255.0f, 136.0f / 255.0f, 1.0f }; // #858B88
 ColorRGBA PartPlate::LINE_TOP_SEL_DARK_COLOR = { 0.298f, 0.298f, 0.3333f, 1.0f};
 ColorRGBA PartPlate::LINE_BOTTOM_COLOR	= { 0.8f, 0.8f, 0.8f, 0.4f };
 ColorRGBA PartPlate::HEIGHT_LIMIT_TOP_COLOR		= { 0.6f, 0.6f, 1.0f, 1.0f };
@@ -655,6 +655,9 @@ void PartPlate::calc_triangles(const ExPolygon &poly)
 void PartPlate::calc_exclude_triangles(const ExPolygon &poly)
 {
     m_exclude_triangles.reset();
+
+    if (poly.empty())
+        return;
 
     if (!init_model_from_poly(m_exclude_triangles, poly, GROUND_Z))
 		BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":Unable to create exclude triangles\n";
@@ -1632,13 +1635,14 @@ void PartPlate::calc_gridlines(const ExPolygon& poly, const BoundingBox& pp_bbox
     // calculate and generate grid
     int   step          = Bed_2D::calculate_grid_step(pp_bbox, scale_(1.00));
     Vec2d scaled_origin = Vec2d(scale_(m_origin.x()),scale_(m_origin.y()));
-    auto  grid_lines    = Bed_2D::generate_grid(poly, pp_bbox, scaled_origin, scale_(step), SCALED_EPSILON);
+    const ExPolygon grid_poly = Bed_2D::polygon_for_grid(poly);
+    auto  grid_lines    = Bed_2D::generate_grid(grid_poly, pp_bbox, scaled_origin, scale_(step), SCALED_EPSILON);
 
     Lines lines_thin = to_lines(grid_lines[0]);
 	Lines lines_bold = to_lines(grid_lines[1]);
 
 	// append bed contours
-	Lines contour_lines = to_lines(poly);
+	Lines contour_lines = to_lines(grid_poly);
 	std::copy(contour_lines.begin(), contour_lines.end(), std::back_inserter(lines_thin));
 
 	if (!init_model_from_lines(m_gridlines       , lines_thin, GROUND_Z_GRIDLINE))
@@ -2460,7 +2464,17 @@ void PartPlate::render_grid(bool bottom) {
     const Transform3d& view_matrix = camera.get_view_matrix();
     const Transform3d& projection_matrix = camera.get_projection_matrix();
 
-    shader->set_uniform("view_model_matrix", view_matrix);
+    // Plate grid geometry sits at GROUND_Z_GRIDLINE (-0.26), below the unselected fill
+    // (-0.03). Overlay so the lines stay visible on every profile's selected top view;
+    // SVG lettering is drawn afterwards (Bed3D::render_svg_overlay) so it sits on top.
+    const bool overlay_grid = true;
+    Transform3d grid_view = view_matrix;
+    if (overlay_grid) {
+        glsafe(::glDisable(GL_DEPTH_TEST));
+        grid_view = view_matrix * Eigen::Translation3d(0.0, 0.0, bottom ? -0.08 : 0.08);
+    }
+
+    shader->set_uniform("view_model_matrix", grid_view);
     shader->set_uniform("projection_matrix", projection_matrix);
 
 #if !SLIC3R_OPENGL_ES
@@ -2471,12 +2485,8 @@ void PartPlate::render_grid(bool bottom) {
     ColorRGBA color;
 	if (bottom)
         color = LINE_BOTTOM_COLOR;
-	else {
-		if (m_selected)
-            color = m_partplate_list->m_is_dark ? LINE_TOP_SEL_DARK_COLOR : LINE_TOP_SEL_COLOR;
-		else
-            color = m_partplate_list->m_is_dark ? LINE_TOP_DARK_COLOR : LINE_TOP_COLOR;
-	}
+	else
+        color = m_partplate_list && m_partplate_list->m_is_dark ? LINE_TOP_DARK_COLOR : LINE_TOP_COLOR;
     m_gridlines.set_color(color);
     m_gridlines.render();
 
@@ -2493,7 +2503,7 @@ void PartPlate::render_grid(bool bottom) {
     }
     shader->start_using();
 
-    shader->set_uniform("view_model_matrix", view_matrix);
+    shader->set_uniform("view_model_matrix", grid_view);
     shader->set_uniform("projection_matrix", projection_matrix);
 
 #if !SLIC3R_OPENGL_ES
@@ -2511,6 +2521,9 @@ void PartPlate::render_grid(bool bottom) {
     m_gridlines_bolder.render();
 
     shader->stop_using();
+
+    if (overlay_grid)
+        glsafe(::glEnable(GL_DEPTH_TEST));
 }
 
 void PartPlate::render_height_limit(PartPlate::HeightLimitMode mode)
@@ -4121,12 +4134,16 @@ arrangement::ArrangePolygon PartPlate::estimate_wipe_tower_polygon(const Dynamic
 	// Drag clamps reach this limit through the volume's bounding box (post-slice: the real
 	// mesh, a couple of mm inside this reserved estimate), so a drop can land slightly out
 	// of bounds — snap it onto the bound; only far-out positions get the comfort re-place.
+	// Quadro keeps the profile's wipe tower position; other printers use the 2.5.3 clamp.
+	const bool is_quadro = wxGetApp().preset_bundle && wxGetApp().preset_bundle->current_printer_is_quadro();
 	const float tol = 5.f;
 	const float saved_x = x, saved_y = y;
-	const bool  replace_x = x < margin - tol || x > x_hi + tol;
-	const bool  replace_y = y < margin - tol || y > y_hi + tol;
-	x = replace_x ? std::clamp(x, x_lo_c, x_hi_c) : std::clamp(x, margin, x_hi);
-	y = replace_y ? std::clamp(y, y_lo_c, y_hi_c) : std::clamp(y, margin, y_hi);
+	const bool  replace_x = !is_quadro && (x < margin - tol || x > x_hi + tol);
+	const bool  replace_y = !is_quadro && (y < margin - tol || y > y_hi + tol);
+	if (!is_quadro) {
+		x = replace_x ? std::clamp(x, x_lo_c, x_hi_c) : std::clamp(x, margin, x_hi);
+		y = replace_y ? std::clamp(y, y_lo_c, y_hi_c) : std::clamp(y, margin, y_hi);
+	}
 	if (relocation != nullptr && (replace_x || replace_y)) {
 		relocation->moved = true;
 		// The footprint keeps clear of every object and its brim, and turns about its anchor
@@ -5409,7 +5426,9 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
         shader->stop_using();
     }
 
-    if (wxGetApp().show_plate_gridlines() && show_grid) {
+    // Keep the plate grid visible from above on every profile (selected plate included).
+    const bool draw_grid = show_grid;
+    if (draw_grid) {
         glsafe(::glDepthMask(bottom ? GL_TRUE : GL_FALSE));
         render_grid(bottom);
         glsafe(::glDepthMask(GL_TRUE));
@@ -6418,16 +6437,30 @@ void PartPlateList::set_default_wipe_tower_pos_for_plate(int plate_idx, bool ini
     const float brim_width = float(footprint.brim_width);
     const float margin     = WIPE_TOWER_AUTO_MARGIN + brim_width;
 
-    // clamp wipe tower position within plate boundaries
-    {
-        if (x + margin + wipe_tower_size(0) > plate_bbox_x_max_local_coord) {
-            x = plate_bbox_x_max_local_coord - wipe_tower_size(0) - margin;
+    const bool is_quadro = wxGetApp().preset_bundle->current_printer_is_quadro();
+
+    // Quadro: left edge with a small inset, Y = bed max − 50 mm (e.g. 300 → 250).
+    // Skip brim/depth clamping — the rib-wall size estimate shoves the tower around.
+    constexpr float kQuadroMarginMm = 15.f;
+    constexpr float kQuadroTowerMm  = 25.f;
+    constexpr float kQuadroYFromMaxMm = 50.f;
+    const float     place_w = is_quadro ? kQuadroTowerMm : static_cast<float>(wipe_tower_size(0));
+    const float     place_d = is_quadro ? kQuadroTowerMm : static_cast<float>(wipe_tower_size(1));
+
+    if (is_quadro) {
+        x = static_cast<float>(plate_bbox_x_min_local_coord) + kQuadroMarginMm;
+        y = static_cast<float>(plate_bbox_y_max_local_coord) - kQuadroYFromMaxMm;
+        if (y < 0.f)
+            y = 0.f;
+    } else {
+        if (x + margin + place_w > plate_bbox_x_max_local_coord) {
+            x = plate_bbox_x_max_local_coord - place_w - margin;
         } else if (x < margin + plate_bbox_x_min_local_coord) {
             x = margin + plate_bbox_x_min_local_coord;
         }
 
-        if (y + margin + wipe_tower_size(1) > plate_bbox_y_max_local_coord) {
-            y = plate_bbox_y_max_local_coord - wipe_tower_size(1) - margin;
+        if (y + margin + place_d > plate_bbox_y_max_local_coord) {
+            y = plate_bbox_y_max_local_coord - place_d - margin;
         } else if (y < margin) {
             y = margin;
         }

@@ -10,9 +10,13 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <map>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
+#include <atomic>
 
 #include <nlohmann/json.hpp>
 #include <vector>
@@ -76,6 +80,11 @@ public:
     static int safe_json_int(const nlohmann::json& obj, const char* key);
     static std::string safe_array_string(const nlohmann::json& arr, int idx);
     static int safe_array_int(const nlohmann::json& arr, int idx);
+
+    // Use the existing Moonraker websocket when HTTP connect is saturated/unavailable.
+    bool list_gcode_files(nlohmann::json& files_out, std::string& error, int timeout_ms = 20000);
+    bool fetch_gcode_metadata(const std::string& filename, nlohmann::json& metadata_out, std::string& error, int timeout_ms = 15000);
+    bool is_websocket_connected() const { return ws_connected.load(); }
 
 protected:
     struct MoonrakerDeviceInfo
@@ -170,6 +179,8 @@ private:
                   std::string&                 error) const;
     bool fetch_object_list(const std::string& base_url, const std::string& api_key, std::set<std::string>& objects, std::string& error) const;
     bool fetch_has_free_storage(const std::string& base_url, const std::string& api_key, bool& has_free, std::string& error) const;
+    bool fetch_camera_streams(const std::string& base_url, const std::string& api_key, nlohmann::json& streams, std::string& error) const;
+    bool fetch_file_metadata(const std::string& base_url, const std::string& api_key, const std::string& filename, nlohmann::json& metadata, std::string& error) const;
     bool query_printer_status(const std::string&           base_url,
                               const std::string&           api_key,
                               nlohmann::json&              status,
@@ -192,16 +203,26 @@ private:
     bool refresh_storage(const std::string& base_url, const std::string& api_key);
     void update_status_cache(const nlohmann::json& updates);
     nlohmann::json build_print_payload_locked() const;
+    bool request_over_websocket(const std::string& method,
+                                const nlohmann::json& params,
+                                nlohmann::json& result_out,
+                                std::string& error,
+                                int timeout_ms);
+    void enqueue_websocket_message(std::string message);
 
     // Print control helpers
     int pause_print(const std::string& dev_id);
     int resume_print(const std::string& dev_id);
     int cancel_print(const std::string& dev_id);
+    bool start_printer_print(const std::string& filename) const;
 
     // File upload
     bool upload_gcode(const std::string& local_path, const std::string& filename,
                       const std::string& base_url, const std::string& api_key,
                       OnUpdateStatusFn update_fn, WasCancelledFn cancel_fn);
+    // After a finished print Moonraker keeps the last gcode reserved; overwriting
+    // that same name then fails until the file is released.
+    bool release_idle_print_file(const std::string& base_url, const std::string& api_key) const;
 
     // Connection thread management
     void perform_connection_async(const std::string& dev_id,
@@ -234,22 +255,40 @@ private:
     mutable std::recursive_mutex payload_mutex;
     nlohmann::json     status_cache;
 
-    std::atomic<int>       next_jsonrpc_id{1};
+    std::atomic<int>       next_jsonrpc_id{100};
     std::set<std::string>  available_objects;  // Track for feature detection
     std::atomic<bool>      has_storage{false}; // The gcodes root has free space
 
     std::atomic<bool>   ws_stop{false};
+    std::atomic<uint64_t> ws_generation{0};
     std::atomic<bool>   ws_reconnect_requested{false};  // Flag to trigger reconnection
+    std::atomic<bool>   ws_connected{false};
     std::atomic<uint64_t> ws_last_emit_ms{0};
     std::thread         ws_thread;
     std::mutex          ws_abort_mutex; // Guards ws_thread and ws_abort
     std::function<void()> ws_abort; // Interrupts whatever the stream thread is waiting on, from any thread
 
+    mutable std::mutex              ws_outbound_mutex;
+    std::vector<std::string>        ws_outbound;
+    struct PendingWsRpc {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        bool                    done{false};
+        bool                    ok{false};
+        nlohmann::json          result;
+        std::string             error;
+    };
+    mutable std::mutex                                      pending_ws_rpc_mutex;
+    std::map<int, std::shared_ptr<PendingWsRpc>>            pending_ws_rpcs;
+
     // Throttling configuration for WebSocket updates
     // Critical changes (state transitions) dispatch immediately; telemetry is throttled
-    static constexpr uint64_t STATUS_UPDATE_INTERVAL_MS = 1000;  // 1 update/sec for telemetry
+    static constexpr uint64_t STATUS_UPDATE_INTERVAL_MS = 75;  // ~13 updates/sec; Moonraker can emit many notify_status_update frames
     std::atomic<uint64_t> ws_last_dispatch_ms{0};
     std::string last_print_state;  // Track state for immediate dispatch on change
+    std::string m_last_metadata_filename;    // Last filename for which metadata was successfully fetched
+    std::string m_metadata_attempt_filename; // Filename currently being attempted (for retry tracking)
+    int         m_metadata_retry_count {0};  // Failed fetch attempts for the current filename
 
     // Connection thread management
     std::atomic<uint64_t>  connect_generation{0};

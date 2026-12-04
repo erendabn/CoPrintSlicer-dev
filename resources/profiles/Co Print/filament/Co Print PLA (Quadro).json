@@ -1,0 +1,50 @@
+{
+    "type": "filament",
+    "name": "Co Print PLA (Quadro)",
+    "inherits": "fdm_filament_pla",
+    "from": "system",
+    "setting_id": "CPQPLA0001",
+    "filament_id": "GFL99",
+    "instantiation": "true",
+    "filament_vendor": [
+        "Co Print"
+    ],
+    "filament_load_time": [
+        "9.75"
+    ],
+    "filament_unload_time": [
+        "9.75"
+    ],
+    "filament_flow_ratio": [
+        "0.935"
+    ],
+    "filament_max_volumetric_speed": [
+        "14"
+    ],
+    "full_fan_speed_layer": [
+        "2"
+    ],
+    "nozzle_temperature": [
+        "220"
+    ],
+    "nozzle_temperature_initial_layer": [
+        "220"
+    ],
+    "pressure_advance": [
+        "0.044"
+    ],
+    "slow_down_layer_time": [
+        "7"
+    ],
+    "slow_down_min_speed": [
+        "20"
+    ],
+    "compatible_printers": [
+        "Co Print Quadro 0.2 nozzle",
+        "Co Print Quadro 0.4 nozzle",
+        "Co Print Quadro 0.6 nozzle"
+    ],
+    "enable_pressure_advance": [
+        "0"
+    ]
+}

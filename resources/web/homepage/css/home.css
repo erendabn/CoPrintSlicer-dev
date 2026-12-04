@@ -55,6 +55,7 @@ body
 #LeftBoard
 {
 	display: none;  /* shown by cloud_providers_info from backend */
+	position: relative;
 	border-right: 1px solid var(--border-color);
 	width: 220px; /*Match sidebar width with Device / Project / Calibration tabs*/
 	min-width: 220px;
@@ -476,6 +477,14 @@ body
 
 .BtnItem .icon16 {
 	background-color: var(--fg-color-text);
+}
+
+.WikiBtn
+{
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 8px;
 }
 
 .LeftIcon

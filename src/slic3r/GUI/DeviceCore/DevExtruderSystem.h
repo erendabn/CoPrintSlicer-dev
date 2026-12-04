@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <cmath>
 #include "libslic3r/CommonDefs.hpp"
 
 #include <nlohmann/json.hpp>
@@ -10,7 +11,6 @@
 #include <wx/string.h>
 
 #include "DevDefs.h"
-#include <cmath>
 
 namespace Slic3r
 {
@@ -62,8 +62,12 @@ public:
     float          GetNozzleDiameter() const;
 
     // temperature
-    int  GetCurrentTemp() const { return m_cur_temp; }
-    int  GetTargetTemp() const { return m_target_temp; }
+    float GetCurrentTemp() const { return m_cur_temp; }
+    float GetTargetTemp() const { return m_target_temp; }
+    void  set_target_temp(float t) { m_target_temp = t; }
+
+    // cooling fan (0.0 – 1.0)
+    float GetFanSpeed() const { return m_fan_speed; }
 
     // filament
     bool             HasFilamentInExt() const { return m_ext_has_filament; }
@@ -95,8 +99,11 @@ private:
     int    m_target_nozzle_id = 0; // target nozzle id
 
     // temperature
-    int    m_cur_temp = 0;
-    int    m_target_temp = 0;
+    float  m_cur_temp = 0.0f;
+    float  m_target_temp = 0.0f;
+
+    // cooling fan speed (0.0 – 1.0); set by Moonraker per-tool fan data
+    float  m_fan_speed = -1.0f; // -1 = no per-tool data available
 
     // filament
     bool             m_ext_has_filament = false;
@@ -153,17 +160,17 @@ public:
     NozzleType     GetNozzleType(int extder_id)     const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetNozzleType() : NozzleType::ntUndefine; }
     NozzleFlowType GetNozzleFlowType(int extder_id) const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetNozzleFlowType() : NozzleFlowType::NONE_FLOWTYPE;; }
     float          GetNozzleDiameter(int extder_id) const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetNozzleDiameter() : 0.0; }
-    int            GetNozzleTempCurrent(int extder_id) const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetCurrentTemp() : 0; }
-    int            GetNozzleTempTarget(int extder_id) const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetTargetTemp() : 0; }
-    bool           NozzleDiameterMatchesOrUnknown(int extder_id, float target_diameter) const
-    {
-        float diameter = GetNozzleDiameter(extder_id);
-        if (diameter == 0.0f) {
-            return true;
-        } else {
-            return std::fabs(diameter - target_diameter) < 1e-3;
-        }
+    float          GetNozzleTempCurrent(int extder_id) const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetCurrentTemp() : 0.0f; }
+    float          GetNozzleTempTarget(int extder_id) const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetTargetTemp() : 0.0f; }
+    // Returns per-tool fan speed [0,1], or -1 if no per-tool data is available
+    float          GetNozzleFanSpeed(int extder_id) const { return GetExtderById(extder_id) ? GetExtderById(extder_id)->GetFanSpeed() : -1.0f; }
+    bool           NozzleDiameterMatchesOrUnknown(int extder_id, double diameter) const {
+        const float device_diameter = GetNozzleDiameter(extder_id);
+        return device_diameter <= 0.0f || diameter <= 0.0 || std::abs(double(device_diameter) - diameter) < 0.005;
     }
+
+    /** Until the next push_status, mirror the user's last nozzle target in the UI. */
+    void set_extder_target_temp(int extder_id, int temp);
 
     // get slot info which is connected to the extruder
     std::string GetCurrentAmsId() const;

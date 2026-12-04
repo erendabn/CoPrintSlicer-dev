@@ -746,6 +746,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             unsigned int layer_id{ 0 };
             float distance{ 0.0f }; // mm
             float acceleration{ 0.0f }; // mm/s^2
+            // Klipper ACCEL_TO_DECEL. 0 means "same as acceleration" (Marlin / disabled).
+            float deceleration{ 0.0f }; // mm/s^2
             float max_entry_speed{ 0.0f }; // mm/s
             float safe_feedrate{ 0.0f }; // mm/s
             float junction_deviation{ 0.0f };
@@ -761,9 +763,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             // Calculates this block's trapezoid
             void calculate_trapezoid();
 
+            float effective_deceleration() const { return (deceleration > 0.0f) ? deceleration : acceleration; }
+
             float time() const {
                 return trapezoid.acceleration_time(feedrate_profile.entry, acceleration) +
-                       trapezoid.cruise_time() + trapezoid.deceleration_time(distance, acceleration);
+                       trapezoid.cruise_time() + trapezoid.deceleration_time(distance, effective_deceleration());
             }
         };
 
@@ -832,6 +836,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             float travel_acceleration; // mm/s^2
             // hard limit for the travel acceleration, to which the firmware will clamp.
             float max_travel_acceleration; // mm/s^2
+            // Klipper SET_VELOCITY_LIMIT ACCEL_TO_DECEL. 0 = decelerate at acceleration.
+            float accel_to_decel; // mm/s^2
             float extrude_factor_override_percentage;
             bool klipper{ false };
             float minimum_cruise_ratio{ 0.5f };
@@ -1391,7 +1397,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         enum class EProducer
         {
             Unknown,
-            OrcaSlicer,
+            CoPrintSlicer,
             Slic3rPE,
             Slic3r,
             SuperSlicer,

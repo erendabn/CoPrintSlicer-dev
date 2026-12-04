@@ -28,6 +28,8 @@ class BBLNetworkPlugin;
 class NetworkAgent
 {
 public:
+    static bool use_legacy_network;
+
     // Static utility methods - delegate to BBLNetworkPlugin
     static std::string get_libpath_in_current_directory(std::string library_name);
     static std::string get_versioned_library_path(const std::string& version);
@@ -77,7 +79,13 @@ public:
     int set_country_code(std::string country_code);
     int start();
     int set_on_server_connected_fn(AppOnServerConnectedFn fn);
+    int set_on_server_connected_fn(OnServerConnectedFn fn);
+    int set_on_server_connected_fn(std::nullptr_t);
     int set_on_http_error_fn(AppOnHttpErrorFn fn);
+    int set_on_http_error_fn(OnHttpErrorFn fn);
+    int set_on_http_error_fn(std::nullptr_t);
+    int set_on_user_login_fn(OnUserLoginFn fn);
+    int set_extra_http_header(std::map<std::string, std::string> headers);
     int set_get_country_code_fn(GetCountryCodeFn fn);
     int connect_server();
     int refresh_connection(const std::string& provider = "");

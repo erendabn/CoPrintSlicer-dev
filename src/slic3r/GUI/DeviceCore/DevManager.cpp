@@ -8,10 +8,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <nlohmann/json.hpp>
-
 #include <exception>
-
-#include <libslic3r/AppConfig.hpp>
 #include <string>
 #include "slic3r/GUI/DeviceCore/DevConfigUtil.h"
 #include <utility>
@@ -30,10 +27,12 @@
 #include "slic3r/plugin/PluginManager.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
 
+#include "libslic3r/AppConfig.hpp"
 #include "libslic3r/Time.hpp"
 
 #include "IPrinterAgent.hpp"
-
+#include <cctype>
+#include <boost/algorithm/string.hpp>
 using namespace nlohmann;
 
 namespace {
@@ -78,6 +77,118 @@ namespace {
 
 namespace Slic3r
 {
+    namespace {
+        std::string normalize_lan_host(std::string value)
+        {
+            auto trim = [](std::string& s) {
+                while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+                    s.erase(s.begin());
+                while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+                    s.pop_back();
+            };
+
+            trim(value);
+            const auto scheme_pos = value.find("://");
+            if (scheme_pos != std::string::npos)
+                value = value.substr(scheme_pos + 3);
+            const auto slash_pos = value.find('/');
+            if (slash_pos != std::string::npos)
+                value = value.substr(0, slash_pos);
+            const auto question_pos = value.find('?');
+            if (question_pos != std::string::npos)
+                value = value.substr(0, question_pos);
+            const auto at_pos = value.find('@');
+            if (at_pos != std::string::npos)
+                value = value.substr(at_pos + 1);
+            if (std::count(value.begin(), value.end(), ':') == 1) {
+                const auto colon_pos = value.rfind(':');
+                if (colon_pos != std::string::npos)
+                    value = value.substr(0, colon_pos);
+            }
+            trim(value);
+            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return value;
+        }
+
+        bool is_forgotten_lan_machine(AppConfig* config, const std::string& dev_id, const std::string& dev_ip)
+        {
+            if (config == nullptr)
+                return false;
+            const std::string host_from_ip = normalize_lan_host(dev_ip);
+            const std::string host_from_id = normalize_lan_host(dev_id);
+            if (!host_from_ip.empty() && config->has("forgotten_lan_machines", host_from_ip))
+                return true;
+            if (!host_from_id.empty() && config->has("forgotten_lan_machines", host_from_id))
+                return true;
+            if (!dev_ip.empty() && config->has("forgotten_lan_machines", dev_ip))
+                return true;
+            if (!dev_id.empty() && config->has("forgotten_lan_machines", dev_id))
+                return true;
+            return false;
+        }
+
+        void mark_forgotten_lan_machine(AppConfig* config, const std::string& dev_id, const std::string& dev_ip)
+        {
+            if (config == nullptr)
+                return;
+            auto mark = [&](const std::string& key) {
+                if (!key.empty())
+                    config->set("forgotten_lan_machines", key, std::string("1"));
+            };
+            mark(dev_id);
+            mark(dev_ip);
+            mark(normalize_lan_host(dev_id));
+            mark(normalize_lan_host(dev_ip));
+        }
+
+        constexpr const char* kLastSelectedMachineKey = "coprint_last_selected_machine";
+
+        void persist_last_selected_machine(const std::string& dev_id)
+        {
+            AppConfig* config = GUI::wxGetApp().app_config;
+            if (config == nullptr)
+                return;
+            const std::string current = config->get(kLastSelectedMachineKey);
+            if (dev_id.empty()) {
+                if (!current.empty()) {
+                    config->erase("app", kLastSelectedMachineKey);
+                    config->save();
+                }
+                return;
+            }
+            if (current == dev_id)
+                return;
+            config->set(kLastSelectedMachineKey, dev_id);
+            config->save();
+        }
+
+        MachineObject* find_machine_by_saved_id(
+            const std::map<std::string, MachineObject*>& machines, const std::string& needle)
+        {
+            if (needle.empty())
+                return nullptr;
+            auto it = machines.find(needle);
+            if (it != machines.end() && it->second != nullptr)
+                return it->second;
+
+            const std::string needle_host = normalize_lan_host(needle);
+            for (const auto& entry : machines) {
+                MachineObject* machine = entry.second;
+                if (machine == nullptr)
+                    continue;
+                if (machine->get_dev_id() == needle || machine->get_dev_ip() == needle)
+                    return machine;
+                if (!needle_host.empty() &&
+                    (normalize_lan_host(machine->get_dev_id()) == needle_host ||
+                     normalize_lan_host(machine->get_dev_ip()) == needle_host))
+                    return machine;
+            }
+            return nullptr;
+        }
+    }
+
     DeviceManager::DeviceManager(NetworkAgent* agent, bool enable_refresher, AppConfig* app_config)
     {
         m_agent      = agent;
@@ -104,43 +215,90 @@ namespace Slic3r
         AppConfig* config = get_app_config();
         if (!config)
             return;
+
+        bool pruned_forgotten_machines = false;
         const auto local_machines = config->get_local_machines();
         for (auto& it : local_machines) {
             const auto& m = it.second;
-            if (localMachineList.count(m.dev_id))
+            if (it.first.empty() || (m.dev_id.empty() && m.dev_ip.empty())) {
+                config->erase_local_machine(it.first);
+                if (!m.dev_id.empty())
+                    config->erase_local_machine(m.dev_id);
+                pruned_forgotten_machines = true;
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " pruned invalid local machine entry"
+                    << ", key= '" << it.first << "', name= " << m.dev_name;
                 continue;
-            MachineObject* obj       = new MachineObject(this, m_agent, m.dev_name, m.dev_id, m.dev_ip);
+            }
+            if (is_forgotten_lan_machine(config, m.dev_id, m.dev_ip)) {
+                config->erase_local_machine(it.first);
+                config->erase_local_machine(m.dev_id);
+                pruned_forgotten_machines = true;
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " skipped saved forgotten LAN machine"
+                    << ", dev_id= " << m.dev_id << ", ip= " << m.dev_ip;
+                continue;
+            }
+            if (m.dev_ip.find("..") != std::string::npos || m.dev_id.find("..") != std::string::npos) {
+                config->erase_local_machine(it.first);
+                config->erase_local_machine(m.dev_id);
+                pruned_forgotten_machines = true;
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " pruned invalid LAN address"
+                    << ", dev_id= " << m.dev_id << ", ip= " << m.dev_ip;
+                continue;
+            }
+            const std::string store_id = !m.dev_id.empty() ? m.dev_id : m.dev_ip;
+            if (localMachineList.count(store_id))
+                continue;
+            MachineObject* obj       = new MachineObject(this, m_agent, m.dev_name, store_id, m.dev_ip);
             obj->printer_type        = m.printer_type;
             obj->printer_agent_id    = m.printer_agent_id;
             obj->dev_connection_type = "lan";
             obj->bind_state          = "free";
             obj->bind_sec_link       = "secure";
-            obj->m_is_online         = true;
+            obj->m_is_online         = false;
             obj->last_alive          = Slic3r::Utils::get_current_time_utc();
-            obj->set_access_code(get_access_code_with_legacy_fallback(config, m.dev_id, obj->printer_agent_id), false);
+            obj->set_access_code(get_access_code_with_legacy_fallback(config, store_id, obj->printer_agent_id), false);
             obj->set_ca_file(m.ca_file, false);
-            if (obj->has_access_right()) {
-                localMachineList.insert(std::make_pair(m.dev_id, obj));
+            // Moonraker printers are listable without a Bambu access code. Drop only a Bambu
+            // record that has none, which is the 2.5.3 behaviour.
+            const bool keep = obj->has_access_right() || obj->printer_agent_id != BBL_PRINTER_AGENT_ID;
+            if (keep) {
+                localMachineList.insert(std::make_pair(store_id, obj));
             } else {
-                config->erase_local_machine(m.dev_id);
+                config->erase_local_machine(store_id);
                 delete obj;
             }
         }
+        if (pruned_forgotten_machines)
+            config->save();
     }
 
     void DeviceManager::update_local_machine(const MachineObject& m, AppConfig* config)
     {
         if (config) {
             if (m.is_lan_mode_printer()) {
-                if (m.has_access_right()) {
+                if (m.get_dev_id().empty() && m.get_dev_ip().empty()) {
+                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " refused to save local machine with empty identity";
+                    return;
+                }
+                if (is_forgotten_lan_machine(config, m.get_dev_id(), m.get_dev_ip())) {
+                    config->erase_local_machine(m.get_dev_id());
+                    if (!m.get_dev_ip().empty())
+                        config->erase_local_machine(m.get_dev_ip());
+                    config->erase_local_machine("");
+                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " skipped forgotten LAN machine"
+                        << ", dev_id= " << m.get_dev_id() << ", ip= " << m.get_dev_ip();
+                    return;
+                }
+                if (m.has_access_right() || m.printer_agent_id != BBL_PRINTER_AGENT_ID) {
                     BBLocalMachine local_machine;
-                    local_machine.dev_id           = m.get_dev_id();
+                    local_machine.dev_id           = !m.get_dev_id().empty() ? m.get_dev_id() : m.get_dev_ip();
                     local_machine.dev_name         = m.get_dev_name();
                     local_machine.dev_ip           = m.get_dev_ip();
                     local_machine.printer_type     = m.printer_type;
                     local_machine.printer_agent_id = m.printer_agent_id;
                     local_machine.access_code      = m.get_access_code();
                     local_machine.ca_file          = m.get_ca_file();
+                    config->erase_local_machine("");
                     config->update_local_machine(local_machine);
                 }
             } else {
@@ -261,15 +419,11 @@ namespace Slic3r
     {
         keep_alive();
         MachineObject* obj = this->get_selected_machine();
-        if (!obj) {
-            BOOST_LOG_TRIVIAL(warning) << "DeviceManager::check_pushing selected machine not found";
-            return;
-        }
 
         std::chrono::system_clock::time_point start = std::chrono::system_clock::now();
         auto internal = std::chrono::duration_cast<std::chrono::milliseconds>(start - obj->last_update_time);
 
-        if (!obj->is_support_mqtt_alive)
+        if (obj && !obj->is_support_mqtt_alive)
         {
             if (internal.count() > TIMEOUT_FOR_STRAT && internal.count() < 1000 * 60 * 60 * 300)
             {
@@ -321,6 +475,23 @@ namespace Slic3r
                 connection_name = j["connection_name"].get<std::string>();
             }
 
+            AppConfig* config = get_app_config();
+            if (is_forgotten_lan_machine(config, dev_id, dev_ip)) {
+                auto local_it = localMachineList.find(dev_id);
+                if (local_it != localMachineList.end()) {
+                    if (local_it->second != nullptr)
+                        delete local_it->second;
+                    localMachineList.erase(local_it);
+                }
+                if (config != nullptr) {
+                    config->erase_local_machine(dev_id);
+                    config->save();
+                }
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " ignored forgotten LAN machine"
+                    << ", dev_id= " << dev_id << ", ip= " << dev_ip;
+                return;
+            }
+
             MachineObject* obj;
 
             /* update userMachineList info */
@@ -356,8 +527,29 @@ namespace Slic3r
 
             /* update localMachineList */
             it = localMachineList.find(dev_id);
-            AppConfig* config = get_app_config();
-
+            // Same LAN host under a different key creates a duplicate "Unknown" card
+            // (IP insert then SSDP announce with another id / empty fields).
+            if (it == localMachineList.end()) {
+                const std::string incoming_host = normalize_lan_host(!dev_ip.empty() ? dev_ip : dev_id);
+                if (!incoming_host.empty()) {
+                    for (auto existing = localMachineList.begin(); existing != localMachineList.end(); ++existing) {
+                        if (existing->second == nullptr)
+                            continue;
+                        const std::string existing_host = normalize_lan_host(
+                            !existing->second->get_dev_ip().empty() ? existing->second->get_dev_ip()
+                                                                     : existing->second->get_dev_id());
+                        if (existing_host == incoming_host ||
+                            normalize_lan_host(existing->first) == incoming_host) {
+                            it = existing;
+                            BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                                << " Reusing existing LAN machine for host=" << incoming_host
+                                << " existing_id=" << existing->first
+                                << " incoming_id=" << dev_id;
+                            break;
+                        }
+                    }
+                }
+            }
             if (it != localMachineList.end()) {
                 // update properties
                 /* ip changed */
@@ -426,17 +618,33 @@ namespace Slic3r
                     obj->bind_state = "free";
 
                 obj->last_alive = Slic3r::Utils::get_current_time_utc();
-                // Route through set_online_state() (rather than writing m_is_online directly) so the
-                // DeviceOnline lifecycle event fires consistently; same effective value/behavior
-                // here since the object was already online in the common case.
+                // Route through set_online_state() so the DeviceOnline lifecycle event fires.
                 obj->set_online_state(true);
-                obj->set_dev_name(dev_name);
-                /* if (!obj->dev_ip.empty()) {
-                Slic3r::GUI::wxGetApp().app_config->set_str("ip_address", obj->dev_id, obj->dev_ip);
-                Slic3r::GUI::wxGetApp().app_config->save();
-                }*/
+                if (!dev_ip.empty() && obj->get_dev_ip().empty())
+                    obj->set_dev_ip(dev_ip);
+                if (!dev_name.empty()) {
+                    const std::string current = obj->get_dev_name();
+                    const bool current_placeholder =
+                        current.empty() ||
+                        boost::iequals(current, "Unknown Printer") ||
+                        boost::iequals(current, "Moonraker Printer") ||
+                        boost::iequals(current, "Moonraker") ||
+                        boost::iequals(current, "CO-PRINT");
+                    const bool incoming_placeholder =
+                        boost::iequals(dev_name, "Unknown Printer") ||
+                        boost::iequals(dev_name, "Moonraker Printer") ||
+                        boost::iequals(dev_name, "Moonraker") ||
+                        boost::iequals(dev_name, "CO-PRINT");
+                    if (current_placeholder || !incoming_placeholder)
+                        obj->set_dev_name(dev_name);
+                }
             }
             else {
+                if (dev_ip.empty() && normalize_lan_host(dev_id).empty()) {
+                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__
+                        << " refused New Machine with empty identity, name=" << dev_name;
+                    return;
+                }
                 /* insert a new machine */
                 obj = new MachineObject(this, m_agent, dev_name, dev_id, dev_ip);
                 obj->printer_type = _parse_printer_type(printer_type_str);
@@ -486,11 +694,59 @@ namespace Slic3r
 
     MachineObject* DeviceManager::insert_local_device(const BBLocalMachine& machine,
         std::string connection_type, std::string bind_state,
-        std::string version, std::string access_code)
+        std::string version, std::string access_code, bool allow_forgotten)
     {
+        if (machine.dev_id.empty() && machine.dev_ip.empty()) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " refused empty machine identity";
+            return nullptr;
+        }
+
+        BBLocalMachine machine_to_add = machine;
+        if (machine_to_add.dev_id.empty())
+            machine_to_add.dev_id = machine_to_add.dev_ip;
+
+        if (AppConfig* config = GUI::wxGetApp().app_config) {
+            const std::string host = normalize_lan_host(!machine_to_add.dev_ip.empty() ? machine_to_add.dev_ip : machine_to_add.dev_id);
+            if (!host.empty() && is_forgotten_lan_machine(config, machine_to_add.dev_id, machine_to_add.dev_ip)) {
+                if (!allow_forgotten) {
+                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                        << " refused to re-insert forgotten machine: " << host;
+                    return nullptr;
+                }
+                // Explicit user re-add (IP Connect): clear forgotten markers for this host.
+                config->erase("forgotten_lan_machines", host);
+                config->erase("forgotten_lan_machines", machine_to_add.dev_id);
+                config->erase("forgotten_lan_machines", machine_to_add.dev_ip);
+                config->erase("forgotten_lan_machines", host + ":7125");
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                    << " cleared forgotten marker for explicit re-add: " << host;
+            }
+        }
+
         MachineObject* obj;
         bool           agent_changed = false;
-        auto           it            = localMachineList.find(machine.dev_id);
+        auto           it = localMachineList.find(machine_to_add.dev_id);
+        if (it == localMachineList.end()) {
+            const std::string incoming_host =
+                normalize_lan_host(!machine_to_add.dev_ip.empty() ? machine_to_add.dev_ip : machine_to_add.dev_id);
+            if (!incoming_host.empty()) {
+                for (auto existing = localMachineList.begin(); existing != localMachineList.end(); ++existing) {
+                    if (existing->second == nullptr)
+                        continue;
+                    const std::string existing_host = normalize_lan_host(
+                        !existing->second->get_dev_ip().empty() ? existing->second->get_dev_ip()
+                                                                 : existing->second->get_dev_id());
+                    if (existing_host == incoming_host || normalize_lan_host(existing->first) == incoming_host) {
+                        it = existing;
+                        BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                            << " reusing existing LAN machine for host=" << incoming_host
+                            << " existing_id=" << existing->first
+                            << " incoming_id=" << machine_to_add.dev_id;
+                        break;
+                    }
+                }
+            }
+        }
         if (it != localMachineList.end()) {
             obj = it->second;
             // insert_local_device is called by the active agent, so a reused entry must follow
@@ -498,14 +754,14 @@ namespace Slic3r
             agent_changed         = obj->printer_agent_id != get_current_printer_agent_id();
             obj->printer_agent_id = get_current_printer_agent_id();
         } else {
-            obj = new MachineObject(this, m_agent, machine.dev_name, machine.dev_id, machine.dev_ip);
+            obj = new MachineObject(this, m_agent, machine_to_add.dev_name, machine_to_add.dev_id, machine_to_add.dev_ip);
             obj->printer_agent_id = get_current_printer_agent_id();
-            localMachineList.insert(std::make_pair(machine.dev_id, obj));
+            localMachineList.insert(std::make_pair(machine_to_add.dev_id, obj));
         }
         // Only Bambu printers use the C11 fallback. Other agents may not report a model,
         // so leave their existing model unchanged when none is provided.
-        if (!machine.printer_type.empty())
-            obj->printer_type = _parse_printer_type(machine.printer_type);
+        if (!machine_to_add.printer_type.empty())
+            obj->printer_type = _parse_printer_type(machine_to_add.printer_type);
         else if (obj->printer_agent_id == BBL_PRINTER_AGENT_ID)
             obj->printer_type = _parse_printer_type("C11");
         obj->dev_connection_type = connection_type == "farm" ? "lan":connection_type;
@@ -516,7 +772,7 @@ namespace Slic3r
         obj->last_alive = Slic3r::Utils::get_current_time_utc();
         obj->set_access_code(access_code, false);
         if ((agent_changed || obj->get_ca_file().empty()) && get_app_config())
-            obj->set_ca_file(get_stored_ca_file(get_app_config(), machine.dev_id, obj->printer_agent_id), false);
+            obj->set_ca_file(get_stored_ca_file(get_app_config(), machine_to_add.dev_id, obj->printer_agent_id), false);
 
         update_local_machine(*obj, get_app_config());
 
@@ -607,6 +863,46 @@ namespace Slic3r
         return nullptr;
     }
 
+    MachineObject* DeviceManager::find_lan_machine_for_agent_messages(const std::string& dev_id)
+    {
+        if (MachineObject* direct = get_my_machine(dev_id))
+            return direct;
+
+        auto strip_numeric_port = [](const std::string& s) -> std::string {
+            const auto colon = s.rfind(':');
+            if (colon == std::string::npos || colon == 0)
+                return s;
+            bool all_digits = true;
+            for (size_t i = colon + 1; i < s.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            return all_digits ? s.substr(0, colon) : s;
+        };
+
+        const std::string dev_host = strip_numeric_port(dev_id);
+
+        for (const auto& kv : localMachineList) {
+            MachineObject* o = kv.second;
+            if (!o || !o->is_lan_mode_printer())
+                continue;
+            if (kv.first == dev_id || o->get_dev_id() == dev_id || o->get_dev_ip() == dev_id)
+                return o;
+            if (strip_numeric_port(kv.first) == dev_host || strip_numeric_port(o->get_dev_id()) == dev_host ||
+                strip_numeric_port(o->get_dev_ip()) == dev_host)
+                return o;
+        }
+        MachineObject* sel = get_selected_machine();
+        if (sel && sel->is_lan_mode_printer()) {
+            if (sel->get_dev_id() == dev_id || sel->get_dev_ip() == dev_id || strip_numeric_port(sel->get_dev_id()) == dev_host ||
+                strip_numeric_port(sel->get_dev_ip()) == dev_host)
+                return sel;
+        }
+        return nullptr;
+    }
+
     void DeviceManager::clean_user_info(bool keep_local_selection)
     {
         BOOST_LOG_TRIVIAL(trace) << "DeviceManager::clean_user_info";
@@ -630,9 +926,7 @@ namespace Slic3r
         m_restore_last_machine = false;
 
         if (!keep_selected_machine) {
-            // The printer signing out deselects is not reconnected at the next start either. Its
-            // connection type can't tell which that is: a Bambu account printer LAN discovery never
-            // saw has none.
+            // The printer signing out deselects is not reconnected at the next start either.
             if (!selected_machine.empty())
                 record_user_last_machine("");
             selected_machine = "";
@@ -718,16 +1012,21 @@ namespace Slic3r
 
                     return true;
                 }
-                // same dev_id, lan => disconnect and reconnect
+                // same dev_id, lan => reconnect only when the link is actually down.
+                // Re-selecting an already-online LAN printer used to disconnect+reconnect
+                // every time (and MonitorPanel queues a second set_selected_machine), which
+                // stuck the sidebar on "Connecting..." and froze the UI.
                 else
                 {
+                    if (it->second->is_online() && it->second->is_connected()) {
+                        BOOST_LOG_TRIVIAL(info) << "set_selected_machine: same lan machine already connected, dev_id ="
+                                                << dev_id << ", skip reconnect";
+                        it->second->reset_update_time();
+                        return true;
+                    }
                     // Orca: unless a Bambu printer's connect is still in flight. Tearing that down
-                    // mid-flight is what the 02.08 network plugin does not survive, and re-picking the
-                    // printer a restore just reconnected is the quickest way there. Only Bambu: the
-                    // Moonraker agents report no failed connect, so their flag would never clear and
-                    // re-picking the printer would no longer retry it. The Bambu plugin gives up on a
-                    // connect it can't make after about 24 s; one still unanswered after 60 s stops
-                    // counting, so a plugin version that drops the result can't block retries for good.
+                    // mid-flight is what the 02.08 network plugin does not survive. Only Bambu: the
+                    // Moonraker agents report no failed connect, so their flag would never clear.
                     if (it->second->printer_agent_id == BBL_PRINTER_AGENT_ID && it->second->get_lan_mode_connection_state() &&
                         std::chrono::steady_clock::now() - m_lan_connect_started < std::chrono::seconds(60)) {
                         BOOST_LOG_TRIVIAL(info) << "set_selected_machine: same lan machine, dev_id =" << dev_id
@@ -738,7 +1037,6 @@ namespace Slic3r
                     BOOST_LOG_TRIVIAL(info) << "set_selected_machine: same lan machine, dev_id =" << dev_id
                         << ", disconnect and reconnect";
 
-                    // lan mode printer reconnect printer
                     if (m_agent)
                     {
                         m_agent->disconnect_printer();
@@ -779,12 +1077,14 @@ namespace Slic3r
             }
         }
 
-        if (selected_machine != dev_id) {
+        const bool selection_changed = selected_machine != dev_id;
+        if (selection_changed) {
             OnSelectedMachineChanged(selected_machine, dev_id);
         }
 
         selected_machine = dev_id;
         record_user_last_machine(selected_machine);
+        persist_last_selected_machine(selected_machine);
         BOOST_LOG_TRIVIAL(trace) << "Orca diagnostic: DeviceManager selection complete selected_machine="
                                 << selected_machine;
         return true;
@@ -794,7 +1094,7 @@ namespace Slic3r
     {
         if (selected_machine.empty()) return nullptr;
 
-        MachineObject* obj = get_user_machine(selected_machine, GUI::wxGetApp().get_printer_cloud_provider());
+        MachineObject* obj = get_user_machine(selected_machine);
         if (obj)
             return obj;
 
@@ -802,8 +1102,7 @@ namespace Slic3r
         auto it = localMachineList.find(selected_machine);
         if (it != localMachineList.end())
         {
-            if (it->second->has_access_right())
-                return it->second;
+            return it->second;
         }
         return nullptr;
     }
@@ -904,7 +1203,10 @@ namespace Slic3r
             if (!it->second || (!agent_id.empty() && it->second->printer_agent_id != agent_id))
                 continue;
 
-            if (it->second->has_access_right() && it->second->is_avaliable() && it->second->is_lan_mode_printer())
+            // Empty bind_state counts as free so LAN agents can deliver push_status.
+            const bool lan_listable = it->second->is_lan_mode_printer() &&
+                (it->second->bind_state.empty() || it->second->is_avaliable());
+            if (it->second->has_access_right() && lan_listable)
             {
                 // remove redundant in userMachineList
                 if (result.find(it->first) == result.end())
@@ -1032,7 +1334,7 @@ namespace Slic3r
                         obj->printer_agent_id = agent_id;
                         if (m_agent)
                         {
-                            obj->set_bind_status(m_agent->get_user_name(provider));
+                            obj->set_bind_status(m_agent->get_user_name());
                         }
 
                         if (obj->get_dev_ip().empty())
@@ -1158,6 +1460,7 @@ namespace Slic3r
         // included, so it can't bring back a printer the user has left.
         if (agent_id == BBL_PRINTER_AGENT_ID && config->has(LEGACY_LAST_SELECTED_MACHINE_KEY))
             config->erase("app", LEGACY_LAST_SELECTED_MACHINE_KEY);
+        persist_last_selected_machine(dev_id);
     }
 
     std::string DeviceManager::get_user_last_machine() const
@@ -1174,6 +1477,9 @@ namespace Slic3r
                 if (!legacy_machine.empty())
                     return legacy_machine;
             }
+            const std::string coprint_machine = config->get(kLastSelectedMachineKey);
+            if (!coprint_machine.empty())
+                return coprint_machine;
         }
 
         return m_agent ? m_agent->get_user_selected_machine() : "";
@@ -1188,8 +1494,14 @@ namespace Slic3r
             return;
 
         const std::string last_machine = get_user_last_machine();
-        if (!last_machine.empty() && get_my_machine_list(get_current_printer_agent_id()).count(last_machine) != 0)
+        auto machines = get_my_machine_list(get_current_printer_agent_id());
+        if (!last_machine.empty() && machines.count(last_machine) != 0) {
             set_selected_machine(last_machine);
+            return;
+        }
+        // CoPrint saves host:port forms that do not match the map key.
+        if (MachineObject* found = find_machine_by_saved_id(machines, last_machine))
+            set_selected_machine(found->get_dev_id());
     }
 
     void DeviceManager::restore_last_machine()
@@ -1274,36 +1586,20 @@ namespace Slic3r
         }
 
         // do some refresh
-        const auto cloud_provider = Slic3r::GUI::wxGetApp().get_printer_cloud_provider();
-        if (Slic3r::GUI::wxGetApp().is_user_login(cloud_provider))
+        if (Slic3r::GUI::wxGetApp().is_user_login())
         {
-            try {
-                m_manager->check_pushing();
-            } catch (const std::exception& e) {
-                BOOST_LOG_TRIVIAL(error) << "DeviceManagerRefresher::on_timer check_pushing exception="
-                                         << e.what();
-            } catch (...) {
-                BOOST_LOG_TRIVIAL(error) << "DeviceManagerRefresher::on_timer check_pushing unknown exception";
+            m_manager->check_pushing();
+            try
+            {
+                agent->refresh_connection();
             }
-
-            try {
-                agent->refresh_connection(cloud_provider);
-            } catch (const std::exception& e) {
-                BOOST_LOG_TRIVIAL(error) << "DeviceManagerRefresher::on_timer refresh_connection exception="
-                                         << e.what();
-            } catch (...) {
-                BOOST_LOG_TRIVIAL(error) << "DeviceManagerRefresher::on_timer refresh_connection unknown exception";
+            catch (...)
+            {
+                ;
             }
         }
 
         // certificate
-        try {
-            agent->install_device_cert(obj->get_dev_id(), obj->is_lan_mode_printer());
-        } catch (const std::exception& e) {
-            BOOST_LOG_TRIVIAL(error) << "DeviceManagerRefresher::on_timer install_device_cert exception="
-                                     << e.what();
-        } catch (...) {
-            BOOST_LOG_TRIVIAL(error) << "DeviceManagerRefresher::on_timer install_device_cert unknown exception";
-        }
+        agent->install_device_cert(obj->get_dev_id(), obj->is_lan_mode_printer());
     }
 }

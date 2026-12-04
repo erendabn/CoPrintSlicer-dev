@@ -10,7 +10,10 @@
 #import <Cocoa/Cocoa.h>
 #import <Foundation/Foundation.h>
 #import <AppKit/NSScreen.h>
-#import <WebKit/WebKit.h>
+// Umbrella WebKit.h pulls Network.framework. CommandLineTools SDKs newer than
+// Xcode 26 declare APIs with API_AVAILABLE(anyappleos(...)), which Xcode 26's
+// availability.h cannot parse ("expected ','") and fails this .mm.
+#import <WebKit/WKWebView.h>
 
 #include <objc/runtime.h>
 
@@ -30,6 +33,12 @@ bool mac_dark_mode()
     NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
     return style && [style isEqualToString:@"Dark"];
 
+}
+
+void mac_force_light_appearance()
+{
+    if (@available(macOS 10.14, *))
+        NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 }
 
 double mac_max_scaling_factor()
@@ -97,9 +106,48 @@ void WKWebView_evaluateJavaScript(void * web, wxString const & script, void (*ca
     
 void WKWebView_setTransparentBackground(void * web)
 {
+    if (!web)
+        return;
     WKWebView * webView = (WKWebView*)web;
     [webView layer].backgroundColor = [NSColor clearColor].CGColor;
     [webView registerForDraggedTypes: @[NSFilenamesPboardType]];
+}
+
+bool WKWebView_loadFileURL(void * web, wxString const & url)
+{
+    WKWebView * webView = (WKWebView *) web;
+    if (!webView || url.empty())
+        return false;
+    // wxURI::BuildURI can turn file:///Volumes/... into a URL NSURL will not load.
+    // Rebuild it from the filesystem path. loadRequest leaves the view blank on this macOS.
+    NSURL * parsed = [NSURL URLWithString:wxCFStringRef(url).AsNSString()];
+    NSString * path = parsed.path;
+    if (path.length == 0 && parsed.host.length > 0)
+        path = [@"/" stringByAppendingString:parsed.host];
+    if (path.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:path])
+        return false;
+    NSURL * fileURL = [NSURL fileURLWithPath:path isDirectory:NO];
+    if (parsed.query.length > 0) {
+        NSURLComponents * parts = [NSURLComponents componentsWithURL:fileURL resolvingAgainstBaseURL:NO];
+        parts.percentEncodedQuery = parsed.query;
+        if (parts.URL != nil)
+            fileURL = parts.URL;
+    }
+    // index.html sits under Resources/web/... and reads ../include, so grant the web root.
+    NSURL * access = [fileURL URLByDeletingLastPathComponent];
+    while (access != nil) {
+        NSString * name = access.lastPathComponent;
+        if ([name isEqualToString:@"web"] || [name isEqualToString:@"Resources"])
+            break;
+        NSURL * parent = [access URLByDeletingLastPathComponent];
+        if (parent == nil || [parent.path isEqualToString:access.path])
+            break;
+        access = parent;
+    }
+    if (access == nil)
+        return false;
+    [webView loadFileURL:fileURL allowingReadAccessToURL:access];
+    return true;
 }
 
 // Force a WKWebView to re-lay-out and repaint. Needed for chrome-less popups: the window is
