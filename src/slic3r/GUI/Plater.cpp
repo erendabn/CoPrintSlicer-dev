@@ -76,6 +76,8 @@
 #include "slic3r/GUI/ParamsPanel.hpp"
 #include "slic3r/GUI/SceneRaycaster.hpp"
 #include "slic3r/GUI/PrinterWebView.hpp"
+#include "slic3r/GUI/QuadroModeBar.hpp"
+#include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/ReleaseNote.hpp"
 #include "slic3r/GUI/Jobs/Worker.hpp"
 #include "slic3r/GUI/UnsavedChangesDialog.hpp"
@@ -7531,6 +7533,7 @@ struct Plater::priv
     UVEditorCanvas* uv_editor_canvas { nullptr };
     bool first_enter_assemble{ true };
     std::unique_ptr<NotificationManager> notification_manager;
+    QuadroModeBar* quadro_mode_bar{nullptr};
 
     ProjectDirtyStateManager dirty_state;
 
@@ -7871,6 +7874,9 @@ struct Plater::priv
     void on_export_began(wxCommandEvent&);
     void on_export_finished(wxCommandEvent&);
     void on_slicing_began();
+    void on_quadro_mode(QuadroProductionMode mode);
+    void on_quadro_count(int count);
+    std::string refresh_quadro_farm();
 
     void clear_warnings();
     void add_warning(const Slic3r::PrintStateBase::Warning &warning, size_t oid);
@@ -8240,12 +8246,20 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
             uv_editor_canvas->run_command(UVEditorCanvas::Command::PaneClosed);
     });
 
-    auto* panel_sizer = new wxBoxSizer(wxHORIZONTAL);
-    panel_sizer->Add(view3D, 1, wxEXPAND | wxALL, 0);
-    panel_sizer->Add(preview, 1, wxEXPAND | wxALL, 0);
-    panel_sizer->Add(assemble_view, 1, wxEXPAND | wxALL, 0);
+    quadro_mode_bar = new QuadroModeBar(panel_3d);
+    quadro_mode_bar->Hide();
+    quadro_mode_bar->set_mode_handler([this](QuadroProductionMode mode) { this->on_quadro_mode(mode); });
+    quadro_mode_bar->set_count_handler([this](int count) { this->on_quadro_count(count); });
+    auto* view_sizer = new wxBoxSizer(wxHORIZONTAL);
+    view_sizer->Add(view3D, 1, wxEXPAND | wxALL, 0);
+    view_sizer->Add(preview, 1, wxEXPAND | wxALL, 0);
+    view_sizer->Add(assemble_view, 1, wxEXPAND | wxALL, 0);
+    auto* panel_sizer = new wxBoxSizer(wxVERTICAL);
+    panel_sizer->Add(quadro_mode_bar, 0, wxEXPAND);
+    panel_sizer->Add(view_sizer, 1, wxEXPAND);
     panel_3d->SetSizer(panel_sizer);
     m_aui_mgr.AddPane(panel_3d, wxAuiPaneInfo().Name("main").CenterPane().PaneBorder(false));
+    refresh_quadro_farm();
 
     q->Bind(wxEVT_AUI_PANE_CLOSE, [this](wxAuiManagerEvent& evt) {
         const wxAuiPaneInfo* pane = evt.GetPane();
@@ -11879,6 +11893,10 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
 
         if (err.string.empty())
             err.string = imex_placement_error(partplate_list.get_curr_plate());
+        if (err.string.empty())
+            err.string = refresh_quadro_farm();
+        else
+            refresh_quadro_farm();
 
         if (err.string.empty()) {
             this->partplate_list.get_curr_plate()->update_apply_result_invalid(false);
@@ -11890,7 +11908,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
                 return_state |= UPDATE_BACKGROUND_PROCESS_RESTART;
 
             process_validation_warnings(warnings);
-            if (printer_technology == ptFFF) {
+            if (printer_technology == ptFFF && partplate_list.get_curr_plate()->get_quadro_mode() != "farm") {
                 view3D->get_canvas3d()->reset_sequential_print_clearance();
                 view3D->get_canvas3d()->set_as_dirty();
                 view3D->get_canvas3d()->request_extra_frame();
@@ -11904,7 +11922,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             //also update the warnings
             process_validation_warnings(warnings);
             return_state |= UPDATE_BACKGROUND_PROCESS_INVALID;
-            if (printer_technology == ptFFF) {
+            if (printer_technology == ptFFF && partplate_list.get_curr_plate()->get_quadro_mode() != "farm") {
                 const Print* print = background_process.fff_print();
                 //Polygons polygons;
                 //if (print->config().print_sequence == PrintSequence::ByObject)
@@ -13551,6 +13569,178 @@ void Plater::priv::on_slicing_update(SlicingStatusEvent &evt)
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format("exit.");
 }
 
+namespace {
+
+bool printer_is_quadro()
+{
+    const auto bundle = wxGetApp().preset_bundle;
+    if (!bundle)
+        return false;
+    return bundle->printers.get_edited_preset().config.opt_string("printer_model").find("Quadro") != std::string::npos;
+}
+
+int quadro_plate_instances(PartPlate* plate, int& object_count, bool& painted)
+{
+    object_count = 0;
+    painted = false;
+    int instances = 0;
+    if (!plate || wxGetApp().plater() == nullptr)
+        return 0;
+    const Model& model = wxGetApp().plater()->model();
+    for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+        int on_plate = 0;
+        for (size_t ii = 0; ii < model.objects[oi]->instances.size(); ++ii) {
+            if (plate->contain_instance((int)oi, (int)ii))
+                ++on_plate;
+        }
+        if (on_plate == 0)
+            continue;
+        ++object_count;
+        instances += on_plate;
+        for (const ModelVolume* volume : model.objects[oi]->volumes) {
+            if (volume->is_model_part() && !volume->mmu_segmentation_facets.empty())
+                painted = true;
+        }
+    }
+    return instances;
+}
+
+} // namespace
+
+namespace {
+
+bool farm_profile_current()
+{
+    const QuadroFarmJob job = quadro_farm_get_job();
+    if (!job.profile.ok)
+        return false;
+    Slic3r::DeviceManager* devices = wxGetApp().getDeviceManager();
+    Slic3r::MachineObject* machine = devices ? devices->get_selected_machine() : nullptr;
+    if (machine == nullptr || machine->get_dev_id().empty())
+        return true;
+    return job.profile.machine_id == machine->get_dev_id();
+}
+
+void ensure_farm_profile(wxWindow* parent)
+{
+    if (farm_profile_current())
+        return;
+    QuadroMachineProfile profile;
+    wxString status;
+    quadro_pull_machine_profile(parent, profile, status);
+    QuadroFarmJob job = quadro_farm_get_job();
+    job.profile = std::move(profile);
+    job.warning = into_u8(status);
+    quadro_farm_set_job(job);
+}
+
+} // namespace
+
+void Plater::priv::on_quadro_mode(QuadroProductionMode mode)
+{
+    PartPlate* plate = partplate_list.get_curr_plate();
+    if (!plate)
+        return;
+    take_snapshot("quadro production mode");
+    plate->set_quadro_mode(quadro_mode_to_string(mode));
+    if (mode == QuadroProductionMode::Farm)
+        ensure_farm_profile(q);
+    update();
+}
+
+void Plater::priv::on_quadro_count(int count)
+{
+    PartPlate* plate = partplate_list.get_curr_plate();
+    if (!plate)
+        return;
+    take_snapshot("quadro farm count");
+    plate->set_quadro_farm_count(count);
+    update();
+}
+
+std::string Plater::priv::refresh_quadro_farm()
+{
+    const bool quadro = printer_is_quadro();
+    if (quadro_mode_bar)
+        quadro_mode_bar->Show(quadro);
+    if (!quadro) {
+        if (view3D && printer_technology == ptFFF)
+            view3D->get_canvas3d()->reset_sequential_print_clearance();
+        if (quadro_mode_bar && quadro_mode_bar->GetParent())
+            quadro_mode_bar->GetParent()->Layout();
+        return {};
+    }
+    PartPlate* plate = partplate_list.get_curr_plate();
+    const QuadroProductionMode mode = quadro_mode_from_string(plate ? plate->get_quadro_mode() : "normal");
+    QuadroFarmJob job = quadro_farm_get_job();
+    job.mode = mode;
+    job.block_reason.clear();
+    job.plan = {};
+    if (mode == QuadroProductionMode::Farm) {
+        if (!job.profile.ok) {
+            Slic3r::DeviceManager* devices = wxGetApp().getDeviceManager();
+            Slic3r::MachineObject* machine = devices ? devices->get_selected_machine() : nullptr;
+            if (machine)
+                quadro_farm_cache_load(machine->get_dev_id(), job.profile);
+        }
+        int object_count = 0;
+        bool painted = false;
+        const int instances = plate ? quadro_plate_instances(plate, object_count, painted) : 0;
+        if (object_count > 0) {
+            const BoundingBoxf3 bounds = plate->get_objects_bounding_box();
+            const Vec3d origin = plate->get_origin();
+            job.footprint.min_x = bounds.min.x() - origin.x();
+            job.footprint.min_y = bounds.min.y() - origin.y();
+            job.footprint.max_x = bounds.max.x() - origin.x();
+            job.footprint.max_y = bounds.max.y() - origin.y();
+        } else {
+            job.footprint = {};
+        }
+        std::vector<QuadroFarmError> errors = quadro_farm_input_errors(object_count, instances, painted);
+        if (errors.empty() && object_count == 1)
+            job.plan = quadro_plan_farm(job.profile, job.footprint, plate->get_quadro_farm_count());
+        else
+            job.plan.errors = errors;
+        if (!job.plan.errors.empty())
+            job.block_reason = into_u8(quadro_farm_error_label(job.plan.errors.front().code, job.plan.errors.front().message));
+        else if (!job.profile.ok)
+            job.block_reason = into_u8(quadro_farm_error_label(
+                job.profile.errors.empty() ? "PROFILE_OFFLINE" : job.profile.errors.front().code,
+                job.profile.errors.empty() ? std::string() : job.profile.errors.front().message));
+        if (job.profile.from_cache && job.warning.empty())
+            job.warning = into_u8(_L("Using the last printer calibration from")) + " " + job.profile.fetched_at;
+    } else if (!quadro_mode_ready(mode)) {
+        job.block_reason = into_u8(quadro_farm_error_label("MODE_NOT_READY", {}));
+    }
+    quadro_farm_set_job(job);
+    if (quadro_mode_bar) {
+        const wxString status = !job.block_reason.empty() ? from_u8(job.block_reason) : from_u8(job.warning);
+        quadro_mode_bar->sync(mode, job.plan.count > 0 ? job.plan.count : std::max(4, plate ? plate->get_quadro_farm_count() : 4), status, true);
+    }
+    if (view3D && printer_technology == ptFFF) {
+        if (mode == QuadroProductionMode::Farm && !job.plan.slots.empty()) {
+            Polygons ghosts;
+            const Vec3d origin = plate->get_origin();
+            for (const QuadroFarmSlot& slot : job.plan.slots) {
+                Polygon poly;
+                poly.points.emplace_back(Point::new_scale(slot.x0 + origin.x(), slot.y0 + origin.y()));
+                poly.points.emplace_back(Point::new_scale(slot.x1 + origin.x(), slot.y0 + origin.y()));
+                poly.points.emplace_back(Point::new_scale(slot.x1 + origin.x(), slot.y1 + origin.y()));
+                poly.points.emplace_back(Point::new_scale(slot.x0 + origin.x(), slot.y1 + origin.y()));
+                ghosts.emplace_back(std::move(poly));
+            }
+            view3D->get_canvas3d()->set_sequential_print_clearance_visible(true);
+            view3D->get_canvas3d()->set_sequential_print_clearance_render_fill(true);
+            view3D->get_canvas3d()->set_sequential_print_clearance_polygons(ghosts, {});
+            view3D->get_canvas3d()->set_as_dirty();
+        } else if (mode == QuadroProductionMode::Farm) {
+            view3D->get_canvas3d()->reset_sequential_print_clearance();
+            view3D->get_canvas3d()->set_as_dirty();
+        }
+    }
+    return job.block_reason;
+}
+
 void Plater::priv::on_slicing_completed(wxCommandEvent & evt)
 {
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": event_type %1%, string %2%") % evt.GetEventType() % evt.GetString();
@@ -14071,6 +14261,8 @@ void Plater::priv::on_action_slice_plate(SimpleEvent&)
 {
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice plate event\n" ;
+        if (partplate_list.get_curr_plate()->get_quadro_mode() == "farm")
+            ensure_farm_profile(q);
         // IMEX parallel mode warnings (current plate only)
         if (wxGetApp().app_config->get("imex_pre_slice_warnings") != "false") {
             PartPlate* plate = partplate_list.get_curr_plate();
@@ -14112,6 +14304,12 @@ void Plater::priv::on_action_slice_all(SimpleEvent&)
 {
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice project event\n" ;
+        for (int i = 0; i < partplate_list.get_plate_count(); ++i) {
+            if (partplate_list.get_plate(i)->get_quadro_mode() != "farm")
+                continue;
+            ensure_farm_profile(q);
+            break;
+        }
         // IMEX parallel mode warnings (all plates)
         if (wxGetApp().app_config->get("imex_pre_slice_warnings") != "false") {
             wxString combined_msg;
@@ -23293,6 +23491,10 @@ void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
         // trap for any future consumer that reads it on its own.
         if (err.string.empty()) {
             err.string = imex_placement_error(p->partplate_list.get_curr_plate());
+            if (err.string.empty())
+                err.string = p->refresh_quadro_farm();
+            else
+                p->refresh_quadro_farm();
             if (!err.string.empty())
                 model_fits = false;
         }
@@ -23304,9 +23506,11 @@ void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
             p->notification_manager->bbl_close_3mf_warn_notification();
 
             p->process_validation_warnings(warnings);
-            p->view3D->get_canvas3d()->reset_sequential_print_clearance();
-            p->view3D->get_canvas3d()->set_as_dirty();
-            p->view3D->get_canvas3d()->request_extra_frame();
+            if (p->partplate_list.get_curr_plate()->get_quadro_mode() != "farm") {
+                p->view3D->get_canvas3d()->reset_sequential_print_clearance();
+                p->view3D->get_canvas3d()->set_as_dirty();
+                p->view3D->get_canvas3d()->request_extra_frame();
+            }
         }
         else {
             // The print is not valid.
@@ -23316,9 +23520,11 @@ void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
             p->process_validation_warnings(warnings);
             //model_fits = false;
             validate_error = true;
-            p->view3D->get_canvas3d()->set_sequential_print_clearance_visible(true);
-            p->view3D->get_canvas3d()->set_sequential_print_clearance_render_fill(true);
-            p->view3D->get_canvas3d()->set_sequential_print_clearance_polygons(polygons, height_polygons);
+            if (p->partplate_list.get_curr_plate()->get_quadro_mode() != "farm") {
+                p->view3D->get_canvas3d()->set_sequential_print_clearance_visible(true);
+                p->view3D->get_canvas3d()->set_sequential_print_clearance_render_fill(true);
+                p->view3D->get_canvas3d()->set_sequential_print_clearance_polygons(polygons, height_polygons);
+            }
         }
 
         std::string clashed_text = get_object_clashed_text();

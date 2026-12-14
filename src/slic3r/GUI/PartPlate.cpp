@@ -497,6 +497,40 @@ void PartPlate::set_imex_mode(const std::string& mode)
     m_imex_ghost_cache_key = "\x01";  // force ghost rebuild
 }
 
+std::string PartPlate::get_quadro_mode() const
+{
+    if (m_config.has("quadro_production_mode")) {
+        auto* opt = m_config.option<ConfigOptionString>("quadro_production_mode");
+        if (opt && !opt->value.empty())
+            return opt->value;
+    }
+    return "normal";
+}
+
+void PartPlate::set_quadro_mode(const std::string& mode)
+{
+    // Keep the key when returning to Normal. Erasing it leaves the previous Farm
+    // value on the print, because apply skips options the plate no longer has.
+    m_config.set_key_value("quadro_production_mode", new ConfigOptionString(mode.empty() ? "normal" : mode));
+    update_slice_result_valid_state(false);
+}
+
+int PartPlate::get_quadro_farm_count() const
+{
+    if (m_config.has("quadro_farm_count")) {
+        auto* opt = m_config.option<ConfigOptionInt>("quadro_farm_count");
+        if (opt)
+            return opt->value;
+    }
+    return 0;
+}
+
+void PartPlate::set_quadro_farm_count(int count)
+{
+    m_config.set_key_value("quadro_farm_count", new ConfigOptionInt(std::max(0, count)));
+    update_slice_result_valid_state(false);
+}
+
 void PartPlate::reset_imex_mode()
 {
     m_config.erase("imex_parallel_mode");

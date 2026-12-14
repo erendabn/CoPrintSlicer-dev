@@ -31,6 +31,7 @@
 #include "libslic3r.h"
 #include "I18N.hpp"
 #include "IMEXHelpers.hpp"
+#include "QuadroFarm.hpp"
 #include "GCode.hpp"
 #include <cstdio>
 #include "Exception.hpp"
@@ -99,6 +100,7 @@
 #include <boost/log/trivial.hpp>
 #include <boost/beast/core/detail/base64.hpp>
 
+#include <boost/nowide/fstream.hpp>
 #include <boost/nowide/iostream.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/nowide/cstdlib.hpp>
@@ -2866,6 +2868,179 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
     processor.set_mass_locator(std::move(locate), std::move(object_masses));
 }
 
+static bool farm_line_value(const std::string& line, char key, double& value)
+{
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] != key && line[i] != char(key + 32))
+            continue;
+        if (i > 0 && line[i - 1] != ' ' && line[i - 1] != '\t')
+            continue;
+        value = std::atof(line.c_str() + i + 1);
+        return true;
+    }
+    return false;
+}
+
+// Preview follows the Farm file: foundation layers are one head at a time, then COPY
+// layers advance all four heads together. COPY motion in the file is T0 only; the other
+// heads are the same path shifted to their slots, which is what the printer does.
+static void quadro_preview_from_farm_file(const std::string& path, const QuadroFarmPlan& plan, const QuadroMachineProfile& profile,
+                                          const Vec3d& plate_origin, const GCodeProcessorResult& source, GCodeProcessorResult& result)
+{
+    boost::nowide::ifstream in(path);
+    if (!in)
+        return;
+
+    float width = 0.4f;
+    float height = 0.2f;
+    ExtrusionRole role = erExternalPerimeter;
+    for (const GCodeProcessorResult::MoveVertex& move : source.moves) {
+        if (move.type == EMoveType::Extrude && move.width > 0.f) {
+            width = move.width;
+            height = move.height > 0.f ? move.height : height;
+            role = move.extrusion_role;
+            break;
+        }
+    }
+
+    auto slot_by_index = [&](int index) -> const QuadroFarmSlot* {
+        for (const QuadroFarmSlot& slot : plan.slots) {
+            if (slot.index == index)
+                return &slot;
+        }
+        return nullptr;
+    };
+
+    std::vector<GCodeProcessorResult::MoveVertex> preview;
+    double x = 0, y = 0, z = 0;
+    bool copy_mode = false;
+    int part_slot = -1;
+    int purge_tool = -1;
+    int part_layer = 0;
+    bool part_copy = false;
+    std::vector<Vec3d> part_points;
+    std::vector<char> part_extrude;
+    std::vector<unsigned int> part_lines;
+
+    // The nozzle is drawn at the coordinates written in the file, plus the plate origin
+    // the normal preview uses. gcode_id is the file line, so the G-code window and the
+    // nozzle stay on the same command.
+    auto on_plate = [&](const Vec3d& commanded) {
+        return Vec3d(commanded.x() + plate_origin.x(), commanded.y() + plate_origin.y(), commanded.z());
+    };
+
+    auto push_move = [&](const Vec3d& point, bool extrude, unsigned int id, int layer) {
+        GCodeProcessorResult::MoveVertex move;
+        move.gcode_id = id;
+        move.type = extrude ? EMoveType::Extrude : EMoveType::Travel;
+        move.extrusion_role = extrude ? role : erNone;
+        move.extruder_id = 0;
+        move.position = point.cast<float>();
+        move.width = extrude ? width : 0.f;
+        move.height = extrude ? height : 0.f;
+        move.mm3_per_mm = extrude ? 0.05f : 0.f;
+        move.layer_id = (unsigned int)std::max(layer, 0);
+        move.print_z = float(point.z());
+        preview.push_back(move);
+    };
+
+    auto flush_part = [&]() {
+        if (part_points.empty())
+            return;
+        if (!part_copy) {
+            for (size_t i = 0; i < part_points.size(); ++i)
+                push_move(on_plate(part_points[i]), i > 0 && part_extrude[i] != 0, part_lines[i], part_layer);
+        } else {
+            const QuadroFarmSlot* base = slot_by_index(part_slot);
+            // Foundation writes sync * tool + tool offset into the command. COPY writes only
+            // the T0 command; the other heads are that command plus the same shift.
+            auto head_point = [&](size_t i, int tool) {
+                Vec3d point = part_points[i];
+                if (tool > 0 && base != nullptr) {
+                    const QuadroFarmSlot* slot = slot_by_index(part_slot + tool);
+                    if (slot != nullptr) {
+                        point.x() += slot->x0 - base->x0 + profile.offsets[tool].x;
+                        point.y() += slot->y0 - base->y0;
+                    }
+                }
+                return on_plate(point);
+            };
+            for (size_t i = 0; i < part_points.size(); ++i) {
+                const unsigned int line_no = part_lines[i];
+                // Each head's segment starts at its own previous point. T0 is last, so the
+                // nozzle marker lands on the coordinates written in this G-code line.
+                for (int tool : {1, 2, 3, 0}) {
+                    if (i == 0)
+                        push_move(head_point(0, tool), false, line_no, part_layer);
+                    else {
+                        push_move(head_point(i - 1, tool), false, line_no, part_layer);
+                        push_move(head_point(i, tool), part_extrude[i] != 0, line_no, part_layer);
+                    }
+                }
+            }
+        }
+        part_points.clear();
+        part_extrude.clear();
+        part_lines.clear();
+        part_slot = -1;
+    };
+
+    std::string line;
+    unsigned int line_id = 0;
+    while (std::getline(in, line)) {
+        ++line_id;
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.rfind("; ===== COPY MODE", 0) == 0) {
+            flush_part();
+            copy_mode = true;
+            continue;
+        }
+        if (line.rfind("; FARM_PART ", 0) == 0) {
+            flush_part();
+            purge_tool = -1;
+            part_copy = copy_mode || line.find("tools=0,1,2,3") != std::string::npos;
+            const size_t layer_at = line.find("layer=");
+            const size_t slot_at = line.find("slot=");
+            part_layer = layer_at == std::string::npos ? 0 : std::atoi(line.c_str() + layer_at + 6) - 1;
+            part_slot = slot_at == std::string::npos ? -1 : std::atoi(line.c_str() + slot_at + 5);
+            continue;
+        }
+        if (line.rfind("; FARM_PURGE", 0) == 0) {
+            flush_part();
+            const size_t tool_at = line.find("tool=");
+            purge_tool = tool_at == std::string::npos ? 0 : std::atoi(line.c_str() + tool_at + 5);
+            continue;
+        }
+        if (!line.empty() && line[0] == ';')
+            continue;
+        if (line.rfind("G0", 0) != 0 && line.rfind("G1", 0) != 0)
+            continue;
+
+        double next = 0;
+        if (farm_line_value(line, 'X', next))
+            x = next;
+        if (farm_line_value(line, 'Y', next))
+            y = next;
+        if (farm_line_value(line, 'Z', next))
+            z = next;
+        double e = 0;
+        const bool extrude = farm_line_value(line, 'E', e) && e != 0;
+        const Vec3d point(x, y, z);
+        if (part_slot >= 0) {
+            part_points.push_back(point);
+            part_extrude.push_back(extrude ? 1 : 0);
+            part_lines.push_back(line_id);
+        } else if (purge_tool >= 0) {
+            push_move(on_plate(point), extrude, line_id, 0);
+        }
+    }
+    flush_part();
+
+    if (preview.size() >= 2)
+        result.moves.swap(preview);
+}
+
 void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
 {
     PROFILE_CLEAR();
@@ -3118,6 +3293,38 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
     }
     else {
         BOOST_LOG_TRIVIAL(info) << boost::format("rename_file from %1% to %2% successfully")% path_tmp % path;
+    }
+
+    // Farm rewrite runs after the processor has finished the single-tool file.
+    // The preview is then rebuilt from that Farm file, in the order the heads print.
+    {
+        const QuadroFarmJob farm_job = quadro_farm_get_job();
+        const bool farm_slice = print->config().quadro_production_mode.value == "farm" || farm_job.mode == QuadroProductionMode::Farm;
+        if (farm_slice) {
+            std::string farm_error;
+            if (!quadro_rewrite_farm_file(path, "farm", print->config().quadro_farm_count.value, farm_error)) {
+                boost::nowide::remove(path);
+                throw Slic3r::RuntimeError(farm_error.empty() ? std::string("Farm Mode could not write the G-code.") : farm_error);
+            }
+            if (result != nullptr) {
+                result->lines_ends.clear();
+                boost::nowide::ifstream farm_in(path, std::ios::binary);
+                std::string farm_text((std::istreambuf_iterator<char>(farm_in)), std::istreambuf_iterator<char>());
+                for (size_t i = 0; i < farm_text.size(); ++i) {
+                    if (farm_text[i] == '\n')
+                        result->lines_ends.push_back(i + 1);
+                }
+                if (result->lines_ends.empty() || result->lines_ends.back() != farm_text.size())
+                    result->lines_ends.push_back(farm_text.size());
+
+                QuadroFarmPlan plan = farm_job.plan;
+                const int requested = print->config().quadro_farm_count.value;
+                if (requested > 0 && requested != plan.count)
+                    plan = quadro_plan_farm(farm_job.profile, farm_job.footprint, requested);
+                if (plan.ok())
+                    quadro_preview_from_farm_file(path, plan, farm_job.profile, print->get_plate_origin(), *result, *result);
+            }
+        }
     }
 
     BOOST_LOG_TRIVIAL(info) << "Exporting G-code finished" << log_memory_info();

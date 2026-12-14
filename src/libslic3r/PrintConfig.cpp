@@ -7147,6 +7147,20 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString("primary"));
 
+    def = this->add("quadro_production_mode", coString);
+    def->label = L("Quadro production mode");
+    def->tooltip = L("Production mode for a Co Print Quadro plate: normal, farm, dual_color, copy or mirror.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionString("normal"));
+
+    def = this->add("quadro_farm_count", coInt);
+    def->label = L("Farm copy count");
+    def->tooltip = L("Number of Farm Mode copies. Zero chooses the largest multiple of 4 that fits on the bed.");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 80;
+    def->set_default_value(new ConfigOptionInt(0));
+
     def = this->add("imex_head_filament_map", coString);
     def->label = L("IDEX/IQEX head filament map");
     def->tooltip = L("Per-plate override mapping physical heads to filament slots "

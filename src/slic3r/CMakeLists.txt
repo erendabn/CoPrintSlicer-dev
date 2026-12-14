@@ -297,6 +297,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/IMEXFilamentPickerPopover.hpp
     GUI/IMEXModesCtrl.cpp
     GUI/IMEXModesCtrl.hpp
+    GUI/QuadroModeBar.cpp
+    GUI/QuadroModeBar.hpp
     GUI/IdleScheduler.cpp
     GUI/IdleScheduler.hpp
     GUI/ImageGrid.cpp

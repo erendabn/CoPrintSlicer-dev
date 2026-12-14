@@ -380,6 +380,8 @@ static constexpr const char* OTHER_LAYERS_PRINT_SEQUENCE_NUMS_ATTR = "other_laye
 static constexpr const char* SPIRAL_VASE_MODE = "spiral_mode";
 static constexpr const char* SKIRT_START_ANGLE_ATTR = "skirt_start_angle";
 static constexpr const char* IMEX_PARALLEL_MODE_ATTR = "imex_parallel_mode";
+static constexpr const char* QUADRO_PRODUCTION_MODE_ATTR = "quadro_production_mode";
+static constexpr const char* QUADRO_FARM_COUNT_ATTR = "quadro_farm_count";
 // The same attribute before the feature was renamed IMEX. Plate metadata is matched by exact
 // string and written with set_key_value, so it never passes through handle_legacy: without this
 // a project saved in that window loads every plate back on the Primary mode, silently.
@@ -4676,6 +4678,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             else if (key == IMEX_PARALLEL_MODE_ATTR || key == IXEX_PARALLEL_MODE_ATTR_LEGACY) {
                 m_curr_plater->config.set_key_value("imex_parallel_mode", new ConfigOptionString(value));
             }
+            else if (key == QUADRO_PRODUCTION_MODE_ATTR) {
+                m_curr_plater->config.set_key_value("quadro_production_mode", new ConfigOptionString(value));
+            }
+            else if (key == QUADRO_FARM_COUNT_ATTR) {
+                m_curr_plater->config.set_key_value("quadro_farm_count", new ConfigOptionInt(std::atoi(value.c_str())));
+            }
             else if (key == IMEX_HEAD_FILAMENT_MAP_ATTR) {
                 m_curr_plater->config.set_key_value("imex_head_filament_map", new ConfigOptionString(value));
             }
@@ -8510,6 +8518,12 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                     auto* imex_mode_opt = plate_data->config.option<ConfigOptionString>("imex_parallel_mode");
                     if (imex_mode_opt && !imex_mode_opt->value.empty() && imex_mode_opt->value != kImexPrimaryMode)
                         stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << IMEX_PARALLEL_MODE_ATTR << "\" " << VALUE_ATTR << "=\"" << xml_escape_double_quotes_attribute_value(imex_mode_opt->value) << "\"/>\n";
+                    auto* quadro_mode_opt = plate_data->config.option<ConfigOptionString>("quadro_production_mode");
+                    if (quadro_mode_opt && !quadro_mode_opt->value.empty() && quadro_mode_opt->value != "normal")
+                        stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << QUADRO_PRODUCTION_MODE_ATTR << "\" " << VALUE_ATTR << "=\"" << xml_escape_double_quotes_attribute_value(quadro_mode_opt->value) << "\"/>\n";
+                    auto* quadro_count_opt = plate_data->config.option<ConfigOptionInt>("quadro_farm_count");
+                    if (quadro_count_opt && quadro_count_opt->value > 0)
+                        stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << QUADRO_FARM_COUNT_ATTR << "\" " << VALUE_ATTR << "=\"" << quadro_count_opt->value << "\"/>\n";
                 }
                 {
                     auto* imex_hfm_opt = plate_data->config.option<ConfigOptionString>("imex_head_filament_map");

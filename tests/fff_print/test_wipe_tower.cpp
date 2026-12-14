@@ -290,6 +290,16 @@ TEST_CASE("The wipe tower's toolchange planner flush follows the gcode flavor", 
         CHECK(m400_only_where_needed(tower, true));
         CHECK(unsynced_interface_cooldowns(tower) > 0);
     }
+    SECTION("klipper, Co Print Quadro without ramming") {
+        // Quadro changes tool in place. With no ram queued, the unload sync would hold a hot nozzle on the part.
+        DynamicPrintConfig config = wipe_tower_toolchange_config("klipper");
+        config.set_deserialize_strict({ { "wipe_tower_type", "type2" },
+                                        { "printer_model", "Co Print Quadro" },
+                                        { "change_filament_gcode", toolchange_mark } });
+        const std::string tower = sliced_wipe_tower(config);
+        CHECK_THAT(tower, Catch::Matchers::ContainsSubstring("; TOOLCHANGE_MARK"));
+        CHECK_THAT(tower, !Catch::Matchers::ContainsSubstring("M400"));
+    }
 }
 
 TEST_CASE("The wipe tower sets Klipper's acceleration and accel_to_decel on one line", "[WipeTower]")

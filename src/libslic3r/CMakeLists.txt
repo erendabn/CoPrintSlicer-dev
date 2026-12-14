@@ -342,6 +342,8 @@ set(lisbslic3r_sources
     IMEXHelpers.hpp
     IMEXZones.cpp
     IMEXZones.hpp
+    QuadroFarm.cpp
+    QuadroFarm.hpp
     InstanceLock.cpp
     InstanceLock.hpp
     Int128.hpp

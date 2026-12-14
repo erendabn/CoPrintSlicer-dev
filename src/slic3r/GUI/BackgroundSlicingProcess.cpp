@@ -291,7 +291,8 @@ void BackgroundSlicingProcess::process_fff()
         // Orca: BBL printers post-process the g-code in place here, in the file the G-code viewer maps, so
         // the preview re-reads its moves and line offsets from the edited file. The rest of m_gcode_result,
         // including nozzle_group_result (consumed by the H2C print-dispatch nozzle mapping), is kept.
-        if (m_fff_print->is_BBL_printer()) {
+        const bool farm_mode = m_fff_print->config().quadro_production_mode.value == "farm";
+        if (m_fff_print->is_BBL_printer() && !farm_mode) {
             try {
                 if (run_post_process_scripts(m_temp_output_path, false, "File", m_temp_output_path, m_fff_print->full_print_config()))
                     m_fff_print->reload_gcode_moves(m_gcode_result);
@@ -753,6 +754,18 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model& model, const Dyn
     // TODO: add partplate config
     DynamicPrintConfig new_config = config;
     new_config.apply(*m_current_plate->config());
+    const std::string quadro_mode = new_config.has("quadro_production_mode") ? new_config.opt_string("quadro_production_mode") : std::string();
+    if (!quadro_mode.empty() && quadro_mode != "normal") {
+        // These modes do not emit EXCLUDE_OBJECT. The process preset stays as the user left it.
+        new_config.set_key_value("exclude_object", new ConfigOptionBool(false));
+    }
+    if (quadro_mode == "farm") {
+        // Farm Mode consumes one single-tool, relative-E, arc-free slice. The preset itself is left alone.
+        new_config.set_key_value("enable_arc_fitting", new ConfigOptionEnum<ArcFittingMode>(ArcFittingMode::Disabled));
+        new_config.set_key_value("use_relative_e_distances", new ConfigOptionBool(true));
+        new_config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
+        new_config.set_key_value("timelapse_type", new ConfigOptionEnum<TimelapseType>(tlTraditional));
+    }
     Print::ApplyStatus invalidated = m_print->apply(model, new_config);
 
     // Orca: prevent resetting under gcode viewer mode

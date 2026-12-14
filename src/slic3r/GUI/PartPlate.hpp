@@ -377,6 +377,10 @@ public:
     void set_spiral_vase_mode(bool spiral_mode, bool as_global);
 
     std::string get_imex_mode() const;
+    std::string get_quadro_mode() const;
+    void set_quadro_mode(const std::string& mode);
+    int  get_quadro_farm_count() const;
+    void set_quadro_farm_count(int count);
     // The mode that actually governs this plate: its own override if it has one,
     // otherwise the process preset's imex_parallel_mode. Zone computation, slicing
     // and validation all resolve it this way, so anything that warns about a mode,

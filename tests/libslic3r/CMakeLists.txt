@@ -54,6 +54,7 @@ add_executable(${_TEST_NAME}_tests
     test_lightning.cpp
     test_imex_arrange.cpp
     test_imex_helpers.cpp
+    test_quadro_farm.cpp
     test_imex_zones.cpp
     test_multimaterial_segmentation.cpp
     test_placeholder_parser.cpp

@@ -2181,6 +2181,9 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionPoint,               bed_mesh_probe_distance))
     ((ConfigOptionFloat,               adaptive_bed_mesh_margin))
 
+    // Co Print Quadro production mode. Stored on the plate; "normal" leaves slicing unchanged.
+    ((ConfigOptionString,              quadro_production_mode))
+    ((ConfigOptionInt,                 quadro_farm_count))
 
 )
 
