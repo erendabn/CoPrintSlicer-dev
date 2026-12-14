@@ -1723,9 +1723,11 @@ void WipeTower2::toolchange_Unload(
             cleaning_box.ld.y() + m_depth_traversed + wipe_start_offset_after_ram(0.f, is_first_layer()) + m_perimeter_width));
     }
 
-    // Sync even on Klipper: [change_filament_gcode] and Tn must not run while the unload is still queued.
-    writer.resume_preview()
-          .append(flush_planner_queue_command(m_gcode_flavor));
+    // Wait out a queued ram: Klipper runs [change_filament_gcode] and Tn when parsed.
+    // Quadro with no ram queued would only hold a hot nozzle on the part.
+    writer.resume_preview();
+    if (do_ramming || !m_is_quadro)
+        writer.append(flush_planner_queue_command(m_gcode_flavor));
 }
 
 // Change the tool, set a speed override for soluble and flex materials.

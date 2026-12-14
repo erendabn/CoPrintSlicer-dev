@@ -9036,6 +9036,12 @@ void PrinterWebView::handle_dashboard_command(const DeviceDashboard::DeviceComma
         if (obj == nullptr || !obj->is_online())
             return;
         const int percent = static_cast<int>(std::round(command.value));
+        // Same path as nozzle temperature: Moonraker printer.gcode.script.
+        if (send_klipper_gcode_script("M220 S" + std::to_string(percent))) {
+            obj->printing_speed_mag = percent;
+            refresh_dashboard_panels(obj);
+            break;
+        }
         DevPrintingSpeedLevel level = SPEED_LEVEL_NORMAL;
         if (percent <= 50)
             level = SPEED_LEVEL_SILENCE;

@@ -6,7 +6,7 @@
 	"inherits": "0.08mm High Quality @CP Quadro 0.2",
 	"from": "system",
 	"setting_id": "CoPrintQuadro02HQ010",
-	"instantiation": "false",
+	"instantiation": "true",
 	"skirt_loops": "0",
 	"layer_height": "0.1",
 	"support_bottom_z_distance": "0.1",

@@ -6,7 +6,7 @@
 	"inherits": "fdm_process_coprint_common",
 	"from": "system",
 	"setting_id": "CoPrintQuadroHQ01604",
-	"instantiation": "false",
+	"instantiation": "true",
 	"skirt_loops": "0",
 	"bottom_shell_layers": "4",
 	"bottom_color_penetration_layers": "4",

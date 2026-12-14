@@ -6,7 +6,7 @@
 	"inherits": "0.08mm High Quality @CP Quadro 0.2",
 	"from": "system",
 	"setting_id": "CoPrintQuadro02Optimal008",
-	"instantiation": "false",
+	"instantiation": "true",
 	"skirt_loops": "0",
 	"default_acceleration": [
 		"7000"
