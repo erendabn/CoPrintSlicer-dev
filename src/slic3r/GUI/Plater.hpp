@@ -115,6 +115,8 @@ class SyncNozzleAndAmsDialog;
 class FinishSyncAmsDialog;
 
 class Plater;
+class QuadroPrinterBox;
+class QuadroFarmBox;
 enum class ActionButtonType : int;
 
 // Sentinel filament id meaning "use the slot the sidebar context menu was opened on"
@@ -274,6 +276,9 @@ public:
     void                    pop_sync_nozzle_and_ams_dialog();
     void                    pop_finsish_sync_ams_dialog();
     void                    update_mode();
+    QuadroPrinterBox*       quadro_printer_box();
+    QuadroFarmBox*          quadro_farm_box();
+    void                    relayout_quadro_panels();
     bool                    is_collapsed();
     void                    collapse(bool collapse);
     void                    update_searcher();

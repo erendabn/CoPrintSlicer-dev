@@ -357,7 +357,7 @@ function build_slicer() {
                     -DDEP_BUILD_DIR="$DEPS_BUILD_DIR" \
                     -DCMAKE_PREFIX_PATH="$DEPS/usr/local" \
                     ${ORCA_UPDATER_SIG_KEY:+-DORCA_UPDATER_SIG_KEY="$ORCA_UPDATER_SIG_KEY"} \
-                    ${BUILD_TESTS:+-DBUILD_TESTS=ON} \
+                    -DBUILD_TESTS="$([ "1." == "$BUILD_TESTS". ] && echo ON || echo OFF)" \
                     -DCMAKE_BUILD_TYPE="$BUILD_CONFIG" \
                     -DCMAKE_OSX_ARCHITECTURES="${_ARCH}" \
                     -DCMAKE_OSX_DEPLOYMENT_TARGET="${OSX_DEPLOYMENT_TARGET}" \

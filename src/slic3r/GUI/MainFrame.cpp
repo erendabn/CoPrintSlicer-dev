@@ -52,6 +52,8 @@
 #include "slic3r/GUI/UnsavedChangesDialog.hpp"
 #include "slic3r/GUI/Widgets/SideButton.hpp"
 #include "DeviceDashboard/MoonrakerDeviceController.hpp"
+#include "../../libslic3r/QuadroCalibCache.hpp"
+#include "QuadroModeBar.hpp"
 
 #include <wx/panel.h>
 #include <wx/settings.h>
@@ -2266,6 +2268,9 @@ bool MainFrame::can_export_gcode() const
     if (!current_plate->is_slice_result_ready_for_print())
         return false;
 
+    if (current_plate->get_quadro_mode() == "farm" && quadro_calib_slice_is_estimated())
+        return false;
+
     return true;
 }
 
@@ -2282,7 +2287,12 @@ bool MainFrame::can_export_all_gcode() const
 
     // TODO:: add other filters
     PartPlateList& part_plate_list = m_plater->get_partplate_list();
-    return part_plate_list.is_all_slice_results_ready_for_print();
+    if (!part_plate_list.is_all_slice_results_ready_for_print())
+        return false;
+    PartPlate* current_plate = part_plate_list.get_curr_plate();
+    if (current_plate && current_plate->get_quadro_mode() == "farm" && quadro_calib_slice_is_estimated())
+        return false;
+    return true;
 }
 
 bool MainFrame::can_print_3mf() const
@@ -2919,6 +2929,9 @@ bool MainFrame::get_enable_print_status()
         enable = enable && !is_all_plates;
     }
 
+    if (enable && current_plate && current_plate->get_quadro_mode() == "farm" && quadro_calib_slice_is_estimated())
+        enable = false;
+
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": m_print_select %1%, enable= %2% ")%m_print_select %enable;
 
     return enable;
@@ -3013,7 +3026,34 @@ void MainFrame::update_slice_print_status(SlicePrintEventType event, bool can_sl
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" m_slice_select %1%: can_slice= %2%, can_print %3%, enable_slice %4%, enable_print %5% ")%m_slice_select % can_slice %can_print %enable_slice %enable_print;
     m_print_btn->Enable(enable_print);
+    PartPlate* tip_plate = m_plater ? m_plater->get_partplate_list().get_curr_plate() : nullptr;
+    const bool farm_plate = tip_plate && tip_plate->get_quadro_mode() == "farm";
+    if (farm_plate && quadro_calib_slice_is_estimated())
+        m_print_btn->SetToolTip(_L("Estimated slice. Download the calibration from the selected printer to print."));
+    else if (!enable_print && farm_plate && quadro_farm_export_needs_reslice())
+        m_print_btn->SetToolTip(_L("The printer calibration changed after this G-code was sliced. Slice the plate again before export."));
+    else if (!enable_print && tip_plate && !tip_plate->is_slice_result_ready_for_print())
+        m_print_btn->SetToolTip(_L("Slice the plate before export or print."));
+    else if (!enable_print)
+        m_print_btn->SetToolTip(_L("This action is not available for the current plate."));
+    else
+        m_print_btn->UnsetToolTip();
     m_slice_btn->Enable(enable_slice);
+    if (!enable_slice && tip_plate) {
+        const QuadroFarmJob job = quadro_farm_get_job();
+        if (!job.block_reason.empty())
+            m_slice_btn->SetToolTip(from_u8(job.block_reason));
+        else if (m_plater->is_background_process_slicing())
+            m_slice_btn->SetToolTip(_L("Slicing is already running."));
+        else if (tip_plate->is_slice_result_valid())
+            m_slice_btn->SetToolTip(_L("This plate is already sliced."));
+        else if (!tip_plate->can_slice())
+            m_slice_btn->SetToolTip(_L("This plate cannot be sliced."));
+        else
+            m_slice_btn->SetToolTip(_L("Slice is not available right now."));
+    } else {
+        m_slice_btn->UnsetToolTip();
+    }
     m_slice_enable = enable_slice;
     m_print_enable = enable_print;
 

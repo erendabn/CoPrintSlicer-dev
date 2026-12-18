@@ -344,6 +344,9 @@ set(lisbslic3r_sources
     IMEXZones.hpp
     QuadroFarm.cpp
     QuadroFarm.hpp
+    QuadroCalibCache.cpp
+    QuadroCalibCache.hpp
+    QuadroFarmEngine.cpp
     InstanceLock.cpp
     InstanceLock.hpp
     Int128.hpp
@@ -615,6 +618,18 @@ add_library(libslic3r STATIC ${lisbslic3r_sources}
     "${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h"
     ${OpenVDBUtils_SOURCES})
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${lisbslic3r_sources})
+
+# Studio evaluates each IEEE operation separately. Default multiply-add
+# contraction into FMA can change a commanded coordinate by 1 ulp and flip a
+# 4-decimal G-code digit, so these two files must match the Studio reference
+# byte for byte. The sources also keep #pragma STDC FP_CONTRACT OFF.
+if (MSVC)
+    set_source_files_properties(QuadroFarm.cpp QuadroFarmEngine.cpp
+        PROPERTIES COMPILE_OPTIONS "/fp:precise")
+elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    set_source_files_properties(QuadroFarm.cpp QuadroFarmEngine.cpp
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif ()
 
 if (SLIC3R_STATIC)
     set(CGAL_Boost_USE_STATIC_LIBS ON CACHE BOOL "" FORCE)

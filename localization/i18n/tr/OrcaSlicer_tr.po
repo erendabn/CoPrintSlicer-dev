@@ -38908,3 +38908,220 @@ msgid ""
 msgstr ""
 "Eğilmeyi önleyin\n"
 "ABS gibi bükülmeye yatkın malzemelere baskı yaparken, ısıtma yatağı sıcaklığının uygun şekilde arttırılmasının bükülme olasılığını azaltabileceğini biliyor muydunuz?"
+
+# AI Translated
+msgid "IQEX"
+msgstr "IQEX"
+
+# AI Translated
+msgid "Farm"
+msgstr "Farm"
+
+# AI Translated
+msgid "Dual Color"
+msgstr "Dual Color"
+
+# AI Translated
+msgctxt "IQEX mode"
+msgid "Copy"
+msgstr "Copy"
+
+# AI Translated
+msgctxt "IQEX mode"
+msgid "Mirror"
+msgstr "Mirror"
+
+# AI Translated
+msgid "Copies the same model onto the bed with four heads. Multiple models become one unit."
+msgstr "Aynı modeli dört kafayla tablaya çoğaltır. Birden çok model tek birim olur."
+
+# AI Translated
+msgid "Two-color Copy or Mirror print with two head pairs."
+msgstr "İki kafa çiftiyle iki renkli Copy veya Mirror baskısı."
+
+# AI Translated
+msgid "Copy of the same part with head pairs (T0-T1, T1-T2, T2-T3)."
+msgstr "Kafa çiftleriyle (T0-T1, T1-T2, T2-T3) aynı parçanın kopyası."
+
+# AI Translated
+msgid "Mirrored copy of the part with the same head pairs."
+msgstr "Aynı kafa çiftleriyle parçanın aynalanmış kopyası."
+
+# AI Translated
+msgid "Connected printer"
+msgstr "Bağlı yazıcı"
+
+# AI Translated
+msgid "To add a new printer: Device tab"
+msgstr "Yeni yazıcı eklemek için: Device sekmesi"
+
+# AI Translated
+msgid "Current"
+msgstr "Güncel"
+
+# AI Translated
+msgid "Checking"
+msgstr "Kontrol ediliyor"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Downloading %1%%%"
+msgstr "İndiriliyor %1%%%"
+
+# AI Translated
+msgid "Unreachable"
+msgstr "Ulaşılamadı"
+
+# AI Translated
+msgid "No calibration"
+msgstr "Kalibrasyon yok"
+
+# AI Translated
+msgid "Try again"
+msgstr "Tekrar dene"
+
+# AI Translated
+msgid "Refresh calibration"
+msgstr "Kalibrasyonu yenile"
+
+# AI Translated
+msgid "Try downloading the calibration again"
+msgstr "Kalibrasyonu yeniden indirmeyi dene"
+
+# AI Translated
+msgid "Download the calibration from the selected printer"
+msgstr "Seçili yazıcıdan kalibrasyonu indir"
+
+# AI Translated
+msgid "Maximum"
+msgstr "En fazla"
+
+# AI Translated
+msgid "Estimated: no calibration"
+msgstr "Tahmini: kalibrasyon yok"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "%1% copies · %2% pieces"
+msgstr "%1% kopya · %2% parça"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Farm unit: %1% models · %2% columns · %3% x %4% mm"
+msgstr "Farm birimi: %1% model · %2% sütun · %3% x %4% mm"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "On the plate: %1% copies · %2% pieces"
+msgstr "Tablada: %1% kopya · %2% parça"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Foundation: %1% layers · head difference %2% mm"
+msgstr "Foundation: %1% katman · kafa farkı %2% mm"
+
+# AI Translated
+msgid "Estimated slice. Download the calibration from the selected printer to print."
+msgstr "Tahmini dilimleme. Basmak için seçili yazıcıdan kalibrasyonu indirin."
+
+# AI Translated
+msgid "Slice the plate before export or print."
+msgstr "Dışa aktarmadan veya yazdırmadan önce tablayı dilimleyin."
+
+# AI Translated
+msgid "This action is not available for the current plate."
+msgstr "Bu işlem geçerli tabla için kullanılamıyor."
+
+# AI Translated
+msgid "Slicing is already running."
+msgstr "Dilimleme zaten çalışıyor."
+
+# AI Translated
+msgid "This plate is already sliced."
+msgstr "Bu tabla zaten dilimlenmiş."
+
+# AI Translated
+msgid "This plate cannot be sliced."
+msgstr "Bu tabla dilimlenemez."
+
+# AI Translated
+msgid "Slice is not available right now."
+msgstr "Dilimleme şu anda kullanılamıyor."
+
+# AI Translated
+msgid "IQEX mode"
+msgstr "IQEX modu"
+
+# AI Translated
+msgid "All four modes use the connected printer's calibration"
+msgstr "Dört modun tümü bağlı yazıcının kalibrasyonunu kullanır"
+
+# AI Translated
+msgid "CONNECTED PRINTER"
+msgstr "BAĞLI YAZICI"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Calibration: %1%"
+msgstr "Kalibrasyon: %1%"
+
+# AI Translated
+msgid "no change on printer"
+msgstr "yazıcıda değişiklik yok"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Copies reduced to %1%: the unit no longer fits"
+msgstr "Kopya sayısı %1% olarak düşürüldü: birim artık sığmıyor"
+
+# AI Translated
+msgid "Add a model to the plate."
+msgstr "Tablaya bir model ekleyin."
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "%1% model"
+msgid_plural "%1% models"
+msgstr[0] "%1% model"
+msgstr[1] "%1% model"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "%1% column"
+msgid_plural "%1% columns"
+msgstr[0] "%1% sütun"
+msgstr[1] "%1% sütun"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Farm unit: %1% · %2% · %3% x %4% mm"
+msgstr "Farm birimi: %1% · %2% · %3% x %4% mm"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "%1% copy"
+msgid_plural "%1% copies"
+msgstr[0] "%1% kopya"
+msgstr[1] "%1% kopya"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "%1% piece"
+msgid_plural "%1% pieces"
+msgstr[0] "%1% parça"
+msgstr[1] "%1% parça"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Farm: %1% · %2%"
+msgstr "Farm: %1% · %2%"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Foundation: %1% layers (head difference %2% mm)"
+msgstr "Foundation: %1% katman (kafa farkı %2% mm)"
+
+# AI Translated
+#, possible-c-format, boost-format
+msgid "Foundation: %1% layers"
+msgstr "Foundation: %1% katman"

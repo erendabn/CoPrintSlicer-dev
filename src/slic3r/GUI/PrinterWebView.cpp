@@ -46,6 +46,7 @@
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "libslic3r/Utils.hpp"
+#include "../../libslic3r/QuadroCalibCache.hpp"
 #include "libslic3r/Zipper.hpp"
 #include "libslic3r_version.h"
 #include <libslic3r/PrintConfig.hpp>
@@ -3643,6 +3644,9 @@ void PrinterWebView::forget_local_printer(MachineObject *machine)
 
     if (wxGetApp().app_config != nullptr)
         wxGetApp().app_config->save();
+
+    if (!dev_id.empty())
+        quadro_calib_cache_erase(dev_id);
 
     machine->disconnect();
     delete machine;

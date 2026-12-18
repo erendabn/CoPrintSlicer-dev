@@ -7158,7 +7158,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Number of Farm Mode copies. Zero chooses the largest multiple of 4 that fits on the bed.");
     def->mode = comAdvanced;
     def->min = 0;
-    def->max = 80;
+    def->max = 400;
     def->set_default_value(new ConfigOptionInt(0));
 
     def = this->add("imex_head_filament_map", coString);

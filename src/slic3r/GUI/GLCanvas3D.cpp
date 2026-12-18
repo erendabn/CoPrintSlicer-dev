@@ -3917,6 +3917,16 @@ void GLCanvas3D::set_shell_transparence(float alpha){
 //BBS: add only gcode mode
 void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult& gcode_result, const std::vector<std::string>& str_tool_colors, const std::vector<std::string>& str_color_print_colors, bool only_gcode)
 {
+    const auto started = std::chrono::steady_clock::now();
+    struct Timing {
+        std::chrono::steady_clock::time_point started;
+        ~Timing()
+        {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+            BOOST_LOG_TRIVIAL(info) << "[FarmTiming] gcode_viewer_load ms=" << ms
+                                    << " main_thread=" << (wxIsMainThread() ? 1 : 0);
+        }
+    } timing{started};
     PartPlateList& partplate_list = wxGetApp().plater()->get_partplate_list();
     PartPlate* plate = partplate_list.get_curr_plate();
     const std::vector<BoundingBoxf3>& exclude_bounding_box = plate->get_exclude_areas();

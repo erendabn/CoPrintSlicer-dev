@@ -6,6 +6,8 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r_version.h"
 
+#include <chrono>
+#include <thread>
 #include <boost/assert/source_location.hpp>
 #include <boost/optional/optional.hpp>
 #include <cmath>
@@ -76,7 +78,7 @@
 #include "slic3r/GUI/ParamsPanel.hpp"
 #include "slic3r/GUI/SceneRaycaster.hpp"
 #include "slic3r/GUI/PrinterWebView.hpp"
-#include "slic3r/GUI/QuadroModeBar.hpp"
+#include "QuadroModeBar.hpp"
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/ReleaseNote.hpp"
 #include "slic3r/GUI/Jobs/Worker.hpp"
@@ -931,6 +933,8 @@ struct Sidebar::priv
     ScalableButton* m_printer_setting = nullptr;
     wxStaticText *  m_text_printer_settings = nullptr;
     wxPanel* m_panel_printer_content = nullptr;
+    QuadroPrinterBox* m_quadro_printer_box = nullptr;
+    QuadroFarmBox* m_quadro_farm_box = nullptr;
     // Filament Track Switch status overlay: an icon floated over the left/single extruder AMS area,
     // shown only when the switch is installed (green when ready, red when not calibrated).
     wxStaticBitmap* extruder_separator_icon = nullptr;
@@ -3290,6 +3294,8 @@ Sidebar::Sidebar(Plater *parent)
 
         p->vsizer_printer = new wxBoxSizer(wxVERTICAL);
         p->layout_printer(true, true);
+        p->m_quadro_printer_box = new QuadroPrinterBox(p->m_panel_printer_content);
+        p->vsizer_printer->Add(p->m_quadro_printer_box, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(SidebarProps::ContentMargin()));
         p->m_panel_printer_content->SetSizer(p->vsizer_printer);
         p->m_panel_printer_content->Layout();
         scrolled_sizer->Add(p->m_panel_printer_content, 0, wxEXPAND, 0);
@@ -3597,6 +3603,9 @@ Sidebar::Sidebar(Plater *parent)
     scrolled_sizer->Add(p->m_filament_area_wrapper, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(SidebarProps::ContentMarginV())); // ORCA use vertical margin on parent otherwise it shows scrollbar even on 1 filament
     // ---- End filament area ----
     }
+
+    p->m_quadro_farm_box = new QuadroFarmBox(p->scrolled);
+    scrolled_sizer->Add(p->m_quadro_farm_box, 0, wxEXPAND);
 
     {
     //add project title
@@ -7082,6 +7091,33 @@ void Sidebar::update_searcher()
     p->searcher.init(get_search_inputs(m_mode));
 }
 
+QuadroPrinterBox* Sidebar::quadro_printer_box()
+{
+    return p ? p->m_quadro_printer_box : nullptr;
+}
+
+QuadroFarmBox* Sidebar::quadro_farm_box()
+{
+    return p ? p->m_quadro_farm_box : nullptr;
+}
+
+void Sidebar::relayout_quadro_panels()
+{
+    if (!p)
+        return;
+    if (p->m_panel_printer_content) {
+        p->m_panel_printer_content->Layout();
+        p->m_panel_printer_content->Fit();
+    }
+    if (p->m_filament_area_wrapper)
+        p->m_filament_area_wrapper->Layout();
+    if (p->scrolled) {
+        p->scrolled->Layout();
+        p->scrolled->FitInside();
+    }
+    Layout();
+}
+
 void Sidebar::update_mode()
 {
     m_mode = wxGetApp().get_mode();
@@ -7877,6 +7913,11 @@ struct Plater::priv
     void on_quadro_mode(QuadroProductionMode mode);
     void on_quadro_count(int count);
     std::string refresh_quadro_farm();
+    bool invalidate_stale_farm_slices();
+    void start_farm_profile_fetch(bool force, std::function<void()> then);
+    void guard_farm_export(std::function<void()> resume);
+    void finish_slice_plate();
+    void finish_slice_all();
 
     void clear_warnings();
     void add_warning(const Slic3r::PrintStateBase::Warning &warning, size_t oid);
@@ -8017,6 +8058,15 @@ struct Plater::priv
     PrintPrepareData            m_print_job_data;
     bool                        inside_snapshot_capture() { return m_prevent_snapshots != 0; }
     int                         process_completed_with_error { -1 }; //-1 means no error
+    bool                        m_farm_profile_fetching { false };
+    bool                        m_farm_fetch_refresh { false };
+    bool                        m_farm_fetch_force { false };
+    bool                        m_farm_export_cleared { false };
+    std::string                 m_farm_seen_dev_id;
+    std::string                 m_farm_notice_warning;
+    std::string                 m_farm_notice_error;
+    std::function<void()>       m_farm_fetch_then;
+    std::shared_ptr<std::atomic<bool>> m_farm_fetch_alive { std::make_shared<std::atomic<bool>>(true) };
 
     //BBS: project
     BBLProject                  project;
@@ -8249,7 +8299,17 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
     quadro_mode_bar = new QuadroModeBar(panel_3d);
     quadro_mode_bar->Hide();
     quadro_mode_bar->set_mode_handler([this](QuadroProductionMode mode) { this->on_quadro_mode(mode); });
-    quadro_mode_bar->set_count_handler([this](int count) { this->on_quadro_count(count); });
+    if (QuadroPrinterBox* printer_box = sidebar->quadro_printer_box()) {
+        printer_box->set_refresh_handler([this](bool force) { this->start_farm_profile_fetch(force, nullptr); });
+        printer_box->set_printer_handler([this]() {
+            m_farm_seen_dev_id.clear();
+            this->invalidate_stale_farm_slices();
+            this->start_farm_profile_fetch(false, nullptr);
+            this->update();
+        });
+    }
+    if (QuadroFarmBox* farm_box = sidebar->quadro_farm_box())
+        farm_box->set_count_handler([this](int count) { this->on_quadro_count(count); });
     auto* view_sizer = new wxBoxSizer(wxHORIZONTAL);
     view_sizer->Add(view3D, 1, wxEXPAND | wxALL, 0);
     view_sizer->Add(preview, 1, wxEXPAND | wxALL, 0);
@@ -8674,6 +8734,8 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
 
 Plater::priv::~priv()
 {
+    if (m_farm_fetch_alive)
+        m_farm_fetch_alive->store(false);
     if (config != nullptr)
         delete config;
     // Saves the database of visited (already shown) hints into hints.ini.
@@ -11937,6 +11999,8 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         // Reusing the old state.
         return_state |= UPDATE_BACKGROUND_PROCESS_INVALID;
     }
+    if (background_process.empty())
+        refresh_quadro_farm();
 
     //actualizate warnings
     if (invalidated != Print::APPLY_STATUS_UNCHANGED || background_process.empty()) {
@@ -13609,32 +13673,151 @@ int quadro_plate_instances(PartPlate* plate, int& object_count, bool& painted)
 
 namespace {
 
-bool farm_profile_current()
+void apply_farm_profile_result(wxWindow* parent, bool refresh, bool pulled, QuadroMachineProfile profile, const wxString& status)
 {
-    const QuadroFarmJob job = quadro_farm_get_job();
-    if (!job.profile.ok)
-        return false;
-    Slic3r::DeviceManager* devices = wxGetApp().getDeviceManager();
-    Slic3r::MachineObject* machine = devices ? devices->get_selected_machine() : nullptr;
-    if (machine == nullptr || machine->get_dev_id().empty())
-        return true;
-    return job.profile.machine_id == machine->get_dev_id();
+    QuadroFarmJob job = quadro_farm_get_job();
+    const bool unreachable = quadro_calib_get_status().state == QuadroCalibState::Unreachable;
+    if (refresh && profile.from_cache && unreachable) {
+        const wxString question = _L("The printer did not answer. Use the calibration saved on") + " " + from_u8(profile.fetched_at) + "?";
+        wxMessageDialog dlg(parent, question, _L("Farm Mode"), wxYES_NO | wxICON_QUESTION);
+        if (!pulled || dlg.ShowModal() != wxID_YES) {
+            job.profile = quadro_calib_estimated_profile();
+            job.warning = into_u8(_L("Estimated: no calibration"));
+            job.block_reason.clear();
+            quadro_farm_set_job(job);
+            return;
+        }
+    }
+    const bool had_estimated_slice = quadro_calib_slice_is_estimated();
+    if (!profile.ok)
+        profile = quadro_calib_estimated_profile();
+    job.profile = std::move(profile);
+    if (job.profile.fingerprint == k_quadro_estimated_fingerprint)
+        job.warning = into_u8(_L("Estimated: no calibration"));
+    else if (quadro_calib_get_status().state == QuadroCalibState::Unreachable)
+        job.warning = into_u8(status);
+    else
+        job.warning.clear();
+    quadro_farm_set_job(job);
+    if (had_estimated_slice && job.profile.fingerprint != k_quadro_estimated_fingerprint) {
+        job.warning = into_u8(_L("The printer calibration changed after this G-code was sliced. Slice the plate again before export."));
+        quadro_farm_set_job(job);
+    }
 }
 
-void ensure_farm_profile(wxWindow* parent)
+bool farm_slice_is_stale()
 {
-    if (farm_profile_current())
-        return;
-    QuadroMachineProfile profile;
-    wxString status;
-    quadro_pull_machine_profile(parent, profile, status);
-    QuadroFarmJob job = quadro_farm_get_job();
-    job.profile = std::move(profile);
-    job.warning = into_u8(status);
-    quadro_farm_set_job(job);
+    const std::string slice_fp = quadro_calib_slice_fingerprint();
+    if (slice_fp.empty())
+        return false;
+    const std::string selected = quadro_selected_printer_id();
+    const std::string slice_dev = quadro_calib_slice_dev_id();
+    if (!selected.empty() && !slice_dev.empty() && selected != slice_dev)
+        return true;
+    const std::string printer_fp = quadro_farm_get_job().profile.fingerprint;
+    if (printer_fp.empty())
+        return false;
+    if (slice_fp == k_quadro_estimated_fingerprint)
+        return printer_fp != k_quadro_estimated_fingerprint;
+    return slice_fp != printer_fp;
 }
 
 } // namespace
+
+void Plater::priv::start_farm_profile_fetch(bool force, std::function<void()> then)
+{
+    const auto started = std::chrono::steady_clock::now();
+    const bool main_thread = wxIsMainThread();
+    struct Timing {
+        std::chrono::steady_clock::time_point started;
+        bool main_thread;
+        ~Timing()
+        {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+            BOOST_LOG_TRIVIAL(info) << "[FarmTiming] ensure_farm_profile ms=" << ms
+                                    << " main_thread=" << (main_thread ? 1 : 0);
+        }
+    } timing{started, main_thread};
+    if (then)
+        m_farm_fetch_then = std::move(then);
+    m_farm_fetch_refresh = m_farm_fetch_refresh || force;
+    m_farm_fetch_force = m_farm_fetch_force || force;
+    if (m_farm_profile_fetching)
+        return;
+    m_farm_profile_fetching = true;
+    const QuadroFarmFetchTarget target = quadro_farm_fetch_target();
+    const bool force_download = m_farm_fetch_force;
+    auto alive = m_farm_fetch_alive;
+    try {
+        std::thread([this, target, alive, force_download]() {
+            QuadroFarmFetchResult fetched;
+            try {
+                fetched = quadro_farm_fetch_files(target, force_download);
+            } catch (...) {
+                BOOST_LOG_TRIVIAL(error) << "Farm Mode profile fetch threw";
+            }
+            try {
+                wxGetApp().CallAfter([this, target, fetched = std::move(fetched), alive]() {
+                    if (!alive || !alive->load() || !wxTheApp)
+                        return;
+                    auto finish_fetch = [this](bool run_then) {
+                        m_farm_profile_fetching = false;
+                        m_farm_fetch_refresh = false;
+                        m_farm_fetch_force = false;
+                        auto next = std::move(m_farm_fetch_then);
+                        m_farm_fetch_then = nullptr;
+                        if (run_then && next) {
+                            try {
+                                next();
+                            } catch (...) {
+                                BOOST_LOG_TRIVIAL(error) << "Farm Mode slice continuation threw";
+                            }
+                        }
+                    };
+                    if (wxGetApp().is_closing()) {
+                        finish_fetch(false);
+                        return;
+                    }
+                    if (!m_farm_profile_fetching) {
+                        finish_fetch(false);
+                        return;
+                    }
+                    try {
+                        QuadroMachineProfile profile;
+                        wxString status;
+                        const bool pulled = quadro_farm_apply_fetch(q, target, fetched, profile, status);
+                        apply_farm_profile_result(q, m_farm_fetch_refresh, pulled, std::move(profile), status);
+                        refresh_quadro_farm();
+                        if (invalidate_stale_farm_slices())
+                            schedule_auto_reslice_if_needed();
+                    } catch (...) {
+                        BOOST_LOG_TRIVIAL(error) << "Farm Mode profile apply threw";
+                    }
+                    finish_fetch(true);
+                });
+            } catch (...) {
+                BOOST_LOG_TRIVIAL(error) << "Farm Mode profile fetch completion threw";
+                try {
+                    wxGetApp().CallAfter([this, alive]() {
+                        if (!alive || !alive->load() || !wxTheApp)
+                            return;
+                        m_farm_profile_fetching = false;
+                        m_farm_fetch_refresh = false;
+                        m_farm_fetch_force = false;
+                        m_farm_fetch_then = nullptr;
+                    });
+                } catch (...) {
+                }
+            }
+        }).detach();
+    } catch (...) {
+        m_farm_profile_fetching = false;
+        m_farm_fetch_refresh = false;
+        m_farm_fetch_force = false;
+        m_farm_fetch_then = nullptr;
+        BOOST_LOG_TRIVIAL(error) << "Farm Mode profile fetch thread failed";
+    }
+}
 
 void Plater::priv::on_quadro_mode(QuadroProductionMode mode)
 {
@@ -13643,9 +13826,37 @@ void Plater::priv::on_quadro_mode(QuadroProductionMode mode)
         return;
     take_snapshot("quadro production mode");
     plate->set_quadro_mode(quadro_mode_to_string(mode));
-    if (mode == QuadroProductionMode::Farm)
-        ensure_farm_profile(q);
+    if (mode != QuadroProductionMode::Normal)
+        start_farm_profile_fetch(false, nullptr);
+    refresh_quadro_farm();
     update();
+}
+
+void Plater::priv::guard_farm_export(std::function<void()> resume)
+{
+    PartPlate* plate = partplate_list.get_curr_plate();
+    const bool farm = plate && plate->get_quadro_mode() == "farm";
+    if (!farm || quadro_calib_slice_fingerprint().empty() || m_farm_export_cleared) {
+        m_farm_export_cleared = true;
+        if (resume)
+            resume();
+        m_farm_export_cleared = false;
+        return;
+    }
+    start_farm_profile_fetch(false, [this, resume = std::move(resume)]() {
+        if (quadro_calib_slice_is_estimated()) {
+            show_error(q, _L("Estimated slice. Download the calibration from the selected printer to print."));
+            return;
+        }
+        if (quadro_farm_export_needs_reslice()) {
+            show_error(q, _L("The printer calibration changed after this G-code was sliced. Slice the plate again before export."));
+            return;
+        }
+        m_farm_export_cleared = true;
+        if (resume)
+            resume();
+        m_farm_export_cleared = false;
+    });
 }
 
 void Plater::priv::on_quadro_count(int count)
@@ -13660,62 +13871,353 @@ void Plater::priv::on_quadro_count(int count)
 
 std::string Plater::priv::refresh_quadro_farm()
 {
+    const auto started = std::chrono::steady_clock::now();
+    const bool main_thread = wxIsMainThread();
+    struct Timing {
+        std::chrono::steady_clock::time_point started;
+        bool main_thread;
+        ~Timing()
+        {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+            BOOST_LOG_TRIVIAL(info) << "[FarmTiming] refresh_quadro_farm ms=" << ms
+                                    << " main_thread=" << (main_thread ? 1 : 0);
+        }
+    } timing{started, main_thread};
     const bool quadro = printer_is_quadro();
     if (quadro_mode_bar)
         quadro_mode_bar->Show(quadro);
+    const std::string selected_dev = quadro_selected_printer_id();
+    if (quadro && selected_dev != m_farm_seen_dev_id) {
+        m_farm_seen_dev_id = selected_dev;
+        QuadroFarmJob switched = quadro_farm_get_job();
+        switched.profile = {};
+        if (!selected_dev.empty())
+            quadro_farm_cache_load(selected_dev, switched.profile);
+        quadro_farm_set_job(switched);
+        PartPlate* farm_plate = partplate_list.get_curr_plate();
+        if (farm_plate && farm_plate->get_quadro_mode() != "normal")
+            start_farm_profile_fetch(false, nullptr);
+    }
     if (!quadro) {
         if (view3D && printer_technology == ptFFF)
             view3D->get_canvas3d()->reset_sequential_print_clearance();
+        if (sidebar) {
+            if (QuadroPrinterBox* printer_box = sidebar->quadro_printer_box()) {
+                printer_box->Hide();
+                if (printer_box->GetParent())
+                    printer_box->GetParent()->Layout();
+            }
+            if (QuadroFarmBox* farm_box = sidebar->quadro_farm_box())
+                farm_box->Hide();
+            sidebar->relayout_quadro_panels();
+        }
+        if (notification_manager && !m_farm_notice_warning.empty())
+            notification_manager->close_plater_warning_notification(m_farm_notice_warning);
+        m_farm_notice_error.clear();
+        m_farm_notice_warning.clear();
         if (quadro_mode_bar && quadro_mode_bar->GetParent())
             quadro_mode_bar->GetParent()->Layout();
+        invalidate_stale_farm_slices();
         return {};
     }
     PartPlate* plate = partplate_list.get_curr_plate();
     const QuadroProductionMode mode = quadro_mode_from_string(plate ? plate->get_quadro_mode() : "normal");
     QuadroFarmJob job = quadro_farm_get_job();
+    const QuadroFarmPlan previous_plan = job.plan;
+    const QuadroModelFootprint previous_footprint = job.footprint;
+    const int previous_plate = job.plate_index;
+    const int previous_count = job.farm_count;
+    const std::string previous_slice_error = job.slice_error;
     job.mode = mode;
     job.block_reason.clear();
     job.plan = {};
+    auto append_error = [](std::string& text, const wxString& line) {
+        if (line.empty())
+            return;
+        if (!text.empty())
+            text += "\n";
+        text += into_u8(line);
+    };
+    auto same_footprint = [](const QuadroModelFootprint& a, const QuadroModelFootprint& b) {
+        return std::abs(a.min_x - b.min_x) < 1e-4 && std::abs(a.min_y - b.min_y) < 1e-4 &&
+               std::abs(a.max_x - b.max_x) < 1e-4 && std::abs(a.max_y - b.max_y) < 1e-4;
+    };
+    int object_count = 0;
+    int instances = 0;
+    int unit_columns = 1;
+    int fit_count = 0;
+    bool empty_plate = false;
+    wxString farm_note;
     if (mode == QuadroProductionMode::Farm) {
-        if (!job.profile.ok) {
+        if (!job.profile.ok || job.profile.fingerprint == k_quadro_estimated_fingerprint) {
             Slic3r::DeviceManager* devices = wxGetApp().getDeviceManager();
             Slic3r::MachineObject* machine = devices ? devices->get_selected_machine() : nullptr;
-            if (machine)
-                quadro_farm_cache_load(machine->get_dev_id(), job.profile);
+            QuadroMachineProfile cached;
+            if (machine && quadro_farm_cache_load(machine->get_dev_id(), cached) && cached.ok)
+                job.profile = std::move(cached);
+            else if (!job.profile.ok)
+                job.profile = quadro_calib_estimated_profile();
         }
-        int object_count = 0;
         bool painted = false;
-        const int instances = plate ? quadro_plate_instances(plate, object_count, painted) : 0;
-        if (object_count > 0) {
+        instances = plate ? quadro_plate_instances(plate, object_count, painted) : 0;
+        double model_height = 0;
+        QuadroFarmUnit unit;
+        std::vector<QuadroFarmError> unit_errors;
+        double first_layer_z = 0.2;
+        double layer_height = 0.2;
+        double nozzle = 0.4;
+        std::string printable_area;
+        if (config && config->has("initial_layer_print_height"))
+            first_layer_z = config->opt_float("initial_layer_print_height");
+        if (config && config->has("layer_height"))
+            layer_height = config->opt_float("layer_height");
+        if (config && config->has("nozzle_diameter")) {
+            const auto* nozzles = config->option<ConfigOptionFloats>("nozzle_diameter");
+            if (nozzles && !nozzles->values.empty())
+                nozzle = nozzles->values.front();
+        }
+        if (config && config->has("printable_area"))
+            printable_area = config->opt_serialize("printable_area");
+        if (instances == 1 && plate) {
             const BoundingBoxf3 bounds = plate->get_objects_bounding_box();
             const Vec3d origin = plate->get_origin();
             job.footprint.min_x = bounds.min.x() - origin.x();
             job.footprint.min_y = bounds.min.y() - origin.y();
             job.footprint.max_x = bounds.max.x() - origin.x();
             job.footprint.max_y = bounds.max.y() - origin.y();
+            model_height = bounds.max.z() - bounds.min.z();
+        } else if (instances > 1 && plate) {
+            QuadroFarmUnitRequest request;
+            request.print_config = config;
+            request.plate_origin = plate->get_origin();
+            request.min_gap = job.plan.min_gap > 0 ? job.plan.min_gap : 2;
+            request.first_layer_z = first_layer_z;
+            request.layer_height = layer_height;
+            request.nozzle = nozzle;
+            request.printable_area = printable_area;
+            if (job.profile.ok) {
+                request.profile = &job.profile;
+                double head_span = 0;
+                for (int tool = 0; tool < 4; ++tool) {
+                    const double span = job.profile.carriages[tool].position_max - job.profile.carriages[tool].position_min;
+                    head_span = tool == 0 ? span : std::min(head_span, span);
+                }
+                request.head_x_span = head_span;
+                request.bed_y_span = job.profile.carriage_y.position_max - job.profile.carriage_y.position_min;
+                request.column_x = request.plate_origin.x() + 0.5 * (job.profile.carriage_y.position_max + job.profile.carriage_y.position_min);
+            } else {
+                request.column_x = request.plate_origin.x();
+            }
+            const Model& model = wxGetApp().plater()->model();
+            for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+                for (size_t ii = 0; ii < model.objects[oi]->instances.size(); ++ii) {
+                    if (!plate->contain_instance(int(oi), int(ii)))
+                        continue;
+                    request.object_indices.push_back(oi);
+                    request.instance_indices.push_back(ii);
+                }
+            }
+            Model slice_model;
+            if (!quadro_farm_build_unit(model, request, slice_model, unit))
+                unit_errors = unit.errors;
+            else {
+                job.footprint = unit.footprint;
+                model_height = unit.height;
+                unit_columns = std::max(1, unit.columns);
+            }
         } else {
             job.footprint = {};
         }
-        std::vector<QuadroFarmError> errors = quadro_farm_input_errors(object_count, instances, painted);
-        if (errors.empty() && object_count == 1)
-            job.plan = quadro_plan_farm(job.profile, job.footprint, plate->get_quadro_farm_count());
+        const int plate_index = plate ? plate->get_index() : -1;
+        int farm_count = plate ? plate->get_quadro_farm_count() : 0;
+        const bool same_layout = previous_plate == plate_index && previous_count == farm_count &&
+                                 same_footprint(previous_footprint, job.footprint) &&
+                                 std::abs(previous_plan.layer_height - layer_height) < 1e-6 &&
+                                 std::abs(previous_plan.nozzle - nozzle) < 1e-6 &&
+                                 previous_plan.fingerprint == job.profile.fingerprint;
+        job.plate_index = plate_index;
+        job.farm_count = farm_count;
+        if (!same_layout)
+            job.slice_error.clear();
         else
+            job.slice_error = previous_slice_error;
+        std::vector<QuadroFarmError> errors = quadro_farm_input_errors(object_count, instances, painted);
+        errors.insert(errors.end(), unit_errors.begin(), unit_errors.end());
+        const bool unit_ready = instances == 1 || (instances > 1 && unit_errors.empty() && !job.footprint.empty());
+        const bool keep_engine_plan = previous_plan.from_engine && same_layout && previous_plan.errors.empty();
+        if (!errors.empty() || !unit_ready)
             job.plan.errors = errors;
-        if (!job.plan.errors.empty())
-            job.block_reason = into_u8(quadro_farm_error_label(job.plan.errors.front().code, job.plan.errors.front().message));
-        else if (!job.profile.ok)
-            job.block_reason = into_u8(quadro_farm_error_label(
-                job.profile.errors.empty() ? "PROFILE_OFFLINE" : job.profile.errors.front().code,
-                job.profile.errors.empty() ? std::string() : job.profile.errors.front().message));
-        if (job.profile.from_cache && job.warning.empty())
-            job.warning = into_u8(_L("Using the last printer calibration from")) + " " + job.profile.fetched_at;
+        else if (keep_engine_plan)
+            job.plan = previous_plan;
+        else if (job.profile.ok) {
+            job.plan = quadro_farm_preview_plan(job.profile, job.footprint, farm_count, first_layer_z, layer_height, nozzle,
+                                                model_height, printable_area);
+            if (farm_count > 0 && !job.plan.ok()) {
+                bool does_not_fit = false;
+                for (const QuadroFarmError& item : job.plan.errors) {
+                    if (item.code == "PLAN_DOES_NOT_FIT" || item.code == "PLAN_BED_BOUNDS")
+                        does_not_fit = true;
+                }
+                if (does_not_fit)
+                    job.plan = quadro_farm_preview_plan(job.profile, job.footprint, 0, first_layer_z, layer_height, nozzle,
+                                                        model_height, printable_area);
+            }
+        }
+        for (const QuadroFarmError& item : job.plan.errors) {
+            if (item.code == "SLICE_EMPTY") {
+                empty_plate = true;
+                continue;
+            }
+            if (item.code == "PLAN_FOUNDATION_RANGE" && job.plan.head_delta > 0) {
+                const double pay = std::min(0.75 * nozzle - layer_height, layer_height - 0.2 * nozzle);
+                append_error(job.block_reason, format(_L("Head difference %1% mm; %2% foundation layers can absorb at most %3% mm. At most %4% copies fit on this mesh."),
+                                                      from_u8(quadro_farm_format_mm(job.plan.head_delta)),
+                                                      k_quadro_farm_foundation_max,
+                                                      from_u8(quadro_farm_format_mm(2.0 * (k_quadro_farm_foundation_max - 1) * std::max(0.0, pay))),
+                                                      job.plan.foundation_fit_count));
+            } else if (item.code == "PLAN_FOUNDATION") {
+                append_error(job.block_reason, from_u8(item.message));
+            } else {
+                append_error(job.block_reason, quadro_farm_error_label(item.code, item.message));
+            }
+        }
+        fit_count = job.plan.foundation_fit_count;
+        if (fit_count < 4 && job.profile.ok && unit_ready && !job.footprint.empty()) {
+            const QuadroFarmPlan max_plan = quadro_farm_preview_plan(job.profile, job.footprint, 0, first_layer_z, layer_height, nozzle,
+                                                                    model_height, printable_area);
+            if (max_plan.ok() && max_plan.count >= 4)
+                fit_count = max_plan.count;
+        }
+        if (fit_count < 4 && job.plan.ok())
+            fit_count = job.plan.count;
+        if (plate && fit_count >= 4 && farm_count < 4) {
+            farm_count = fit_count;
+            plate->set_quadro_farm_count(farm_count);
+            job.farm_count = farm_count;
+            if (!keep_engine_plan && job.profile.ok && unit_ready)
+                job.plan = quadro_farm_preview_plan(job.profile, job.footprint, farm_count, first_layer_z, layer_height, nozzle,
+                                                    model_height, printable_area);
+        } else if (plate && fit_count >= 4 && farm_count > fit_count) {
+            farm_note = format_wxstr(_L("Copies reduced to %1%: the unit no longer fits"), fit_count);
+            farm_count = fit_count;
+            plate->set_quadro_farm_count(farm_count);
+            job.farm_count = farm_count;
+            if (!keep_engine_plan && job.profile.ok && unit_ready)
+                job.plan = quadro_farm_preview_plan(job.profile, job.footprint, farm_count, first_layer_z, layer_height, nozzle,
+                                                    model_height, printable_area);
+        }
+        if (empty_plate)
+            farm_note = _L("Add a model to the plate.");
+        if (job.profile.fingerprint == k_quadro_estimated_fingerprint)
+            job.warning = into_u8(_L("Estimated: no calibration"));
+        else if (!job.profile.ok) {
+            if (job.profile.errors.empty())
+                append_error(job.block_reason, quadro_farm_error_label("PROFILE_OFFLINE", {}));
+            for (const QuadroFarmError& item : job.profile.errors)
+                append_error(job.block_reason, quadro_farm_error_label(item.code, item.message));
+        }
+        if (quadro_calib_get_status().state == QuadroCalibState::Unreachable) {
+            const std::string unreachable = into_u8(_L("Unreachable"));
+            if (job.warning.find(unreachable) == std::string::npos)
+                job.warning = job.warning.empty() ? unreachable : unreachable + "\n" + job.warning;
+        }
+        if (quadro_calib_slice_is_estimated() && job.profile.fingerprint != k_quadro_estimated_fingerprint && plate)
+            job.warning = into_u8(_L("The printer calibration changed after this G-code was sliced. Slice the plate again before export."));
     } else if (!quadro_mode_ready(mode)) {
+        job.warning.clear();
         job.block_reason = into_u8(quadro_farm_error_label("MODE_NOT_READY", {}));
+        job.slice_error.clear();
+    } else {
+        job.warning.clear();
+        job.slice_error.clear();
     }
     quadro_farm_set_job(job);
-    if (quadro_mode_bar) {
-        const wxString status = !job.block_reason.empty() ? from_u8(job.block_reason) : from_u8(job.warning);
-        quadro_mode_bar->sync(mode, job.plan.count > 0 ? job.plan.count : std::max(4, plate ? plate->get_quadro_farm_count() : 4), status, true);
+    const bool iqex = mode != QuadroProductionMode::Normal;
+    const bool farm = mode == QuadroProductionMode::Farm;
+    QuadroPrinterBox* printer_box = sidebar ? sidebar->quadro_printer_box() : nullptr;
+    QuadroFarmBox* farm_box = sidebar ? sidebar->quadro_farm_box() : nullptr;
+    if (printer_box) {
+        printer_box->Show(iqex);
+        if (iqex)
+            printer_box->refresh();
+        if (printer_box->GetParent())
+            printer_box->GetParent()->Layout();
+    }
+    if (farm_box)
+        farm_box->Show(farm);
+    if (sidebar)
+        sidebar->relayout_quadro_panels();
+    wxString printer_name;
+    bool printer_online = false;
+    for (const QuadroSavedPrinter& printer : quadro_saved_printers()) {
+        if (printer.dev_id == selected_dev) {
+            printer_name = from_u8(printer.name);
+            printer_online = printer.online;
+            break;
+        }
+    }
+    const int shown_count = job.plan.count > 0 ? job.plan.count : std::max(4, plate ? plate->get_quadro_farm_count() : 4);
+    const int pieces = instances * shown_count;
+    wxString summary;
+    if (farm && instances > 0 && shown_count >= 4)
+        summary = format_wxstr(_L("%1% copies · %2% pieces"), shown_count, pieces);
+    if (quadro_mode_bar)
+        quadro_mode_bar->sync(mode, summary, printer_name, printer_online, quadro_calib_status_text(), true);
+    if (farm && farm_box) {
+        wxString unit;
+        if (instances > 0) {
+            const wxString models = format_wxstr(_L_PLURAL("%1% model", "%1% models", instances), instances);
+            const wxString columns = format_wxstr(_L_PLURAL("%1% column", "%1% columns", unit_columns), unit_columns);
+            unit = format_wxstr(_L("Farm unit: %1% · %2% · %3% x %4% mm"),
+                                models, columns,
+                                wxString::Format("%.0f", job.footprint.width()),
+                                wxString::Format("%.0f", job.footprint.height()));
+        }
+        const wxString plate_line = instances > 0 ? format_wxstr(_L("On the plate: %1% copies · %2% pieces"), shown_count, pieces) : wxString();
+        wxString foundation;
+        bool foundation_warn = false;
+        if (job.plan.foundation_layers > 0) {
+            foundation = format_wxstr(_L("Foundation: %1% layers · head difference %2% mm"), job.plan.foundation_layers,
+                                      from_u8(quadro_farm_format_mm(job.plan.head_delta)));
+            foundation_warn = job.plan.foundation_layers >= 6;
+        }
+        const bool estimated = job.profile.fingerprint == k_quadro_estimated_fingerprint || quadro_calib_slice_is_estimated();
+        farm_box->sync(shown_count, fit_count, unit, plate_line, foundation, foundation_warn, estimated, farm_note, empty_plate);
+    }
+    std::string notice_error = job.block_reason;
+    if (notice_error.empty() && !job.slice_error.empty())
+        notice_error = job.slice_error;
+    std::string notice_warning = job.warning;
+    if (farm && job.plan.foundation_layers >= 6) {
+        if (!notice_warning.empty())
+            notice_warning += "\n";
+        notice_warning += into_u8(_L("The bed slope is high."));
+    }
+    if (farm && job.plan.foundation_layers >= k_quadro_farm_foundation_max) {
+        if (!notice_warning.empty())
+            notice_warning += "\n";
+        notice_warning += into_u8(format_wxstr(_L("Foundation %1% layers: the first stage takes a long time."), k_quadro_farm_foundation_max));
+    }
+    // block_reason already becomes the plate ValidateError notification. Pushing it again would duplicate the red banner.
+    if (notification_manager && m_farm_notice_warning != notice_warning) {
+        if (!m_farm_notice_warning.empty())
+            notification_manager->close_plater_warning_notification(m_farm_notice_warning);
+        m_farm_notice_warning = notice_warning;
+        if (!m_farm_notice_warning.empty())
+            notification_manager->push_plater_warning_notification(m_farm_notice_warning);
+    }
+    m_farm_notice_error = notice_error;
+    if (notification_manager && background_process.empty()) {
+        if (!notice_error.empty()) {
+            StringObjectException err;
+            err.string = notice_error;
+            notification_manager->push_validate_error_notification(err);
+            if (plate)
+                plate->update_apply_result_invalid(true);
+        } else if (plate && (plate->get_quadro_mode() == "normal" || empty_plate)) {
+            notification_manager->close_notification_of_type(NotificationType::ValidateError);
+            plate->update_apply_result_invalid(false);
+        }
     }
     if (view3D && printer_technology == ptFFF) {
         if (mode == QuadroProductionMode::Farm && !job.plan.slots.empty()) {
@@ -13738,7 +14240,33 @@ std::string Plater::priv::refresh_quadro_farm()
             view3D->get_canvas3d()->set_as_dirty();
         }
     }
+    invalidate_stale_farm_slices();
     return job.block_reason;
+}
+
+bool Plater::priv::invalidate_stale_farm_slices()
+{
+    if (!farm_slice_is_stale())
+        return false;
+
+    bool current_invalidated = false;
+    PartPlate* current = partplate_list.get_curr_plate();
+    for (int i = 0; i < partplate_list.get_plate_count(); ++i) {
+        PartPlate* plate = partplate_list.get_plate(i);
+        if (plate == nullptr || plate->get_quadro_mode() != "farm" || !plate->is_slice_result_valid())
+            continue;
+        plate->update_slice_result_valid_state(false);
+        if (plate == current)
+            current_invalidated = true;
+    }
+    if (current_invalidated && preview != nullptr) {
+        reset_gcode_toolpaths();
+        preview->reload_print();
+    }
+    const bool current_farm = current != nullptr && current->get_quadro_mode() == "farm";
+    if (main_frame && current_farm)
+        main_frame->update_slice_print_status(MainFrame::eEventSliceUpdate, current->can_slice());
+    return current_farm;
 }
 
 void Plater::priv::on_slicing_completed(wxCommandEvent & evt)
@@ -13757,6 +14285,7 @@ void Plater::priv::on_slicing_completed(wxCommandEvent & evt)
             //BBS: only reload shells
             this->update_fff_scene_only_shells(false);
             //this->update_fff_scene();
+            refresh_quadro_farm();
         }
         else
             this->update_sla_scene();
@@ -13903,8 +14432,17 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
                 // We postpone the error message instead.
                 q->m_tracking_popup_menu_error_message = message.first;
             } else {
-                show_error(q, message.first, message.second.size() != 0 && message.second[0] != 0);
+                PartPlate* plate = partplate_list.get_curr_plate();
+                const bool farm = plate && plate->get_quadro_mode() == "farm";
+                wxWindow* parent = farm && wxGetApp().mainframe ? static_cast<wxWindow*>(wxGetApp().mainframe) : static_cast<wxWindow*>(q);
+                show_error(parent, message.first, message.second.size() != 0 && message.second[0] != 0);
                 notification_manager->set_slicing_progress_hidden();
+                if (farm) {
+                    QuadroFarmJob job = quadro_farm_get_job();
+                    job.slice_error = message.first;
+                    quadro_farm_set_job(job);
+                    refresh_quadro_farm();
+                }
             }
         } else {
             std::vector<const ModelObject *> ptrs;
@@ -13932,6 +14470,14 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", cancel event, status: %1%") % evt.status();
         this->notification_manager->set_slicing_progress_canceled(_u8L("Slicing Canceled"));
         is_finished = true;
+    }
+    if (!has_error && !evt.cancelled()) {
+        PartPlate* plate = partplate_list.get_curr_plate();
+        if (plate && plate->get_quadro_mode() == "farm") {
+            const QuadroFarmJob job = quadro_farm_get_job();
+            if (job.profile.ok && !job.profile.fingerprint.empty())
+                quadro_calib_set_slice_fingerprint(job.profile.machine_id, job.profile.fingerprint);
+        }
     }
 
     {
@@ -14257,12 +14803,24 @@ static std::vector<wxString> collect_imex_warnings(PartPlate* plate)
     return warnings;
 }
 
-void Plater::priv::on_action_slice_plate(SimpleEvent&)
+void Plater::priv::finish_slice_plate()
 {
-    if (q != nullptr) {
-        BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice plate event\n" ;
-        if (partplate_list.get_curr_plate()->get_quadro_mode() == "farm")
-            ensure_farm_profile(q);
+    if (q == nullptr)
+        return;
+    if (partplate_list.get_curr_plate() && partplate_list.get_curr_plate()->get_quadro_mode() == "farm") {
+        const std::string farm_error = refresh_quadro_farm();
+        if (!farm_error.empty()) {
+            GUI::show_error(q, from_u8(farm_error));
+            return;
+        }
+        int object_count = 0;
+        bool painted = false;
+        if (quadro_plate_instances(partplate_list.get_curr_plate(), object_count, painted) < 1) {
+            GUI::show_error(q, _L("Farm Mode needs at least one model on the plate."));
+            return;
+        }
+    }
+    quadro_farm_set_keep_input(wxGetApp().app_config && wxGetApp().app_config->get_bool("developer_mode"));
         // IMEX parallel mode warnings (current plate only)
         if (wxGetApp().app_config->get("imex_pre_slice_warnings") != "false") {
             PartPlate* plate = partplate_list.get_curr_plate();
@@ -14296,67 +14854,107 @@ void Plater::priv::on_action_slice_plate(SimpleEvent&)
         m_slice_all = false;
         q->reslice();
         q->select_view_3D("Preview");
+}
+
+void Plater::priv::on_action_slice_plate(SimpleEvent&)
+{
+    if (q == nullptr)
+        return;
+    BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice plate event\n" ;
+    if (partplate_list.get_curr_plate()->get_quadro_mode() == "farm") {
+        // Check file stamps first. Unchanged calibration slices immediately after the check.
+        on_slicing_began();
+        start_farm_profile_fetch(false, [this]() { finish_slice_plate(); });
+        return;
     }
+    finish_slice_plate();
 }
 
 //BBS: GUI refactor: slice all
+void Plater::priv::finish_slice_all()
+{
+    if (q == nullptr)
+        return;
+    if (partplate_list.get_curr_plate() && partplate_list.get_curr_plate()->get_quadro_mode() == "farm") {
+        const std::string farm_error = refresh_quadro_farm();
+        if (!farm_error.empty()) {
+            GUI::show_error(q, from_u8(farm_error));
+            return;
+        }
+        int object_count = 0;
+        bool painted = false;
+        if (quadro_plate_instances(partplate_list.get_curr_plate(), object_count, painted) < 1) {
+            GUI::show_error(q, _L("Farm Mode needs at least one model on the plate."));
+            return;
+        }
+    }
+    quadro_farm_set_keep_input(wxGetApp().app_config && wxGetApp().app_config->get_bool("developer_mode"));
+    // IMEX parallel mode warnings (all plates)
+    if (wxGetApp().app_config->get("imex_pre_slice_warnings") != "false") {
+        wxString combined_msg;
+        int plate_count = partplate_list.get_plate_count();
+        for (int i = 0; i < plate_count; ++i) {
+            PartPlate* plate = partplate_list.get_plate(i);
+            std::vector<wxString> warnings = collect_imex_warnings(plate);
+            if (warnings.empty()) continue;
+            combined_msg += wxString::Format(_L("Plate %d:\n"), i + 1);
+            for (const wxString& w : warnings)
+                combined_msg += L"  \u2022 " + w + "\n";
+            combined_msg += "\n";
+        }
+        if (!combined_msg.empty()) {
+            wxString msg = _L("The following IDEX/IQEX parallel mode concerns were detected:\n\n")
+                           + combined_msg
+                           + _L("Continue slicing?");
+            RichMessageDialog dlg(q, msg, _L("IDEX/IQEX Parallel Mode Warning"), wxICON_WARNING | wxYES | wxNO);
+            dlg.ShowCheckBox(_L("Don't show these warnings again"));
+            int result = dlg.ShowModal();
+            if (dlg.IsCheckBoxChecked())
+                wxGetApp().app_config->set("imex_pre_slice_warnings", "false");
+            if (result != wxID_YES) {
+                q->select_view_3D("3D");
+                return;
+            }
+        }
+    }
+
+    //BBS update extruder params and speed table before slicing
+    const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
+    auto& print = q->get_partplate_list().get_current_fff_print();
+    auto print_config = print.config();
+    int numExtruders = wxGetApp().preset_bundle->filament_presets.size();
+
+    Model::setExtruderParams(config, numExtruders);
+    Model::setPrintSpeedTable(config, print_config);
+    m_slice_all = true;
+    m_slice_all_only_has_gcode = true;
+    m_cur_slice_plate = 0;
+    //select plate
+    q->select_plate(m_cur_slice_plate);
+    q->reslice();
+    q->select_view_3D("Preview");
+    //BBS: wish to select all plates stats item
+    preview->get_canvas3d()->_update_select_plate_toolbar_stats_item(true);
+}
+
 void Plater::priv::on_action_slice_all(SimpleEvent&)
 {
-    if (q != nullptr) {
-        BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice project event\n" ;
-        for (int i = 0; i < partplate_list.get_plate_count(); ++i) {
-            if (partplate_list.get_plate(i)->get_quadro_mode() != "farm")
-                continue;
-            ensure_farm_profile(q);
+    if (q == nullptr)
+        return;
+    BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received slice project event\n" ;
+    bool farm = false;
+    for (int i = 0; i < partplate_list.get_plate_count(); ++i) {
+        if (partplate_list.get_plate(i)->get_quadro_mode() == "farm") {
+            farm = true;
             break;
         }
-        // IMEX parallel mode warnings (all plates)
-        if (wxGetApp().app_config->get("imex_pre_slice_warnings") != "false") {
-            wxString combined_msg;
-            int plate_count = partplate_list.get_plate_count();
-            for (int i = 0; i < plate_count; ++i) {
-                PartPlate* plate = partplate_list.get_plate(i);
-                std::vector<wxString> warnings = collect_imex_warnings(plate);
-                if (warnings.empty()) continue;
-                combined_msg += wxString::Format(_L("Plate %d:\n"), i + 1);
-                for (const wxString& w : warnings)
-                    combined_msg += L"  \u2022 " + w + "\n";
-                combined_msg += "\n";
-            }
-            if (!combined_msg.empty()) {
-                wxString msg = _L("The following IDEX/IQEX parallel mode concerns were detected:\n\n")
-                               + combined_msg
-                               + _L("Continue slicing?");
-                RichMessageDialog dlg(q, msg, _L("IDEX/IQEX Parallel Mode Warning"), wxICON_WARNING | wxYES | wxNO);
-                dlg.ShowCheckBox(_L("Don't show these warnings again"));
-                int result = dlg.ShowModal();
-                if (dlg.IsCheckBoxChecked())
-                    wxGetApp().app_config->set("imex_pre_slice_warnings", "false");
-                if (result != wxID_YES) {
-                    q->select_view_3D("3D");
-                    return;
-                }
-            }
-        }
-
-        //BBS update extruder params and speed table before slicing
-        const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
-        auto& print = q->get_partplate_list().get_current_fff_print();
-        auto print_config = print.config();
-        int numExtruders = wxGetApp().preset_bundle->filament_presets.size();
-
-        Model::setExtruderParams(config, numExtruders);
-        Model::setPrintSpeedTable(config, print_config);
-        m_slice_all = true;
-        m_slice_all_only_has_gcode = true;
-        m_cur_slice_plate = 0;
-        //select plate
-        q->select_plate(m_cur_slice_plate);
-        q->reslice();
-        q->select_view_3D("Preview");
-        //BBS: wish to select all plates stats item
-        preview->get_canvas3d()->_update_select_plate_toolbar_stats_item(true);
     }
+    if (farm) {
+        on_slicing_began();
+        start_farm_profile_fetch(false, [this]() { finish_slice_all(); });
+        return;
+    }
+    finish_slice_all();
 }
 
 void Plater::priv::on_action_print_plate(SimpleEvent&)
@@ -20071,6 +20669,10 @@ void Plater::export_gcode(bool prefer_removable)
 {
     if (p->model.objects.empty())
         return;
+    if (!p->m_farm_export_cleared) {
+        p->guard_farm_export([this, prefer_removable]() { export_gcode(prefer_removable); });
+        return;
+    }
 
     //if (get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
     //    return;
@@ -20173,6 +20775,10 @@ void Plater::send_to_printer(bool isall)
 
 void Plater::send_gcode_to_device(bool upload_only)
 {
+    if (!p->m_farm_export_cleared) {
+        p->guard_farm_export([this, upload_only]() { send_gcode_to_device(upload_only); });
+        return;
+    }
     if (wxGetApp().preset_bundle && wxGetApp().preset_bundle->use_device_print_flow()) {
         if (!p->m_start_print_dlg)
             p->m_start_print_dlg = new StartPrintDialog(this);
@@ -20188,6 +20794,10 @@ void Plater::export_gcode_3mf(bool export_all)
 {
     if (p->model.objects.empty())
         return;
+    if (!p->m_farm_export_cleared) {
+        p->guard_farm_export([this, export_all]() { export_gcode_3mf(export_all); });
+        return;
+    }
 
     if (p->process_completed_with_error == p->partplate_list.get_curr_plate_index())
         return;
@@ -21395,11 +22005,18 @@ void Plater::reslice()
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: enter, process_completed_with_error=%2%")%__LINE__ %p->process_completed_with_error;
     // There is "invalid data" button instead "slice now"
+    const bool farm_slice = p->partplate_list.get_curr_plate() &&
+                            p->partplate_list.get_curr_plate()->get_quadro_mode() == "farm";
+    const std::string farm_last_error = farm_slice ? quadro_farm_get_job().slice_error : std::string();
     if (p->process_completed_with_error == p->partplate_list.get_curr_plate_index())
     {
-        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": process_completed_with_error, return directly");
-        reset_gcode_toolpaths();
-        return;
+        if (!farm_slice) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": process_completed_with_error, return directly");
+            reset_gcode_toolpaths();
+            return;
+        }
+        // Farm Mode retries. The previous failure stays on the bar until this attempt finishes.
+        p->process_completed_with_error = -1;
     }
 
     // A mixed filament with deleted or type-mismatched components cannot be resolved at slicing
@@ -21408,13 +22025,18 @@ void Plater::reslice()
     // here too instead of letting the engine slice the broken slot as a plain filament.
     if (sidebar().has_broken_mixed_filament()) {
         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": broken mixed filament detected, refuse to slice";
+        if (farm_slice && !farm_last_error.empty())
+            show_error(wxGetApp().mainframe, farm_last_error);
         return;
     }
 
     // In case SLA gizmo is in editing mode, refuse to continue
     // and notify user that he should leave it first.
-    if (get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
+    if (get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true)) {
+        if (farm_slice && !farm_last_error.empty())
+            show_error(wxGetApp().mainframe, farm_last_error);
         return;
+    }
 
     // Enforce the missing-plugin block at the slicing choke point: menu/keyboard/queued triggers can
     // carry a stale enabled state while plugins load asynchronously. refresh_missing_plugin_block
@@ -21425,6 +22047,8 @@ void Plater::reslice()
         p->partplate_list.get_curr_plate()->update_slice_ready_status(false);
         p->main_frame->update_slice_print_status(MainFrame::eEventPlateUpdate, false);
         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": required plugins missing; slicing blocked.";
+        if (farm_slice && !farm_last_error.empty())
+            show_error(wxGetApp().mainframe, farm_last_error);
         return;
     }
 
@@ -21434,6 +22058,8 @@ void Plater::reslice()
     if (!stop_queue(this->get_ui_job_worker(), timeout_ms)) {
         BOOST_LOG_TRIVIAL(error) << "Could not stop UI job within "
                                  << timeout_ms << " milliseconds timeout!";
+        if (farm_slice && !farm_last_error.empty())
+            show_error(wxGetApp().mainframe, farm_last_error);
         return;
     }
 
@@ -21465,6 +22091,8 @@ void Plater::reslice()
         //BBS: add logs
         BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(": state %1% is UPDATE_BACKGROUND_PROCESS_INVALID, can not slice") % state;
         p->update_fff_scene_only_shells();
+        if (farm_slice && !farm_last_error.empty())
+            show_error(wxGetApp().mainframe, farm_last_error);
         return;
     }
 
@@ -21596,6 +22224,10 @@ void Plater::reslice_SLA_until_step(SLAPrintObjectStep step, const ModelObject &
 }
 void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn, bool use_3mf)
 {
+    if (!p->m_farm_export_cleared) {
+        p->guard_farm_export([this, plate_idx, proFn, use_3mf]() { send_gcode_legacy(plate_idx, proFn, use_3mf); });
+        return;
+    }
     const int resolved_plate_idx = plate_idx == PLATE_CURRENT_IDX ? get_partplate_list().get_curr_plate_index() : plate_idx;
     // if physical_printer is selected, send gcode for this printer
     // DynamicPrintConfig* physical_printer_config = wxGetApp().preset_bundle->physical_printers.get_selected_printer_config();

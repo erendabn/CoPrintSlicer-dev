@@ -37,6 +37,9 @@
 
 // Print now includes tbb, and tbb includes Windows. This breaks compilation of wxWidgets if included before wx.
 #include "libslic3r/Print.hpp"
+// Xcode's GUI dependency file records this relative path. "libslic3r/QuadroFarm.hpp"
+// is omitted, so a QuadroFarm.hpp layout change would otherwise leave this file stale.
+#include "../../libslic3r/QuadroFarm.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Utils.hpp"
 #include "PostProcessor.hpp"
@@ -766,7 +769,56 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model& model, const Dyn
         new_config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
         new_config.set_key_value("timelapse_type", new ConfigOptionEnum<TimelapseType>(tlTraditional));
     }
-    Print::ApplyStatus invalidated = m_print->apply(model, new_config);
+    const Model* slice_model = &model;
+    if (quadro_mode == "farm" && m_current_plate) {
+        QuadroFarmUnitRequest request;
+        request.print_config = &new_config;
+        request.plate_origin = m_current_plate->get_origin();
+        request.min_gap = 2;
+        const QuadroFarmJob job = quadro_farm_get_job();
+        if (job.profile.ok) {
+            request.min_gap = job.plan.min_gap > 0 ? job.plan.min_gap : 2;
+            double head_span = 0;
+            for (int tool = 0; tool < 4; ++tool) {
+                const double span = job.profile.carriages[tool].position_max - job.profile.carriages[tool].position_min;
+                head_span = tool == 0 ? span : std::min(head_span, span);
+            }
+            request.head_x_span = head_span;
+            request.bed_y_span = job.profile.carriage_y.position_max - job.profile.carriage_y.position_min;
+            request.column_x = request.plate_origin.x() + 0.5 * (job.profile.carriage_y.position_max + job.profile.carriage_y.position_min);
+        } else {
+            request.column_x = request.plate_origin.x();
+        }
+        int plate_instances = 0;
+        for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+            for (size_t ii = 0; ii < model.objects[oi]->instances.size(); ++ii) {
+                if (!m_current_plate->contain_instance(int(oi), int(ii)) || !model.objects[oi]->instances[ii]->printable)
+                    continue;
+                ++plate_instances;
+                request.object_indices.push_back(oi);
+                request.instance_indices.push_back(ii);
+            }
+        }
+        if (job.profile.ok)
+            request.profile = &job.profile;
+        if (new_config.has("initial_layer_print_height"))
+            request.first_layer_z = new_config.opt_float("initial_layer_print_height");
+        if (new_config.has("layer_height"))
+            request.layer_height = new_config.opt_float("layer_height");
+        if (new_config.has("nozzle_diameter")) {
+            const auto* nozzles = new_config.option<ConfigOptionFloats>("nozzle_diameter");
+            if (nozzles && !nozzles->values.empty())
+                request.nozzle = nozzles->values.front();
+        }
+        if (new_config.has("printable_area"))
+            request.printable_area = new_config.opt_serialize("printable_area");
+        if (plate_instances > 1) {
+            QuadroFarmUnit unit;
+            if (quadro_farm_cached_unit(model, request, m_farm_slice_model, unit, m_farm_slice_key) && unit.merged)
+                slice_model = &m_farm_slice_model;
+        }
+    }
+    Print::ApplyStatus invalidated = m_print->apply(*slice_model, new_config);
 
     // Orca: prevent resetting under gcode viewer mode
     if (invalidated != PrintBase::APPLY_STATUS_UNCHANGED) {

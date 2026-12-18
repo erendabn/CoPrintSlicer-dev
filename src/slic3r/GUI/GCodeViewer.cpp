@@ -11,6 +11,8 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/IMEXHelpers.hpp"
 #include "libslic3r/IMEXZones.hpp"
+#include "../../libslic3r/QuadroFarm.hpp"
+#include "../../libslic3r/QuadroCalibCache.hpp"
 //BBS: add convex hull logic for toolpath check
 
 #include "GUI_App.hpp"
@@ -1533,7 +1535,29 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
             for (GCodeProcessorResult::ObjectMass& mass : *masses)
                 mass.transform(belt_inv);
     }
-    libvgcode::GCodeInputData data = libvgcode::convert(gcode_result, str_tool_colors, str_color_print_colors, m_viewer,
+    std::vector<std::string> tool_colors = str_tool_colors;
+    unsigned int max_extruder_id = 0;
+    for (const GCodeProcessorResult::MoveVertex& move : gcode_result.moves)
+        max_extruder_id = std::max(max_extruder_id, (unsigned int)move.extruder_id);
+    if (tool_colors.size() <= max_extruder_id) {
+        if (const auto* colours = print.config().option<ConfigOptionStrings>("filament_colour"))
+            if (colours->values.size() > tool_colors.size())
+                tool_colors = colours->values;
+        if (tool_colors.size() <= max_extruder_id) {
+            if (const auto* nozzle_colours = print.config().option<ConfigOptionStrings>("extruder_colour"))
+                if (nozzle_colours->values.size() > tool_colors.size())
+                    tool_colors = nozzle_colours->values;
+        }
+        if (tool_colors.empty())
+            tool_colors.emplace_back("#FCE94F");
+        while (tool_colors.size() <= max_extruder_id)
+            tool_colors.push_back(tool_colors.back());
+    }
+    // Farm heads are coloured by filament slot. An empty or shorter colour-print palette
+    // would fold every head back onto the first filament.
+    const std::vector<std::string>& color_print_colors =
+        (max_extruder_id > 0 && str_color_print_colors.size() <= max_extruder_id) ? tool_colors : str_color_print_colors;
+    libvgcode::GCodeInputData data = libvgcode::convert(gcode_result, tool_colors, color_print_colors, m_viewer,
         apply_belt ? &belt_inv : nullptr);
     // ORCA Tilt the marker to the layer normal of the designed belt view
     Vec3d nozzle_axis = Vec3d::UnitZ();
@@ -1746,6 +1770,10 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     
     // ORCA: Apply the default view type now that we know how many tools the G-code actually uses.
     apply_default_view_type();
+    // Farm draws one path per head. Feature coloring would paint them all with the single
+    // sliced role, so show each head in its filament color.
+    if (m_viewer.get_used_extruders_count() > 1 && m_viewer.get_view_type() == libvgcode::EViewType::FeatureType)
+        select_view_type(libvgcode::EViewType::ColorPrint);
 
     // BBS: data for rendering color arrangement recommendation
     m_nozzle_nums = print.config().option<ConfigOptionFloats>("nozzle_diameter")->values.size();
@@ -1756,6 +1784,9 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     std::vector<std::string> type_opt      = print.config().option<ConfigOptionStrings>("filament_type")->values;
     std::vector<unsigned char> support_filament_opt = print.config().option<ConfigOptionBools>("filament_is_support")->values;
     for (auto extruder_id : m_viewer.get_used_extruders_ids()) {
+        if (extruder_id >= filament_maps.size() || extruder_id >= color_opt.size() || extruder_id >= type_opt.size() ||
+            extruder_id >= support_filament_opt.size())
+            continue;
         if (filament_maps[extruder_id] == 1) {
             m_left_extruder_filament.push_back({type_opt[extruder_id], color_opt[extruder_id], extruder_id, (bool)(support_filament_opt[extruder_id])});
         } else {
@@ -3424,6 +3455,13 @@ void GCodeViewer::render_toolpaths()
 
 void GCodeViewer::render_shells(int canvas_width, int canvas_height)
 {
+    // Farm preview already draws every copy from the Farm G-code. The sliced
+    // model stays at its original place, so its shell would show behind the copies.
+    if (wxGetApp().is_editor() && wxGetApp().plater() != nullptr) {
+        const PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+        if (plate != nullptr && plate->get_quadro_mode() == "farm")
+            return;
+    }
     //BBS: add shell previewing logic
     if ((!m_shells.previewing && !m_shells.visible) || m_shells.volumes.empty())
         //if (!m_shells.visible || m_shells.volumes.empty())
@@ -5082,19 +5120,23 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             append_item(EItemType::None, libvgcode::convert(tool_colors[0]), columns_offsets);
         }
 
-        //BBS display filament change times
-        ImGui::Dummy({window_padding, window_padding});
-        ImGui::SameLine();
-        imgui.text(_u8L("Filament change times") + ":");
-        ImGui::SameLine();
-        imgui.text(format_compact_count(m_print_statistics.total_filament_changes));
+        const bool farm_preview = wxGetApp().plater() && wxGetApp().plater()->get_partplate_list().get_curr_plate() &&
+                                  wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_quadro_mode() == "farm";
+        if (!farm_preview) {
+            //BBS display filament change times
+            ImGui::Dummy({window_padding, window_padding});
+            ImGui::SameLine();
+            imgui.text(_u8L("Filament change times") + ":");
+            ImGui::SameLine();
+            imgui.text(format_compact_count(m_print_statistics.total_filament_changes));
 
-        //display tool change times
-        ImGui::Dummy({window_padding, window_padding});
-        ImGui::SameLine();
-        imgui.text(_u8L("Tool changes") + ":");
-        ImGui::SameLine();
-        imgui.text(format_compact_count(m_print_statistics.total_extruder_changes));
+            //display tool change times
+            ImGui::Dummy({window_padding, window_padding});
+            ImGui::SameLine();
+            imgui.text(_u8L("Tool changes") + ":");
+            ImGui::SameLine();
+            imgui.text(format_compact_count(m_print_statistics.total_extruder_changes));
+        }
 
         //BBS display cost
         ImGui::Dummy({ window_padding, window_padding });
@@ -5623,6 +5665,47 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     if (m_nozzle_nums > 1 && (m_viewer.get_view_type() == libvgcode::EViewType::Summary || m_viewer.get_view_type() == libvgcode::EViewType::ColorPrint)) // ORCA show only on summary and filament tab
         render_legend_color_arr_recommen(window_padding);
 
+
+    if (wxGetApp().plater() && wxGetApp().plater()->get_partplate_list().get_curr_plate() &&
+        wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_quadro_mode() == "farm") {
+        const QuadroFarmJob job = quadro_farm_get_job();
+        int models = 0;
+        PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+        const Model& model = wxGetApp().plater()->model();
+        for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+            for (size_t ii = 0; ii < model.objects[oi]->instances.size(); ++ii) {
+                if (plate->contain_instance(int(oi), int(ii)))
+                    ++models;
+            }
+        }
+        const int copies = job.plan.count > 0 ? job.plan.count : std::max(0, job.farm_count);
+        const int pieces = copies * std::max(0, models);
+        const wxString copies_text = format_wxstr(_L_PLURAL("%1% copy", "%1% copies", copies), copies);
+        const wxString pieces_text = format_wxstr(_L_PLURAL("%1% piece", "%1% pieces", pieces), pieces);
+        const std::string farm_line = into_u8(format_wxstr(_L("Farm: %1% · %2%"), copies_text, pieces_text));
+        const std::string foundation_line = job.plan.foundation_layers > 0
+            ? into_u8(format_wxstr(_L("Foundation: %1% layers"), job.plan.foundation_layers))
+            : std::string();
+        float farm_width = ImGui::CalcTextSize(farm_line.c_str()).x;
+        if (!foundation_line.empty())
+            farm_width = std::max(farm_width, ImGui::CalcTextSize(foundation_line.c_str()).x);
+        ImGui::Dummy({ farm_width + window_padding * 4, window_padding });
+        ImGui::Dummy({ window_padding, window_padding });
+        ImGui::SameLine();
+        imgui.text(farm_line);
+        if (!foundation_line.empty()) {
+            ImGui::Dummy({ window_padding, window_padding });
+            ImGui::SameLine();
+            imgui.text(foundation_line);
+        }
+        if (job.profile.fingerprint == k_quadro_estimated_fingerprint || quadro_calib_slice_is_estimated()) {
+            ImGui::Dummy({ window_padding, window_padding });
+            ImGui::SameLine();
+            imgui.text(_u8L("Estimated: no calibration"));
+        }
+        ImGui::Dummy({ window_padding, window_padding });
+        ImGui::Dummy({ window_padding, window_padding });
+    }
 
     legend_height = ImGui::GetCurrentWindow()->Size.y;
     imgui.end();
