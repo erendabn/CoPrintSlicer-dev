@@ -584,9 +584,9 @@ ColorRGBA PartPlate::get_imex_head_filament_color(int physical_head) const
                                         get_imex_head_filament_map());
 }
 
-ColorRGBA PartPlate::get_imex_head_filament_color(int physical_head,
-                                                  const ConfigOptionInts& pem,
-                                                  const std::map<int, int>& plate_map) const
+ColorRGBA imex_head_filament_color(int physical_head,
+                                   const ConfigOptionInts& pem,
+                                   const std::map<int, int>& plate_map)
 {
     auto* pb = wxGetApp().preset_bundle;
     if (!pb)
@@ -604,6 +604,13 @@ ColorRGBA PartPlate::get_imex_head_filament_color(int physical_head,
     if (!decode_color(colours->values[logical], rgba))
         return GLVolume::UNPRINTABLE_COLOR;
     return rgba;
+}
+
+ColorRGBA PartPlate::get_imex_head_filament_color(int physical_head,
+                                                  const ConfigOptionInts& pem,
+                                                  const std::map<int, int>& plate_map) const
+{
+    return imex_head_filament_color(physical_head, pem, plate_map);
 }
 
 void PartPlate::set_spiral_vase_mode(bool spiral_mode, bool as_global)

@@ -207,6 +207,10 @@ public:
     Shells            m_shells;
 
 private:
+    std::array<GLModel, 4> m_farm_slot_frames;
+    std::array<GLModel, 4> m_farm_slot_fills;
+    std::string            m_farm_slot_frames_key;
+
     std::vector<int> m_plater_extruder;
     bool m_gl_data_initialized{ false };
     unsigned int m_last_result_id{ 0 };
@@ -549,6 +553,8 @@ private:
     // The sequential markers and the IDEX/IQEX toolhead boxes.
     void render_markers(int canvas_width, int canvas_height);
     void render_shells(int canvas_width, int canvas_height);
+    void update_farm_slot_frames();
+    void render_farm_slot_frames();
     // ORCA: a filament color as the toolpaths show it, opaque unless translucent filaments are shown
     ColorRGBA shown_filament_color(ColorRGBA color) const;
 

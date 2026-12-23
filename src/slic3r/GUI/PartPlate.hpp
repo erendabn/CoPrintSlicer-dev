@@ -1197,6 +1197,11 @@ private:
     size_t m_next_extruder_only_area_texture{ 0 };
 };
 
+// Filament colour routed to a physical head. Same resolution the Prepare ghosts use.
+ColorRGBA imex_head_filament_color(int physical_head,
+                                   const ConfigOptionInts& pem,
+                                   const std::map<int, int>& plate_map);
+
 } // namespace GUI
 } // namespace Slic3r
 

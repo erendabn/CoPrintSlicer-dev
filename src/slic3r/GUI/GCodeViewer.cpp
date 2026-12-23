@@ -4,8 +4,10 @@
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Geometry.hpp"
+#include "libslic3r/Geometry/ConvexHull.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Polygon.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -1992,6 +1994,11 @@ void GCodeViewer::reset()
     m_right_extruder_filament.clear();
     m_sequential_view.gcode_window.reset();
     m_contained_in_bed = true;
+    m_farm_slot_frames_key.clear();
+    for (GLModel& frame : m_farm_slot_frames)
+        frame.reset();
+    for (GLModel& fill : m_farm_slot_fills)
+        fill.reset();
 }
 
 // IDEX/IQEX: resolve where every secondary carriage marker sits, relative to the primary,
@@ -2216,6 +2223,7 @@ void GCodeViewer::render_scene(int canvas_width, int canvas_height)
 {
     glsafe(::glEnable(GL_DEPTH_TEST));
     render_shells(canvas_width, canvas_height);
+    render_farm_slot_frames();
 
     if (m_viewer.get_extrusion_roles_count() == 0)
         return;
@@ -3483,6 +3491,240 @@ void GCodeViewer::render_shells(int canvas_width, int canvas_height)
     shader->stop_using();
 
     glsafe(::glDepthMask(GL_TRUE));
+}
+
+void GCodeViewer::update_farm_slot_frames()
+{
+    auto clear_frames = [this]() {
+        if (m_farm_slot_frames_key.empty())
+            return;
+        m_farm_slot_frames_key.clear();
+        for (GLModel& frame : m_farm_slot_frames)
+            frame.reset();
+        for (GLModel& fill : m_farm_slot_fills)
+            fill.reset();
+    };
+
+    if (!wxGetApp().is_editor() || wxGetApp().plater() == nullptr) {
+        clear_frames();
+        return;
+    }
+
+    PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+    if (plate == nullptr || plate->get_quadro_mode() != "farm" || has_data()) {
+        clear_frames();
+        return;
+    }
+
+    const QuadroFarmJob job = quadro_farm_get_job();
+    if (!job.plan.ok()) {
+        clear_frames();
+        return;
+    }
+
+    auto* pb = wxGetApp().preset_bundle;
+    const ConfigOptionInts pem = pb ? effective_physical_extruder_map(*pb) : ConfigOptionInts{};
+    const std::map<int, int> plate_map = plate->get_imex_head_filament_map();
+    std::array<ColorRGBA, 4> head_colors;
+    for (int head = 0; head < 4; ++head) {
+        ColorRGBA color = imex_head_filament_color(head, pem, plate_map);
+        if (color == GLVolume::UNPRINTABLE_COLOR)
+            color = ColorRGBA(0.75f, 0.75f, 0.75f, 1.0f);
+        else
+            color.a(1.0f);
+        head_colors[size_t(head)] = color;
+    }
+
+    const Vec3d origin = plate->get_origin();
+    const Model& model = wxGetApp().plater()->model();
+    ModelInstance* sole_instance = nullptr;
+    int plate_instances = 0;
+    for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+        for (size_t ii = 0; ii < model.objects[oi]->instances.size(); ++ii) {
+            if (!plate->contain_instance(int(oi), int(ii)))
+                continue;
+            sole_instance = model.objects[oi]->instances[ii];
+            ++plate_instances;
+        }
+    }
+
+    std::string key;
+    key.reserve(64 + job.plan.slots.size() * 48);
+    key += job.plan.fingerprint;
+    key += '|';
+    key += job.profile.fingerprint;
+    key += '|';
+    key += std::to_string(origin.x());
+    key += ',';
+    key += std::to_string(origin.y());
+    key += '|';
+    key += std::to_string(plate_instances);
+    if (plate_instances == 1 && sole_instance != nullptr) {
+        const Transform3d& trafo = sole_instance->get_matrix();
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) {
+                key += ',';
+                key += std::to_string(trafo(r, c));
+            }
+    }
+    for (int head = 0; head < 4; ++head) {
+        const ColorRGBA& color = head_colors[size_t(head)];
+        key += '|';
+        key += std::to_string(color.r());
+        key += ',';
+        key += std::to_string(color.g());
+        key += ',';
+        key += std::to_string(color.b());
+    }
+    for (const QuadroFarmSlot& slot : job.plan.slots) {
+        key += '|';
+        key += std::to_string(slot.tool);
+        key += ',';
+        key += std::to_string(slot.x0);
+        key += ',';
+        key += std::to_string(slot.y0);
+        key += ',';
+        key += std::to_string(slot.x1);
+        key += ',';
+        key += std::to_string(slot.y1);
+    }
+    if (key == m_farm_slot_frames_key)
+        return;
+
+    m_farm_slot_frames_key = std::move(key);
+    for (GLModel& frame : m_farm_slot_frames)
+        frame.reset();
+    for (GLModel& fill : m_farm_slot_fills)
+        fill.reset();
+
+    Polygon hull;
+    BoundingBox hull_bb;
+    bool use_hull = false;
+    if (plate_instances == 1 && sole_instance != nullptr) {
+        hull = sole_instance->convex_hull_2d();
+        if (hull.points.size() >= 3) {
+            hull_bb = get_extents(hull);
+            use_hull = true;
+        }
+    }
+
+    constexpr float k_fill_z  = 0.02f;
+    constexpr float k_frame_z = 0.025f;
+    std::array<GLModel::Geometry, 4> geos;
+    std::array<GLModel::Geometry, 4> fills;
+    for (GLModel::Geometry& geo : geos)
+        geo.format = { GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3 };
+    for (GLModel::Geometry& fill : fills)
+        fill.format = { GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3 };
+
+    const double hull_w = use_hull ? unscale<double>(hull_bb.max.x() - hull_bb.min.x()) : 0.0;
+    const double hull_h = use_hull ? unscale<double>(hull_bb.max.y() - hull_bb.min.y()) : 0.0;
+    const double hull_x0 = use_hull ? unscale<double>(hull_bb.min.x()) : 0.0;
+    const double hull_y0 = use_hull ? unscale<double>(hull_bb.min.y()) : 0.0;
+
+    auto add_loop = [](GLModel::Geometry& geo, const std::vector<Vec3f>& pts) {
+        if (pts.size() < 2)
+            return;
+        const unsigned int base = (unsigned int)geo.vertices_count();
+        for (const Vec3f& p : pts)
+            geo.add_vertex(p);
+        for (unsigned int i = 0; i < pts.size(); ++i)
+            geo.add_line(base + i, base + (i + 1) % (unsigned int)pts.size());
+    };
+
+    auto add_fill = [](GLModel::Geometry& fill, const std::vector<Vec3f>& pts, float z) {
+        if (pts.size() < 3)
+            return;
+        const unsigned int base = (unsigned int)fill.vertices_count();
+        for (const Vec3f& p : pts)
+            fill.add_vertex(Vec3f(p.x(), p.y(), z));
+        for (unsigned int i = 1; i + 1 < pts.size(); ++i)
+            fill.add_triangle(base, base + i, base + i + 1);
+    };
+
+    for (const QuadroFarmSlot& slot : job.plan.slots) {
+        const int head = (slot.tool >= 0 && slot.tool < 4) ? slot.tool : 0;
+        GLModel::Geometry& geo = geos[size_t(head)];
+        GLModel::Geometry& fill = fills[size_t(head)];
+        const double slot_w = slot.x1 - slot.x0;
+        const double slot_h = slot.y1 - slot.y0;
+        const bool hull_fits = use_hull && std::abs(hull_w - slot_w) < 0.25 && std::abs(hull_h - slot_h) < 0.25;
+        std::vector<Vec3f> pts;
+        if (hull_fits) {
+            const double dx = slot.x0 + origin.x() - hull_x0;
+            const double dy = slot.y0 + origin.y() - hull_y0;
+            pts.reserve(hull.points.size());
+            for (const Point& p : hull.points)
+                pts.emplace_back(float(unscale<double>(p.x()) + dx), float(unscale<double>(p.y()) + dy), k_frame_z);
+        } else {
+            const float x0 = float(slot.x0 + origin.x());
+            const float y0 = float(slot.y0 + origin.y());
+            const float x1 = float(slot.x1 + origin.x());
+            const float y1 = float(slot.y1 + origin.y());
+            pts = { { x0, y0, k_frame_z }, { x1, y0, k_frame_z }, { x1, y1, k_frame_z }, { x0, y1, k_frame_z } };
+        }
+        add_loop(geo, pts);
+        add_fill(fill, pts, k_fill_z);
+    }
+
+    auto fill_color = [](ColorRGBA color) {
+        const float lum = 0.2126f * color.r() + 0.7152f * color.g() + 0.0722f * color.b();
+        if (lum < 0.40f) {
+            const float lift = (0.40f - lum) * 0.55f;
+            color.r(color.r() + (1.0f - color.r()) * lift);
+            color.g(color.g() + (1.0f - color.g()) * lift);
+            color.b(color.b() + (1.0f - color.b()) * lift);
+        }
+        color.a(0.35f);
+        return color;
+    };
+
+    for (int head = 0; head < 4; ++head) {
+        GLModel::Geometry& geo = geos[size_t(head)];
+        if (!geo.is_empty()) {
+            m_farm_slot_frames[size_t(head)].init_from(std::move(geo));
+            m_farm_slot_frames[size_t(head)].set_color(head_colors[size_t(head)]);
+        }
+        GLModel::Geometry& fill = fills[size_t(head)];
+        if (!fill.is_empty()) {
+            m_farm_slot_fills[size_t(head)].init_from(std::move(fill));
+            m_farm_slot_fills[size_t(head)].set_color(fill_color(head_colors[size_t(head)]));
+        }
+    }
+}
+
+void GCodeViewer::render_farm_slot_frames()
+{
+    update_farm_slot_frames();
+    if (m_farm_slot_frames_key.empty())
+        return;
+
+    GLShaderProgram* shader = wxGetApp().get_shader("flat");
+    if (shader == nullptr)
+        return;
+
+    shader->start_using();
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    shader->set_uniform("view_model_matrix", camera.get_view_matrix());
+    shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+    glsafe(::glEnable(GL_DEPTH_TEST));
+    glsafe(::glDisable(GL_CULL_FACE));
+    glsafe(::glEnable(GL_BLEND));
+    glsafe(::glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA));
+    glsafe(::glDepthMask(GL_FALSE));
+    for (GLModel& fill : m_farm_slot_fills) {
+        if (fill.is_initialized())
+            fill.render();
+    }
+    glsafe(::glDepthMask(GL_TRUE));
+    glsafe(::glDisable(GL_BLEND));
+    glsafe(::glLineWidth(1.0f));
+    for (GLModel& frame : m_farm_slot_frames) {
+        if (frame.is_initialized())
+            frame.render();
+    }
+    glsafe(::glEnable(GL_CULL_FACE));
+    shader->stop_using();
 }
 
 //BBS
