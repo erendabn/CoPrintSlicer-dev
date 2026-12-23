@@ -14251,6 +14251,7 @@ bool Plater::priv::invalidate_stale_farm_slices()
 
     bool current_invalidated = false;
     PartPlate* current = partplate_list.get_curr_plate();
+    background_process.invalidate_farm_gcode_export();
     for (int i = 0; i < partplate_list.get_plate_count(); ++i) {
         PartPlate* plate = partplate_list.get_plate(i);
         if (plate == nullptr || plate->get_quadro_mode() != "farm" || !plate->is_slice_result_valid())
@@ -14473,7 +14474,7 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     }
     if (!has_error && !evt.cancelled()) {
         PartPlate* plate = partplate_list.get_curr_plate();
-        if (plate && plate->get_quadro_mode() == "farm") {
+        if (plate && plate->get_quadro_mode() == "farm" && quadro_calib_slice_fingerprint().empty()) {
             const QuadroFarmJob job = quadro_farm_get_job();
             if (job.profile.ok && !job.profile.fingerprint.empty())
                 quadro_calib_set_slice_fingerprint(job.profile.machine_id, job.profile.fingerprint);

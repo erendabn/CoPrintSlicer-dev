@@ -40,6 +40,7 @@
 // Xcode's GUI dependency file records this relative path. "libslic3r/QuadroFarm.hpp"
 // is omitted, so a QuadroFarm.hpp layout change would otherwise leave this file stale.
 #include "../../libslic3r/QuadroFarm.hpp"
+#include "../../libslic3r/QuadroCalibCache.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Utils.hpp"
 #include "PostProcessor.hpp"
@@ -295,6 +296,13 @@ void BackgroundSlicingProcess::process_fff()
         // the preview re-reads its moves and line offsets from the edited file. The rest of m_gcode_result,
         // including nozzle_group_result (consumed by the H2C print-dispatch nozzle mapping), is kept.
         const bool farm_mode = m_fff_print->config().quadro_production_mode.value == "farm";
+        if (farm_mode) {
+            const QuadroFarmJob job = quadro_farm_get_job();
+            m_farm_gcode_machine_id = job.profile.machine_id;
+            m_farm_gcode_fingerprint = job.profile.fingerprint;
+            if (job.profile.ok && !job.profile.fingerprint.empty())
+                quadro_calib_set_slice_fingerprint(job.profile.machine_id, job.profile.fingerprint);
+        }
         if (m_fff_print->is_BBL_printer() && !farm_mode) {
             try {
                 if (run_post_process_scripts(m_temp_output_path, false, "File", m_temp_output_path, m_fff_print->full_print_config()))
@@ -819,6 +827,8 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model& model, const Dyn
         }
     }
     Print::ApplyStatus invalidated = m_print->apply(*slice_model, new_config);
+    if (quadro_mode == "farm" && this->invalidate_stale_farm_gcode())
+        invalidated = PrintBase::APPLY_STATUS_INVALIDATED;
 
     // Orca: prevent resetting under gcode viewer mode
     if (invalidated != PrintBase::APPLY_STATUS_UNCHANGED) {
@@ -846,6 +856,47 @@ void BackgroundSlicingProcess::set_task(const PrintBase::TaskParams& params)
 {
     assert(m_print != nullptr);
     m_print->set_task(params);
+}
+
+bool BackgroundSlicingProcess::invalidate_farm_gcode_export()
+{
+    if (m_fff_print == nullptr || m_current_plate == nullptr || m_current_plate->get_quadro_mode() != "farm")
+        return false;
+
+    const bool export_done = m_fff_print->is_step_done(psGCodeExport);
+    if (export_done)
+        m_fff_print->set_gcode_file_invalidated();
+    bool finalize_invalidated = false;
+    {
+        std::scoped_lock<std::mutex> lock(m_print->state_mutex());
+        finalize_invalidated = this->invalidate_step(bspsGCodeFinalize);
+    }
+    const bool invalidated = export_done || finalize_invalidated;
+    if (invalidated && m_gcode_result != nullptr)
+        m_gcode_result->reset();
+    return invalidated;
+}
+
+bool BackgroundSlicingProcess::invalidate_stale_farm_gcode()
+{
+    if (m_fff_print == nullptr || m_current_plate == nullptr || m_current_plate->get_quadro_mode() != "farm")
+        return false;
+
+    std::string slice_id = m_farm_gcode_machine_id;
+    std::string slice_fp = m_farm_gcode_fingerprint;
+    if (slice_id.empty())
+        slice_id = quadro_calib_slice_dev_id();
+    if (slice_fp.empty())
+        slice_fp = quadro_calib_slice_fingerprint();
+    if (slice_id.empty() && slice_fp.empty())
+        return false;
+
+    const QuadroFarmJob job = quadro_farm_get_job();
+    const bool printer_changed = !slice_id.empty() && !job.profile.machine_id.empty() && slice_id != job.profile.machine_id;
+    const bool fingerprint_changed = !slice_fp.empty() && !job.profile.fingerprint.empty() && slice_fp != job.profile.fingerprint;
+    if (!printer_changed && !fingerprint_changed)
+        return false;
+    return this->invalidate_farm_gcode_export();
 }
 
 // Set the output path of the G-code.

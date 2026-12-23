@@ -156,6 +156,10 @@ public:
 	// Apply config over the print. Returns false, if the new config values caused any of the already
 	// processed steps to be invalidated, therefore the task will need to be restarted.
     PrintBase::ApplyStatus apply(const Model &model, const DynamicPrintConfig &config);
+	// Drop a finished Farm G-code export when the printer or its calibration changed.
+	// Slice, perimeter, infill and support steps stay valid.
+	bool invalidate_stale_farm_gcode();
+	bool invalidate_farm_gcode_export();
 	// After calling the apply() function, set_task() may be called to limit the task to be processed by process().
 	// This is useful for calculating SLA supports for a single object only.
 	void 		set_task(const PrintBase::TaskParams &params);
@@ -300,6 +304,9 @@ private:
 	// Temporary Farm unit. The user's Model is left unchanged.
 	Model m_farm_slice_model;
 	std::string m_farm_slice_key;
+	// Calibration that produced the current Farm G-code. Print::apply does not see it.
+	std::string m_farm_gcode_machine_id;
+	std::string m_farm_gcode_fingerprint;
 
     PrintState<BackgroundSlicingProcessStep, bspsCount>   	m_step_state;
 	bool                set_step_started(BackgroundSlicingProcessStep step);
