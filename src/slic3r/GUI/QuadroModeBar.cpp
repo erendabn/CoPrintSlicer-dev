@@ -4,6 +4,7 @@
 #include "DeviceManager.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
+#include "PartPlate.hpp"
 #include "format.hpp"
 #include "I18N.hpp"
 #include "Widgets/Button.hpp"
@@ -14,8 +15,12 @@
 #include "wxExtensions.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Utils.hpp"
 
 #include <nlohmann/json.hpp>
+#include <boost/algorithm/string.hpp>
+#include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
 
 #include <algorithm>
@@ -1223,6 +1228,87 @@ bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& targ
     status = _L("Printer calibration downloaded") + " " + from_u8(profile.fetched_at);
     out = std::move(profile);
     return true;
+}
+
+std::string quadro_farm_gcode_stem(PartPlate* plate)
+{
+    if (plate == nullptr)
+        return {};
+
+    Print* print = plate->fff_print();
+    std::string stem;
+    if (print != nullptr) {
+        try {
+            stem = print->output_filename();
+        } catch (const std::exception&) {
+            stem.clear();
+        }
+    }
+    stem = boost::filesystem::path(stem).filename().string();
+    if (boost::iends_with(stem, ".gcode"))
+        stem.resize(stem.size() - 6);
+
+    std::string duration;
+    if (print != nullptr && !print->print_statistics().estimated_normal_print_time.empty())
+        duration = short_time(print->print_statistics().estimated_normal_print_time);
+    if (duration.empty() && plate->get_slice_result() != nullptr) {
+        const float slice_time = plate->get_slice_result()->print_statistics.modes[0].time;
+        if (slice_time > 0.f)
+            duration = short_time(get_time_dhms(slice_time));
+    }
+
+    std::string model = stem;
+    if (!duration.empty() && stem.size() > duration.size() + 1 &&
+        stem.compare(stem.size() - duration.size(), duration.size(), duration) == 0 &&
+        stem[stem.size() - duration.size() - 1] == '_') {
+        const std::string prefix = stem.substr(0, stem.size() - duration.size() - 1);
+        const auto split = prefix.rfind('_');
+        model = split == std::string::npos ? prefix : prefix.substr(0, split);
+    }
+    if (model.empty())
+        model = "print";
+
+    std::string filament = "pla";
+    if (print != nullptr && !print->config().filament_type.values.empty() &&
+        !print->config().filament_type.values.front().empty())
+        filament = print->config().filament_type.values.front();
+    else if (wxGetApp().preset_bundle != nullptr) {
+        if (const auto* types = wxGetApp().preset_bundle->full_config().option<ConfigOptionStrings>("filament_type")) {
+            if (!types->values.empty() && !types->values.front().empty())
+                filament = types->values.front();
+        }
+    }
+
+    int copies = plate->get_quadro_farm_count();
+    const QuadroFarmJob job = quadro_farm_get_job();
+    if (job.plan.count > 0)
+        copies = job.plan.count;
+    if (copies < 1)
+        copies = 4;
+
+    auto clean = [](std::string value) {
+        boost::algorithm::to_lower(value);
+        for (char& ch : value) {
+            if (ch == ' ' || ch == '<' || ch == '>' || ch == '[' || ch == ']' || ch == ':' ||
+                ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*' || ch == '"')
+                ch = '_';
+        }
+        return value;
+    };
+
+    std::string name = clean(model) + "_" + clean(filament) + "_farm_x" + std::to_string(copies);
+    if (!duration.empty()) {
+        std::string pretty;
+        duration = clean(duration);
+        for (size_t i = 0; i < duration.size(); ++i) {
+            if (i > 0 && std::isdigit(static_cast<unsigned char>(duration[i])) &&
+                (duration[i - 1] == 'd' || duration[i - 1] == 'h' || duration[i - 1] == 'm'))
+                pretty += '_';
+            pretty += duration[i];
+        }
+        name += "_" + pretty;
+    }
+    return name;
 }
 
 bool quadro_farm_export_needs_reslice()

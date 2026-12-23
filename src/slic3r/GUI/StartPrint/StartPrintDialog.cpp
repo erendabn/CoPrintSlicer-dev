@@ -304,14 +304,20 @@ wxString start_print_failure_message(const std::string &error)
         + "\n" + wxString::FromUTF8(error);
 }
 
+wxString strip_gcode_extension(wxString name)
+{
+    while (name.Lower().EndsWith(".gcode"))
+        name.RemoveLast(6);
+    return name;
+}
+
 std::string remote_gcode_filename(const std::string &local_path)
 {
     wxFileName fn(from_u8(local_path));
-    wxString name = fn.GetFullName();
+    wxString name = strip_gcode_extension(fn.GetFullName());
     if (name.empty())
-        name = "print.gcode";
-    if (!name.Lower().EndsWith(".gcode"))
-        name += ".gcode";
+        name = "print";
+    name += ".gcode";
     return into_u8(name);
 }
 
@@ -1363,7 +1369,7 @@ void StartPrintDialog::build_ui()
     options_outer_sizer->Add(options_outer, 0, wxEXPAND);
 
     auto *options_row = new wxBoxSizer(wxHORIZONTAL);
-    options_row->Add(make_option_row(options_card, _L("Bed leveling"), m_bed_leveling), 0, wxRIGHT, FromDIP(18));
+    options_row->Add(make_option_row(options_card, _L("Bed leveling"), m_bed_leveling, &m_bed_leveling_label), 0, wxRIGHT, FromDIP(18));
     options_row->Add(make_option_row(options_card, _L("Flow calibration"), m_flow_calibration, &m_flow_calibration_label, false), 0, wxRIGHT, FromDIP(18));
     options_row->Add(make_option_row(options_card, _L("Timelapse"), m_timelapse, &m_timelapse_label, false), 0);
     options_card->SetSizer(new wxBoxSizer(wxVERTICAL));
@@ -1438,7 +1444,7 @@ void StartPrintDialog::bind_events()
             m_is_rename_mode = false;
             m_task_name_switch_panel->SetSelection(0);
             m_task_name_label->SetLabel(m_current_task_name);
-            m_task_name_normal_panel->Layout();
+            layout_task_name();
             return;
         }
         event.Skip();
@@ -1498,6 +1504,7 @@ void StartPrintDialog::on_task_name_enter()
         valid_type = NoValid;
     }
 
+    new_file_name = strip_gcode_extension(new_file_name);
     if (valid_type == Valid && new_file_name.empty()) {
         info_line  = _L("The name is not allowed to be empty.");
         valid_type = NoValid;
@@ -1523,14 +1530,32 @@ void StartPrintDialog::on_task_name_enter()
         msg_window.ShowModal();
         m_task_name_switch_panel->SetSelection(0);
         m_task_name_label->SetLabel(m_current_task_name);
-        m_task_name_normal_panel->Layout();
+        layout_task_name();
         return;
     }
 
     m_current_task_name = new_file_name;
+    m_task_name_user_edited = true;
     m_task_name_switch_panel->SetSelection(0);
     m_task_name_label->SetLabel(m_current_task_name);
-    m_task_name_normal_panel->Layout();
+    layout_task_name();
+}
+
+void StartPrintDialog::layout_task_name()
+{
+    if (m_task_name_label == nullptr)
+        return;
+    // macOS sizeToFit on an ellipsized NSTextField keeps the previous width, so the
+    // sizer leaves the edit button at the old name's position.
+    const wxSize extent = m_task_name_label->GetTextExtent(m_task_name_label->GetLabel());
+    const int max_w = FromDIP(420);
+    const int width = std::min(std::max(extent.x, 1), max_w);
+    m_task_name_label->SetMinSize(wxSize(width, -1));
+    m_task_name_label->InvalidateBestSize();
+    if (m_task_name_normal_panel != nullptr)
+        m_task_name_normal_panel->Layout();
+    if (m_task_name_switch_panel != nullptr)
+        m_task_name_switch_panel->Layout();
 }
 
 void StartPrintDialog::apply_mode_ui()
@@ -1558,10 +1583,12 @@ void StartPrintDialog::prepare(int print_plate_idx, bool upload_only)
     m_countdown_left = 0;
     if (farm_printer_locked())
         m_locked_machine_id = farm_slice_printer_id();
+    m_task_name_user_edited = false;
     apply_mode_ui();
     set_sending_ui(false);
     set_send_status(wxEmptyString);
     apply_farm_printer_lock();
+    apply_bed_leveling_mode();
 }
 
 void StartPrintDialog::prepare_from_storage(PrinterStoragePrintRequest request)
@@ -1607,7 +1634,10 @@ void StartPrintDialog::on_dpi_changed(const wxRect &suggested_rect)
 
 int StartPrintDialog::ShowModal()
 {
+    if (!m_prev_open_was_farm && m_bed_leveling != nullptr)
+        m_normal_bed_leveling = m_bed_leveling->GetValue();
     reset_print_options();
+    apply_bed_leveling_mode();
 
     if (m_storage_mode) {
         apply_storage_preview();
@@ -1646,6 +1676,9 @@ int StartPrintDialog::ShowModal()
     const int result = DPIDialog::ShowModal();
     m_refresh_timer.Stop();
     m_countdown_timer.Stop();
+    if (!farm_printer_locked() && m_bed_leveling != nullptr)
+        m_normal_bed_leveling = m_bed_leveling->GetValue();
+    m_prev_open_was_farm = farm_printer_locked();
     return result;
 }
 
@@ -1667,9 +1700,27 @@ void StartPrintDialog::lock_unavailable_print_options()
 
 void StartPrintDialog::reset_print_options()
 {
-    if (m_bed_leveling)
-        m_bed_leveling->SetValue(false);
     lock_unavailable_print_options();
+}
+
+void StartPrintDialog::apply_bed_leveling_mode()
+{
+    if (m_bed_leveling == nullptr)
+        return;
+    if (farm_printer_locked()) {
+        m_bed_leveling->SetValue(false);
+        m_bed_leveling->Enable(false);
+        if (m_bed_leveling_label != nullptr) {
+            style_muted_text(m_bed_leveling_label);
+            m_bed_leveling_label->Enable(false);
+        }
+        return;
+    }
+    m_bed_leveling->SetValue(m_normal_bed_leveling);
+    if (m_bed_leveling_label != nullptr) {
+        style_primary_text(m_bed_leveling_label);
+        m_bed_leveling_label->Enable(true);
+    }
 }
 
 void StartPrintDialog::apply_storage_locks()
@@ -1709,9 +1760,53 @@ void StartPrintDialog::apply_farm_printer_lock()
         m_farm_printer_note->GetParent()->Layout();
 }
 
+void StartPrintDialog::apply_farm_identity_mapping()
+{
+    if (!farm_printer_locked())
+        return;
+
+    PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
+    std::map<int, FilamentInfo> by_id;
+    if (plate != nullptr) {
+        for (const FilamentInfo &info : plate->get_slice_filaments_info())
+            by_id[info.id] = info;
+    }
+    for (const FilamentInfo &info : filament_rows_from_project()) {
+        if (!by_id.count(info.id))
+            by_id[info.id] = info;
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        if (m_filament_slots[i] == nullptr)
+            continue;
+        FilamentInfo info;
+        info.id = i;
+        info.type = "PLA";
+        auto it = by_id.find(i);
+        if (it != by_id.end())
+            info = it->second;
+
+        std::string display_type = info.type;
+        if (info.type == "PLA-S")
+            display_type = "Sup.PLA";
+        else if (info.type == "PA-S")
+            display_type = "Sup.PA";
+        else if (info.type == "ABS-S")
+            display_type = "Sup.ABS";
+
+        m_filament_slots[i]->set_model_slot_index(i);
+        m_filament_slots[i]->set_model_filament(display_type, parse_filament_colour(info.color));
+        m_filament_slots[i]->set_mapped_tool(i + 1);
+        m_filament_slots[i]->set_visible(true);
+        m_filament_slots[i]->set_input_enabled(false);
+    }
+    if (m_filament_slots[0] != nullptr && m_filament_slots[0]->GetParent() != nullptr)
+        m_filament_slots[0]->GetParent()->Layout();
+}
+
 void StartPrintDialog::apply_storage_preview()
 {
-    m_current_task_name = m_storage_request.display_name;
+    m_current_task_name = strip_gcode_extension(m_storage_request.display_name);
     if (m_current_task_name.empty())
         m_current_task_name = _L("Untitled");
     if (m_task_name_label != nullptr)
@@ -1719,6 +1814,7 @@ void StartPrintDialog::apply_storage_preview()
     if (m_task_name_switch_panel != nullptr)
         m_task_name_switch_panel->SetSelection(0);
     m_is_rename_mode = false;
+    layout_task_name();
 
     if (m_time_label != nullptr)
         m_time_label->SetLabel(m_storage_request.time_text.IsEmpty() ? _L("—") : m_storage_request.time_text);
@@ -1915,6 +2011,15 @@ std::string StartPrintDialog::tool_map_script() const
     // Current job mapping only. Unused slots stay as-is; END_PRINT / CANCEL_PRINT
     // restore identity in firmware.
     std::string script;
+    if (farm_printer_locked()) {
+        for (int i = 0; i < 4; ++i) {
+            if (!script.empty())
+                script += "\n";
+            script += "SET_TOOL_MAP LOGICAL=" + std::to_string(i) +
+                      " PHYSICAL=" + std::to_string(i);
+        }
+        return script;
+    }
     for (int i = 0; i < 4; ++i) {
         if (m_filament_slots[i] == nullptr || !m_filament_slots[i]->IsShown())
             continue;
@@ -1930,7 +2035,8 @@ std::string StartPrintDialog::tool_map_script() const
 
 std::string StartPrintDialog::print_state_script() const
 {
-    const int bed = (m_bed_leveling != nullptr && m_bed_leveling->GetValue()) ? 1 : 0;
+    const int bed = farm_printer_locked() ? 0 :
+        ((m_bed_leveling != nullptr && m_bed_leveling->GetValue()) ? 1 : 0);
     const int flow = (m_flow_calibration != nullptr && m_flow_calibration->GetValue()) ? 1 : 0;
     const int timelapse = (m_timelapse != nullptr && m_timelapse->GetValue()) ? 1 : 0;
     return std::string("SET_GCODE_VARIABLE MACRO=PRINT_STATE VARIABLE=bed_leveling VALUE=") + std::to_string(bed) +
@@ -1952,13 +2058,22 @@ void StartPrintDialog::set_sending_ui(bool sending)
     if (m_start_button != nullptr)
         m_start_button->Enable(false);
     if (m_bed_leveling != nullptr)
-        m_bed_leveling->Enable(!sending);
+        m_bed_leveling->Enable(!sending && !farm_printer_locked());
+    if (m_bed_leveling_label != nullptr) {
+        if (farm_printer_locked()) {
+            style_muted_text(m_bed_leveling_label);
+            m_bed_leveling_label->Enable(false);
+        } else {
+            style_primary_text(m_bed_leveling_label);
+            m_bed_leveling_label->Enable(!sending);
+        }
+    }
     if (m_options_section != nullptr)
         m_options_section->Enable(!sending);
     lock_unavailable_print_options();
     for (StartPrintFilamentSlot *slot : m_filament_slots) {
         if (slot != nullptr)
-            slot->set_input_enabled(!sending);
+            slot->set_input_enabled(!sending && !farm_printer_locked());
     }
     if (!sending)
         update_start_button_state();
@@ -2031,27 +2146,32 @@ void StartPrintDialog::refresh_from_plate()
 
     PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
 
-    wxString filename;
-    if (plate != nullptr) {
-        if (Print *print = plate->fff_print()) {
-            try {
-                filename = from_u8(print->output_filename());
-            } catch (const std::exception &) {
-                filename.clear();
+    if (!m_task_name_user_edited) {
+        wxString filename;
+        if (farm_printer_locked())
+            filename = from_u8(quadro_farm_gcode_stem(plate));
+        if (filename.empty() && plate != nullptr) {
+            if (Print *print = plate->fff_print()) {
+                try {
+                    filename = from_u8(print->output_filename());
+                } catch (const std::exception &) {
+                    filename.clear();
+                }
             }
         }
+        if (filename.empty())
+            filename = m_plater->get_export_gcode_filename(".gcode", true);
+        if (filename.empty())
+            filename = _L("Untitled");
+        m_current_task_name = strip_gcode_extension(wxFileName(filename).GetFullName());
+        m_current_task_name = from_u8(filter_characters(m_current_task_name.ToUTF8().data(), "<>[]:/\\|?*\""));
+        if (m_task_name_label != nullptr)
+            m_task_name_label->SetLabel(m_current_task_name);
+        if (m_task_name_switch_panel != nullptr)
+            m_task_name_switch_panel->SetSelection(0);
+        m_is_rename_mode = false;
+        layout_task_name();
     }
-    if (filename.empty())
-        filename = m_plater->get_export_gcode_filename(".gcode", true);
-    if (filename.empty())
-        filename = _L("Untitled") + ".gcode";
-    m_current_task_name = wxFileName(filename).GetFullName();
-    m_current_task_name = from_u8(filter_characters(m_current_task_name.ToUTF8().data(), "<>[]:/\\|?*\""));
-    if (m_task_name_label != nullptr)
-        m_task_name_label->SetLabel(m_current_task_name);
-    if (m_task_name_switch_panel != nullptr)
-        m_task_name_switch_panel->SetSelection(0);
-    m_is_rename_mode = false;
 
     if (m_target_printer_label != nullptr) {
         try {
@@ -2122,6 +2242,11 @@ void StartPrintDialog::refresh_from_plate()
             m_filament_slots[i]->set_visible(false);
     }
 
+    if (farm_printer_locked()) {
+        apply_farm_identity_mapping();
+        return;
+    }
+
     const std::vector<FilamentInfo> filaments = filament_rows_for_plate(plate);
     int ui_slot = 0;
     for (const FilamentInfo &info : filaments) {
@@ -2142,6 +2267,7 @@ void StartPrintDialog::refresh_from_plate()
         m_filament_slots[ui_slot]->set_model_filament(display_type, parse_filament_colour(info.color));
         m_filament_slots[ui_slot]->set_mapped_tool(ui_slot + 1);
         m_filament_slots[ui_slot]->set_visible(true);
+        m_filament_slots[ui_slot]->set_input_enabled(!m_sending);
         ++ui_slot;
     }
 
@@ -2278,7 +2404,7 @@ void StartPrintDialog::refresh_filament_printer_sides()
     }
     for (StartPrintFilamentSlot *slot : m_filament_slots) {
         if (slot != nullptr)
-            slot->set_input_enabled(!m_sending);
+            slot->set_input_enabled(!m_sending && !farm_printer_locked());
     }
     update_filament_mapping_hint();
     update_start_button_state();
@@ -2287,6 +2413,15 @@ void StartPrintDialog::refresh_filament_printer_sides()
 bool StartPrintDialog::has_unloaded_mapping() const
 {
     MachineObject *obj = selected_machine();
+    if (farm_printer_locked()) {
+        if (obj == nullptr)
+            return true;
+        for (int t = 0; t < 4; ++t) {
+            if (!query_printer_tool(obj, t).has_filament)
+                return true;
+        }
+        return false;
+    }
     for (int i = 0; i < 4; ++i) {
         if (m_filament_slots[i] == nullptr || !m_filament_slots[i]->IsShown())
             continue;
@@ -2337,12 +2472,22 @@ void StartPrintDialog::update_filament_mapping_hint()
         m_filament_hint->SetForegroundColour(ui_warning());
         return;
     }
+    if (farm_printer_locked()) {
+        m_filament_hint->SetLabel(_L("Farm Mode uses every head as itself. Mapping is fixed."));
+        m_filament_hint->SetForegroundColour(Ui::accent());
+        return;
+    }
     m_filament_hint->SetLabel(_L("Click the bottom row to change tool mapping."));
     m_filament_hint->SetForegroundColour(Ui::accent());
 }
 
 void StartPrintDialog::assign_tools_by_color()
 {
+    if (farm_printer_locked()) {
+        apply_farm_identity_mapping();
+        return;
+    }
+
     std::vector<int> visible;
     for (int i = 0; i < 4; ++i) {
         if (m_filament_slots[i] != nullptr && m_filament_slots[i]->IsShown())
@@ -2418,6 +2563,8 @@ void StartPrintDialog::sync_filaments_then_map(bool remap)
         dlg->m_filament_sync_done = true;
         if (dlg->m_storage_mode)
             dlg->fill_storage_filament_slots();
+        else if (dlg->farm_printer_locked())
+            dlg->apply_farm_identity_mapping();
         else if (remap && !dlg->m_user_mapped_tools)
             dlg->assign_tools_by_color();
         dlg->refresh_filament_printer_sides();
@@ -2449,7 +2596,7 @@ void StartPrintDialog::clear_stale_printer_filament_ui()
 
 void StartPrintDialog::show_tool_picker_for_slot(int model_slot, wxWindow *anchor)
 {
-    if (m_sending)
+    if (m_sending || farm_printer_locked())
         return;
     if (model_slot < 0 || anchor == nullptr)
         return;
@@ -2564,7 +2711,16 @@ void StartPrintDialog::update_start_button_state()
         Refresh();
     }
     if (m_bed_leveling)
-        m_bed_leveling->Enable(printer_ready);
+        m_bed_leveling->Enable(printer_ready && !farm_printer_locked());
+    if (m_bed_leveling_label != nullptr) {
+        if (farm_printer_locked()) {
+            style_muted_text(m_bed_leveling_label);
+            m_bed_leveling_label->Enable(false);
+        } else {
+            style_primary_text(m_bed_leveling_label);
+            m_bed_leveling_label->Enable(printer_ready);
+        }
+    }
     lock_unavailable_print_options();
 }
 

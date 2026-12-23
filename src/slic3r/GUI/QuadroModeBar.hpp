@@ -23,6 +23,8 @@ class wxStaticText;
 
 namespace Slic3r { namespace GUI {
 
+class PartPlate;
+
 class QuadroModeBar : public wxPanel
 {
 public:
@@ -157,6 +159,9 @@ bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& targ
 
 // After a freshness check: true when Farm G-code must be sliced again before export.
 bool quadro_farm_export_needs_reslice();
+
+// Farm G-code stem without ".gcode": <model>_<filament>_farm_x<copies>_<duration>.
+std::string quadro_farm_gcode_stem(PartPlate* plate);
 
 wxString quadro_farm_error_label(const std::string& code, const std::string& fallback);
 wxString quadro_calib_status_text();

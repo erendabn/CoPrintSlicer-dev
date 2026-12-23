@@ -121,11 +121,14 @@ private:
     void on_timer(wxTimerEvent &event);
     void on_task_name_edit(wxCommandEvent &event);
     void on_task_name_enter();
+    void layout_task_name();
     void reset_print_options();
     void apply_storage_preview();
     void apply_storage_locks();
     bool farm_printer_locked() const;
     void apply_farm_printer_lock();
+    void apply_farm_identity_mapping();
+    void apply_bed_leveling_mode();
     void fill_storage_filament_slots();
     void start_print_job();
     std::string tool_map_script() const;
@@ -155,6 +158,9 @@ private:
     TextInput      *m_task_name_input{nullptr};
     wxString        m_current_task_name;
     bool            m_is_rename_mode{false};
+    bool            m_task_name_user_edited{false};
+    bool            m_normal_bed_leveling{false};
+    bool            m_prev_open_was_farm{false};
     wxStaticText   *m_time_label{nullptr};
     wxStaticText   *m_weight_label{nullptr};
     wxStaticText   *m_target_printer_label{nullptr};
@@ -174,6 +180,7 @@ private:
     CheckBox *m_bed_leveling{nullptr};
     CheckBox *m_timelapse{nullptr};
     CheckBox *m_flow_calibration{nullptr};
+    wxStaticText *m_bed_leveling_label{nullptr};
     wxStaticText *m_timelapse_label{nullptr};
     wxStaticText *m_flow_calibration_label{nullptr};
 
