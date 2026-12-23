@@ -124,6 +124,8 @@ private:
     void reset_print_options();
     void apply_storage_preview();
     void apply_storage_locks();
+    bool farm_printer_locked() const;
+    void apply_farm_printer_lock();
     void fill_storage_filament_slots();
     void start_print_job();
     std::string tool_map_script() const;
@@ -163,6 +165,7 @@ private:
 
     ComboBox     *m_printer_combo{nullptr};
     Button       *m_refresh_button{nullptr};
+    wxStaticText *m_farm_printer_note{nullptr};
     wxStaticText *m_printer_status{nullptr};
     std::array<PrinterToolSwatch *, 4> m_printer_tool_swatches{};
 

@@ -9,6 +9,8 @@
 #include "../PrinterWebView.hpp"
 #include "../PartPlate.hpp"
 #include "../Plater.hpp"
+#include "../QuadroModeBar.hpp"
+#include "../../libslic3r/QuadroCalibCache.hpp"
 #include "../DeviceManager.hpp"
 #include "../DeviceCore/DevManager.h"
 #include "../DeviceCore/DevFilaSystem.h"
@@ -125,6 +127,20 @@ PartPlate *plate_for_dialog(Plater *plater, int print_plate_idx)
 bool plate_ready_for_device_print(PartPlate *plate)
 {
     return plate && plate->is_slice_result_valid() && plate->is_valid_gcode_file();
+}
+
+bool farm_plate_locked(Plater *plater, int print_plate_idx)
+{
+    PartPlate *plate = plate_for_dialog(plater, print_plate_idx);
+    return plate != nullptr && plate->get_quadro_mode() == "farm";
+}
+
+std::string farm_slice_printer_id()
+{
+    std::string id = quadro_calib_slice_dev_id();
+    if (id.empty())
+        id = quadro_selected_printer_id();
+    return id;
 }
 
 std::string moonraker_base_url(const MachineObject *obj)
@@ -1280,6 +1296,11 @@ void StartPrintDialog::build_ui()
     printer_row->AddSpacer(FromDIP(12));
     printer_sizer->Add(printer_row, 0, wxEXPAND | wxTOP, FromDIP(8));
 
+    m_farm_printer_note = new wxStaticText(printer_card, wxID_ANY, wxEmptyString);
+    style_muted_text(m_farm_printer_note);
+    m_farm_printer_note->Hide();
+    printer_sizer->Add(m_farm_printer_note, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
+
     m_printer_status = new wxStaticText(printer_card, wxID_ANY, wxEmptyString);
     printer_sizer->Add(m_printer_status, 0, wxALL, FromDIP(12));
     printer_card->SetSizer(printer_sizer);
@@ -1535,9 +1556,12 @@ void StartPrintDialog::prepare(int print_plate_idx, bool upload_only)
     m_print_target_dev_id.clear();
     m_countdown_timer.Stop();
     m_countdown_left = 0;
+    if (farm_printer_locked())
+        m_locked_machine_id = farm_slice_printer_id();
     apply_mode_ui();
     set_sending_ui(false);
     set_send_status(wxEmptyString);
+    apply_farm_printer_lock();
 }
 
 void StartPrintDialog::prepare_from_storage(PrinterStoragePrintRequest request)
@@ -1598,6 +1622,7 @@ int StartPrintDialog::ShowModal()
         refresh_from_plate();
     }
     refresh_printer_list();
+    apply_farm_printer_lock();
     m_user_mapped_tools = false;
     m_filament_sync_done = false;
     if (!m_upload_only && printer_view_has_loaded_filaments()) {
@@ -1650,7 +1675,7 @@ void StartPrintDialog::reset_print_options()
 void StartPrintDialog::apply_storage_locks()
 {
     if (m_printer_combo != nullptr)
-        m_printer_combo->Enable(!m_storage_mode && !m_sending);
+        m_printer_combo->Enable(!m_storage_mode && !farm_printer_locked() && !m_sending);
     if (m_refresh_button != nullptr)
         m_refresh_button->Show(!m_storage_mode);
     if (m_task_name_edit_button != nullptr)
@@ -1659,6 +1684,29 @@ void StartPrintDialog::apply_storage_locks()
         m_task_name_normal_panel->Layout();
     if (m_printer_combo != nullptr && m_printer_combo->GetParent() != nullptr)
         m_printer_combo->GetParent()->Layout();
+}
+
+bool StartPrintDialog::farm_printer_locked() const
+{
+    return !m_storage_mode && farm_plate_locked(m_plater, m_print_plate_idx);
+}
+
+void StartPrintDialog::apply_farm_printer_lock()
+{
+    const bool locked = farm_printer_locked();
+    if (m_printer_combo != nullptr)
+        m_printer_combo->Enable(!locked && !m_storage_mode && !m_sending);
+    if (m_farm_printer_note == nullptr)
+        return;
+    if (!locked) {
+        m_farm_printer_note->Hide();
+        return;
+    }
+    m_farm_printer_note->SetLabel(_L("Farm G-code is made for this printer. Change the printer in the Farm panel."));
+    m_farm_printer_note->Wrap(FromDIP(480));
+    m_farm_printer_note->Show();
+    if (m_farm_printer_note->GetParent() != nullptr)
+        m_farm_printer_note->GetParent()->Layout();
 }
 
 void StartPrintDialog::apply_storage_preview()
@@ -1894,7 +1942,7 @@ void StartPrintDialog::set_sending_ui(bool sending)
 {
     m_sending = sending;
     if (m_printer_combo != nullptr)
-        m_printer_combo->Enable(!sending && !m_storage_mode);
+        m_printer_combo->Enable(!sending && !m_storage_mode && !farm_printer_locked());
     if (m_refresh_button != nullptr)
         m_refresh_button->Enable(!sending);
     if (m_task_name_edit_button != nullptr)
@@ -2118,7 +2166,7 @@ void StartPrintDialog::refresh_printer_list()
             for (const auto &it : machines) {
                 if (it.second == nullptr)
                     continue;
-                if (m_storage_mode && !m_locked_machine_id.empty() && it.first != m_locked_machine_id)
+                if (!m_locked_machine_id.empty() && it.first != m_locked_machine_id)
                     continue;
                 const auto already_added = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
                     return entry.first == it.first;
@@ -2140,31 +2188,40 @@ void StartPrintDialog::refresh_printer_list()
     for (size_t i = 0; i < entries.size(); ++i) {
         m_printer_ids.push_back(entries[i].first);
         m_printer_combo->Append(entries[i].second);
-        if (!previous_id.empty() && entries[i].first == previous_id)
-            selected_index = static_cast<int>(i);
-    }
-
-    MachineObject *current = dev_manager ? dev_manager->get_selected_machine() : nullptr;
-    if (selected_index == wxNOT_FOUND && current != nullptr) {
-        const std::string current_id = current->get_dev_id();
-        for (size_t i = 0; i < m_printer_ids.size(); ++i) {
-            if (m_printer_ids[i] == current_id) {
+        if (farm_printer_locked()) {
+            if (!m_locked_machine_id.empty() && entries[i].first == m_locked_machine_id)
                 selected_index = static_cast<int>(i);
-                break;
-            }
+        } else if (!previous_id.empty() && entries[i].first == previous_id) {
+            selected_index = static_cast<int>(i);
         }
     }
 
-    if (selected_index != wxNOT_FOUND)
-        m_printer_combo->SetSelection(selected_index);
-    else if (!m_printer_ids.empty())
-        selected_index = 0;
+    if (!farm_printer_locked()) {
+        MachineObject *current = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+        if (selected_index == wxNOT_FOUND && current != nullptr) {
+            const std::string current_id = current->get_dev_id();
+            for (size_t i = 0; i < m_printer_ids.size(); ++i) {
+                if (m_printer_ids[i] == current_id) {
+                    selected_index = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+
+        if (selected_index != wxNOT_FOUND)
+            m_printer_combo->SetSelection(selected_index);
+        else if (!m_printer_ids.empty())
+            selected_index = 0;
+    }
 
     if (selected_index != wxNOT_FOUND && selected_index < static_cast<int>(m_printer_ids.size()))
         m_printer_combo->SetSelection(selected_index);
 
-    if (dev_manager && selected_index != wxNOT_FOUND && selected_index < static_cast<int>(m_printer_ids.size()) && !m_storage_mode)
+    if (dev_manager && selected_index != wxNOT_FOUND && selected_index < static_cast<int>(m_printer_ids.size()) &&
+        !m_storage_mode && !farm_printer_locked())
         dev_manager->set_selected_machine(m_printer_ids[selected_index]);
+
+    apply_farm_printer_lock();
 }
 
 MachineObject *StartPrintDialog::selected_machine() const
@@ -2174,6 +2231,13 @@ MachineObject *StartPrintDialog::selected_machine() const
         return nullptr;
 
     int selection = m_printer_combo->GetSelection();
+    if (farm_printer_locked()) {
+        if (selection >= 0 && selection < static_cast<int>(m_printer_ids.size()))
+            return find_machine_by_id(dev_manager, m_printer_ids[selection]);
+        if (!m_locked_machine_id.empty())
+            return find_machine_by_id(dev_manager, m_locked_machine_id);
+        return nullptr;
+    }
     if (selection < 0 && !m_printer_ids.empty())
         selection = 0;
     if (selection >= 0 && selection < static_cast<int>(m_printer_ids.size()))
@@ -2434,8 +2498,11 @@ void StartPrintDialog::update_printer_status()
                 continue;
             m_printer_tool_swatches[i]->set_tool(wxNullColour, false);
         }
-        
-        m_printer_status->SetLabel(_L("No printer selected."));
+
+        if (farm_printer_locked())
+            m_printer_status->SetLabel(_L("The printer this Farm G-code was sliced for is offline or not in the printer list."));
+        else
+            m_printer_status->SetLabel(_L("No printer selected."));
         m_printer_status->SetForegroundColour(Ui::danger());
         return;
     }
@@ -2454,7 +2521,10 @@ void StartPrintDialog::update_printer_status()
     }
 
     if (!obj->is_online()) {
-        m_printer_status->SetLabel(_L("Printer is offline."));
+        if (farm_printer_locked())
+            m_printer_status->SetLabel(_L("The printer this Farm G-code was sliced for is offline or not in the printer list."));
+        else
+            m_printer_status->SetLabel(_L("Printer is offline."));
         m_printer_status->SetForegroundColour(Ui::danger());
         return;
     }
@@ -2481,7 +2551,9 @@ void StartPrintDialog::update_start_button_state()
     const bool printer_connected = obj && obj->is_online();
     const bool printer_ready = printer_connected && (m_upload_only || !obj->is_in_printing());
     const bool mapping_ready = m_upload_only || (m_filament_sync_done && !has_unloaded_mapping());
-    const bool can_start = slice_ready && printer_ready && mapping_ready;
+    const bool farm_printer_ready = !farm_printer_locked() ||
+        (!m_locked_machine_id.empty() && obj != nullptr && obj->get_dev_id() == m_locked_machine_id && obj->is_online());
+    const bool can_start = slice_ready && printer_ready && mapping_ready && farm_printer_ready;
     m_start_button->Enable(can_start);
     if (m_filament_section != nullptr && m_filament_section->IsShown() == m_upload_only)
         m_filament_section->Show(!m_upload_only);
@@ -2507,7 +2579,7 @@ void StartPrintDialog::on_refresh_printers(wxCommandEvent &)
 
 void StartPrintDialog::on_printer_changed(wxCommandEvent &)
 {
-    if (m_storage_mode || m_sending)
+    if (m_storage_mode || m_sending || farm_printer_locked())
         return;
     auto *dev_manager = wxGetApp().getDeviceManager();
     const int selection = m_printer_combo->GetSelection();
