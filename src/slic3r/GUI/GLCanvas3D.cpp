@@ -1687,6 +1687,11 @@ GLCanvas3D::GLCanvas3D(wxGLCanvas* canvas, Bed3D &bed)
 
     m_selection.set_volumes(&m_volumes.volumes);
 
+    // Canvas cameras start front-top like Plater's camera. Otherwise the
+    // panel switch in Plater (load_camera_view) copies this default iso view
+    // over the "topfront" set at startup.
+    camera.select_view("topfront");
+
     const wxString alt   = GUI::shortkey_alt_prefix();
 
     m_shortcuts_assembly_view = {
