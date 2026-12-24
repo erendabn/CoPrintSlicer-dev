@@ -211,7 +211,7 @@ if (WIN32)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -municode")
     endif()
 
-    add_executable(CoPrintSlicer_app_gui WIN32 CoPrintSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/CoPrintSlicer.rc)
+    add_executable(CoPrintSlicer_app_gui WIN32 OrcaSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/CoPrintSlicer.rc)
     # Generate debug symbols even in release mode.
     if(MSVC)
         target_link_options(CoPrintSlicer_app_gui PUBLIC "$<$<CONFIG:RELEASE>:/DEBUG>")
