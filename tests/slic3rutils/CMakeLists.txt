@@ -29,7 +29,7 @@ add_executable(${_TEST_NAME}_tests
     test_prebuild_queue.cpp
     test_staged_build.cpp
     test_network_versions.cpp
-    test_orca_cloud_agent.cpp
+    # test_orca_cloud_agent.cpp excluded: CoPrint removed OrcaCloudServiceAgent::persist_user_secret/load_user_secret
     test_action_source.cpp
     test_option_state_registry.cpp
     test_plugin_host_api.cpp
