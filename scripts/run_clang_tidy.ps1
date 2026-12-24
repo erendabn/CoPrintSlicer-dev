@@ -175,14 +175,14 @@ if (-not $DepsDir -and (Test-Path $Cache)) {
     if ($m) { $DepsDir = $m.Matches[0].Groups[1].Value }
 }
 if (-not $DepsDir) {
-    if (Test-Path "deps\build$Suffix\OrcaSlicer_dep") {
+    if (Test-Path "deps\build$Suffix\CoPrintSlicer_dep") {
         $DepsDir = "deps\build$Suffix"
-    } elseif (Test-Path "deps\build-clang$Suffix\OrcaSlicer_dep") {
+    } elseif (Test-Path "deps\build-clang$Suffix\CoPrintSlicer_dep") {
         $DepsDir = "deps\build-clang$Suffix"
     }
 }
 if ($DepsDir -and ($DepsDir -match 'clang')) { $Compiler = "clang-cl" }
-if (-not $DepsDir -or -not (Test-Path (Join-Path $DepsDir "OrcaSlicer_dep"))) {
+if (-not $DepsDir -or -not (Test-Path (Join-Path $DepsDir "CoPrintSlicer_dep"))) {
     $BuildDeps = "build_win.bat -d --arch $Arch"
     Write-Host "OrcaSlicer's dependencies are not built."
     if (Ask "Build them now with $BuildDeps? This takes a while.") {

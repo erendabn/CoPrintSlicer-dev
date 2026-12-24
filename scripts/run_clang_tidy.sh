@@ -206,7 +206,7 @@ case "$DEPS_DIR" in
     *) DEPS_DIR="$ROOT/$DEPS_DIR" ;;
 esac
 
-if [ ! -d "$DEPS_DIR/OrcaSlicer_dep/usr/local" ]; then
+if [ ! -d "$DEPS_DIR/CoPrintSlicer_dep/usr/local" ]; then
     echo "OrcaSlicer's dependencies are not built in $DEPS_DIR."
     if ask "Build them now with $BUILD_DEPS_CMD? This takes a while."; then
         $BUILD_DEPS_CMD

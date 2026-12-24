@@ -313,21 +313,21 @@ $cases = @(
     # so the pack falls back to the bsdtar Windows ships. Either is correct;
     # what matters is that one is chosen and handed the right names.
     @{ Name = '-p packs the deps tree with whichever archiver is usable'; Args = @('-d', '-p')
-       Match = @('^\+ .*(7z\.exe a|tar\.exe -a -c -f) OrcaSlicer_dep_win-\S+\.zip OrcaSlicer_dep$') }
+       Match = @('^\+ .*(7z\.exe a|tar\.exe -a -c -f) CoPrintSlicer_dep_win-\S+\.zip CoPrintSlicer_dep$') }
     # The bundle is only good for what built it, so it carries the same three
     # axes as the tree. Release x64 on cl keeps the historical plain name.
     @{ Name = 'the bundle name carries compiler and deps flavour'; Args = @('-p', '-l', '--config', 'debug', '--arch', 'arm64')
-       Contains = @('OrcaSlicer_dep_win-ARM64-clang-dbg_') }
+       Contains = @('CoPrintSlicer_dep_win-ARM64-clang-dbg_') }
     @{ Name = 'a relwithdebinfo pack is the release bundle'; Args = @('-p', '--config', 'relwithdebinfo')
-       Contains = @('OrcaSlicer_dep_win-x64_')
+       Contains = @('CoPrintSlicer_dep_win-x64_')
        NotContains = @('-dbg', 'dbginfo') }
     @{ Name = 'a plain release bundle keeps its old name'; Args = @('-p')
-       Contains = @('OrcaSlicer_dep_win-x64_')
+       Contains = @('CoPrintSlicer_dep_win-x64_')
        NotContains = @('-clang', '-Release') }
     @{ Name = 'the bundle is stamped with today, not a shuffled date'; Args = @('-p')
        DateStampedZip = $true }
     # powershell.exe is not in System32 itself, so a trimmed PATH used to
-    # leave the stamp empty and the bundle named OrcaSlicer_dep_win-x64_.zip.
+    # leave the stamp empty and the bundle named CoPrintSlicer_dep_win-x64_.zip.
     @{ Name = 'the bundle is stamped even with a bare PATH'; Args = @('-p')
        Env = @{ PATH = 'C:\Windows\system32;C:\Windows' }
        DateStampedZip = $true }

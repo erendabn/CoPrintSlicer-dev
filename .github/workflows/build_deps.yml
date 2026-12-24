@@ -159,15 +159,15 @@ jobs:
       #   if: runner.os == 'macOS'
       #   uses: actions/upload-artifact@v6
       #   with:
-      #     name: OrcaSlicer_dep_mac_${{ env.date }}
-      #     path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep*.tar.gz
+      #     name: CoPrintSlicer_dep_mac_${{ env.date }}
+      #     path: ${{ github.workspace }}/deps/build/CoPrintSlicer_dep*.tar.gz
 
       # - name: Upload Windows artifacts
       #   if: runner.os == 'Windows'
       #   uses: actions/upload-artifact@v6
       #   with:
-      #     name: OrcaSlicer_dep_win64_${{ env.date }}
-      #     path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep*.zip
+      #     name: CoPrintSlicer_dep_win64_${{ env.date }}
+      #     path: ${{ github.workspace }}/deps/build/CoPrintSlicer_dep*.zip
 
       # - name: Upload Ubuntu artifacts
       #   if: runner.os == 'Linux' && !env.ACT
@@ -175,8 +175,8 @@ jobs:
       #     ubuntu-ver: '2404'
       #   uses: actions/upload-artifact@v6
       #   with:
-      #     name: OrcaSlicer_dep_ubuntu_${{ env.ubuntu-ver }}_${{ env.date }}
-      #     path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep_ubuntu_*.tar.gz
+      #     name: CoPrintSlicer_dep_ubuntu_${{ env.ubuntu-ver }}_${{ env.date }}
+      #     path: ${{ github.workspace }}/deps/build/CoPrintSlicer_dep_ubuntu_*.tar.gz
 
   build_orca:
     name: Build CoPrintSlicer

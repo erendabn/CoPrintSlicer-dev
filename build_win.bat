@@ -683,7 +683,7 @@ if "%pack_deps%" == "ON" (
     set "dep_variant=%arch%"
     if "%use_clang_cl%" == "ON" set "dep_variant=!dep_variant!-clang"
     set "dep_variant=!dep_variant!!dep_flavour!"
-    echo Packing the dependencies: OrcaSlicer_dep_win-!dep_variant!_!build_date!.zip
+    echo Packing the dependencies: CoPrintSlicer_dep_win-!dep_variant!_!build_date!.zip
 
     REM tools\7z.exe loads its codecs from a 7z.dll, and the repo does not
     REM carry one, so it can only archive on a machine that has 7-Zip
@@ -700,10 +700,10 @@ if "%pack_deps%" == "ON" (
         goto :die
     )
 
-    call :print_and_run !zipper! OrcaSlicer_dep_win-!dep_variant!_!build_date!.zip OrcaSlicer_dep
+    call :print_and_run !zipper! CoPrintSlicer_dep_win-!dep_variant!_!build_date!.zip CoPrintSlicer_dep
     %error_check%
     REM endlocal is about to discard the name, so carry the path out with it.
-    for %%z in ("!DEP_TREE_PACK!\OrcaSlicer_dep_win-!dep_variant!_!build_date!.zip") do endlocal & set "bundle=%%~fz"
+    for %%z in ("!DEP_TREE_PACK!\CoPrintSlicer_dep_win-!dep_variant!_!build_date!.zip") do endlocal & set "bundle=%%~fz"
 )
 
 if "%build_slicer%" == "ON" (
@@ -734,7 +734,7 @@ if "%build_slicer%" == "ON" (
     REM package resolution. Name it here instead. Skipped when -d is about to
     REM build it in this same run, and under a dry run, which configures
     REM nothing and must not depend on what happens to be on the machine.
-    if not "%dry_run%" == "ON" if not "%no_configure%" == "ON" if not "%build_deps%" == "ON" if not exist "!DEP_TREE!\OrcaSlicer_dep\usr\local\" (
+    if not "%dry_run%" == "ON" if not "%no_configure%" == "ON" if not "%build_deps%" == "ON" if not exist "!DEP_TREE!\CoPrintSlicer_dep\usr\local\" (
         for %%p in ("!DEP_TREE!") do set "die_reason=Dependencies not found at %%~fp"
         set "die_hint=Build them with build_win.bat -d!recall!."
         REM Only worth suggesting to someone who did not name a tree.

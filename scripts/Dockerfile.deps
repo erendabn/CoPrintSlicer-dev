@@ -70,12 +70,12 @@ RUN ./build_linux.sh -u
 # the compile fast while leaving the machine usable. Pair with `docker build --memory`.
 RUN ./build_linux.sh -dr -j 12
 
-# Compatibility symlink. This deps tree installs into deps/build/OrcaSlicer_dep/, while the
+# Compatibility symlink. This deps tree installs into deps/build/CoPrintSlicer_dep/, while the
 # orcacad_buildcache volume was configured against the previous image, whose prefix was
 # deps/build/destdir/. Those paths are baked as absolute strings into the app's CMakeCache, so
 # without this symlink a rebuild on the new image reconfigures from scratch — hours of compile
 # to change one directory name. Same tree, two names.
-RUN ln -sfn /OrcaSlicer/deps/build/OrcaSlicer_dep /OrcaSlicer/deps/build/destdir
+RUN ln -sfn /OrcaSlicer/deps/build/CoPrintSlicer_dep /OrcaSlicer/deps/build/destdir
 
 # The rig's GUI runtime. This used to arrive for free because orcacad-deps was layered on
 # snapmaker-deps; that lineage is Trap 1 in docs/rig_build_traps.md (a baked project(Snapmaker_Orca)
