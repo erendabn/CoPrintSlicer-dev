@@ -340,7 +340,7 @@ jobs:
           !.flatpak-builder/ccache
         key: ${{ steps.fp_cache_key.outputs.key }}
         restore-keys: flatpak-builder-${{ matrix.variant.arch }}-
-    # Compiler cache for the OrcaSlicer module, as in build_orca.yml. Pull
+    # Compiler cache for the CoPrintSlicer module, as in build_orca.yml. Pull
     # requests only restore it; every other run (main, release branches, the
     # nightly, a dispatch) saves it. orca_deps stays on the state cache above.
     - name: Name the compiler cache leg
@@ -363,7 +363,7 @@ jobs:
       shell: bash
     # flatpak-builder reuses a module from its cache when the definition and
     # sources are unchanged, so a re-run of the same commit would skip the
-    # OrcaSlicer module and ship no test asset. A per-run value in that module's
+    # CoPrintSlicer module and ship no test asset. A per-run value in that module's
     # env keeps it rebuilding; orca_deps stays cached, and the compiler cache
     # still serves the rebuild. run-tests on the same module builds the test
     # binaries.
@@ -480,7 +480,7 @@ jobs:
     - name: Package flatpak test asset
       shell: bash
       run: |
-        d=$(ls -d .flatpak-builder/build/OrcaSlicer-* | tail -1)
+        d=$(ls -d .flatpak-builder/build/CoPrintSlicer-* | tail -1)
         find "$d/build_flatpak" -mindepth 1 -maxdepth 1 ! -name tests -exec rm -rf {} +
         # Strip debug info (the SDK builds with -g, only the app gets stripped);
         # the bounds checks are compiled in, so a stripped exe still catches them.

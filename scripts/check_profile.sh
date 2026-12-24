@@ -91,7 +91,7 @@ Options:
   -v, --vendor NAME    check only this vendor, named after its <Vendor>.json (e.g. "Co Print")
       --base REF       the git ref version_bump compares the tree with (default: where the
                        branch left upstream/main, else origin/main)
-      --validator BIN  OrcaSlicer_profile_validator to use; also \$ORCA_PROFILE_VALIDATOR.
+      --validator BIN  CoPrintSlicer_profile_validator to use; also \$ORCA_PROFILE_VALIDATOR.
                        Default: the local build*/ Release build (then RelWithDebInfo, then
                        Debug) for this architecture, else the nightly release build is
                        downloaded for this platform
@@ -302,16 +302,16 @@ is_foreign_arch_dir() {
     return 1
 }
 
-# First locally built OrcaSlicer_profile_validator, in the order above. macOS puts it in an .app
+# First locally built CoPrintSlicer_profile_validator, in the order above. macOS puts it in an .app
 # bundle, Linux and Windows next to the other binaries.
 find_local_validator() {
     local dir candidate foreign=""
     while IFS= read -r dir; do
         [ -d "${dir}" ] || continue
         for candidate in \
-            "${dir}/OrcaSlicer_profile_validator" \
-            "${dir}/OrcaSlicer_profile_validator.exe" \
-            "${dir}/OrcaSlicer_profile_validator.app/Contents/MacOS/OrcaSlicer_profile_validator"; do
+            "${dir}/CoPrintSlicer_profile_validator" \
+            "${dir}/CoPrintSlicer_profile_validator.exe" \
+            "${dir}/CoPrintSlicer_profile_validator.app/Contents/MacOS/CoPrintSlicer_profile_validator"; do
             [ -f "${candidate}" ] && [ -x "${candidate}" ] || continue
             if ! is_foreign_arch_dir "${dir#"${REPO_ROOT}"/}"; then
                 printf '%s\n' "${candidate}"

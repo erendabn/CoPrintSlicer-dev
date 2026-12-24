@@ -231,7 +231,7 @@ jobs:
         shell: bash
         # The bundle was already packed from resources/, so the caches have to be
         # installed into it here; the source tree keeps its JSONs for later jobs.
-        run: ./scripts/build_preset_cache.sh -b build/${{ inputs.arch }} build/${{ inputs.arch }}/OrcaSlicer/OrcaSlicer.app/Contents/Resources/profiles
+        run: ./scripts/build_preset_cache.sh -b build/${{ inputs.arch }} build/${{ inputs.arch }}/CoPrintSlicer/CoPrintSlicer.app/Contents/Resources/profiles
 
       - name: Pack macOS app bundle ${{ inputs.arch }}
         if: runner.os == 'macOS' && !inputs.macos-combine-only
@@ -542,7 +542,7 @@ jobs:
         shell: cmd
         # Shipped into both the already-installed tree (portable zip, MSIX) and
         # the checkout cpack re-installs from when it builds the NSIS installer.
-        run: scripts\build_preset_cache.bat --prune-source "%BUILD_DIR%" "resources\profiles" "%BUILD_DIR%\OrcaSlicer\resources\profiles"
+        run: scripts\build_preset_cache.bat --prune-source "%BUILD_DIR%" "resources\profiles" "%BUILD_DIR%\CoPrintSlicer\resources\profiles"
 
       # Taken after the build because the token lasts an hour, which covers signing, the installer
       # build and the checks.
@@ -565,8 +565,8 @@ jobs:
         env:
           ORCA_SIGN_TOKEN: ${{ steps.codesign_auth.outputs.access_token }}
         run: |
-          $paths = @("$env:BUILD_DIR/OrcaSlicer")
-          foreach ($extra in 'build/src/Release/OrcaSlicer_profile_validator.exe', "$env:RUNNER_TEMP/nsis/Plugins") {
+          $paths = @("$env:BUILD_DIR/CoPrintSlicer")
+          foreach ($extra in 'build/src/Release/CoPrintSlicer_profile_validator.exe', "$env:RUNNER_TEMP/nsis/Plugins") {
             if (Test-Path $extra) { $paths += $extra }
           }
           ./scripts/sign_windows.ps1 -Path $paths
@@ -610,10 +610,10 @@ jobs:
         timeout-minutes: 20
         shell: pwsh
         run: |
-          $paths = @("$env:BUILD_DIR/OrcaSlicer")
-          $validator = 'build/src/Release/OrcaSlicer_profile_validator.exe'
+          $paths = @("$env:BUILD_DIR/CoPrintSlicer")
+          $validator = 'build/src/Release/CoPrintSlicer_profile_validator.exe'
           if (Test-Path $validator) { $paths += $validator }
-          $installer = Get-ChildItem "$env:BUILD_DIR/OrcaSlicer_Windows_Installer_*.exe" | Select-Object -First 1
+          $installer = Get-ChildItem "$env:BUILD_DIR/CoPrintSlicer_Windows_Installer_*.exe" | Select-Object -First 1
           if ($installer) {
             $payload = Join-Path $env:RUNNER_TEMP 'installer-payload'
             & 'C:/Program Files/7-Zip/7z.exe' x -y "-o$payload" $installer.FullName | Out-Null
@@ -657,7 +657,7 @@ jobs:
           name: PDB
           path: ${{ github.workspace }}/build/src/Release/Debug_PDB_${{ env.ver }}_for_developers_only.7z
 
-      - name: Upload OrcaSlicer_profile_validator Win
+      - name: Upload CoPrintSlicer_profile_validator Win
         if: runner.os == 'Windows' && inputs.arch != 'arm64' && !vars.SELF_HOSTED
         uses: actions/upload-artifact@v7
         with:

@@ -66,7 +66,7 @@
     upstream/main, else origin/main).
 
 .PARAMETER Validator
-    OrcaSlicer_profile_validator.exe to use; also $env:ORCA_PROFILE_VALIDATOR. Default: the local
+    CoPrintSlicer_profile_validator.exe to use; also $env:ORCA_PROFILE_VALIDATOR. Default: the local
     build*\ Release build (then RelWithDebInfo, MinSizeRel, Debug) for this architecture, else
     the nightly release build is downloaded.
 
@@ -357,14 +357,14 @@ function Get-ExeArch([string] $Path) {
     } catch { '' }
 }
 
-# First locally built OrcaSlicer_profile_validator.exe, in the order above. An x86 build, and on
+# First locally built CoPrintSlicer_profile_validator.exe, in the order above. An x86 build, and on
 # ARM64 an x64 one, is kept only as a fallback: it runs, but emulated. An ARM64 build on an x64
 # host does not run at all and is never offered.
 function Find-LocalValidator {
     $emulated = ''
     foreach ($pattern in (Get-ValidatorSearchDirs)) {
         foreach ($dir in @(Resolve-Path -Path $pattern -ErrorAction SilentlyContinue)) {
-            $candidate = Join-Path $dir.Path 'OrcaSlicer_profile_validator.exe'
+            $candidate = Join-Path $dir.Path 'CoPrintSlicer_profile_validator.exe'
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
             $arch = Get-ExeArch $candidate
             if (-not $arch -or $arch -eq $HostArch) { return $candidate }
