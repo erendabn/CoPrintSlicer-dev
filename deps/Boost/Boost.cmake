@@ -51,6 +51,7 @@ orcaslicer_add_cmake_project(Boost
         -DBUILD_TESTING:BOOL=OFF
         -DBOOST_IOSTREAMS_ENABLE_BZIP2:BOOL=OFF # avoid libbz2 soname differences in AppImage builds
         -DBOOST_IOSTREAMS_ENABLE_ZSTD:BOOL=OFF
+        -DBOOST_IOSTREAMS_ENABLE_LZMA:BOOL=OFF # macOS CI: the app's configure can't see the LZMA Boost found
         "${_context_abi_line}"
         "${_context_arch_line}"
         "${_context_impl_line}"

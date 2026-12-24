@@ -973,7 +973,7 @@ void QuadroFarmBox::sync(int count, int fit_count, const wxString& unit, const w
     m_unit->Show(!empty_plate && !unit.empty());
     m_plate->SetLabel(plate);
     m_plate->Show(!empty_plate && !plate.empty());
-    m_foundation->SetLabel(foundation_warn ? (foundation + "  \xE2\x9A\xA0") : foundation);
+    m_foundation->SetLabel(foundation_warn ? (foundation + wxString::FromUTF8("  \xE2\x9A\xA0")) : foundation);
     m_foundation->SetForegroundColour(foundation_warn ? wxColour(180, 90, 0) : wxColour(0, 0, 0));
     m_foundation->Show(!empty_plate && !foundation.empty());
     m_internal = false;
