@@ -44,6 +44,8 @@
 namespace Slic3r { namespace GUI {
 namespace {
 
+static const wxString kQuadroSep = wxString::FromUTF8(" \xC2\xB7 ");
+
 const QuadroProductionMode k_iqex_modes[] = {
     QuadroProductionMode::Farm,
     QuadroProductionMode::DualColor,
@@ -595,7 +597,7 @@ void QuadroModeBar::open_iqex_popup()
     wxString calib;
     switch (status.state) {
     case QuadroCalibState::Current:
-        calib = _L("Current") + " · " + local_stamp(status.fetched_at);
+        calib = _L("Current") + kQuadroSep + local_stamp(status.fetched_at);
         break;
     case QuadroCalibState::Checking:
         calib = _L("Checking");
@@ -604,7 +606,7 @@ void QuadroModeBar::open_iqex_popup()
         calib = format_wxstr(_L("Downloading %1%%%"), status.download_percent);
         break;
     case QuadroCalibState::Unreachable:
-        calib = status.fetched_at.empty() ? _L("Unreachable") : (_L("Unreachable") + " · " + local_stamp(status.fetched_at));
+        calib = status.fetched_at.empty() ? _L("Unreachable") : (_L("Unreachable") + kQuadroSep + local_stamp(status.fetched_at));
         break;
     case QuadroCalibState::Missing:
         calib = _L("No calibration");
@@ -612,7 +614,7 @@ void QuadroModeBar::open_iqex_popup()
     }
     if (!calib.empty()) {
         if (!footer.empty())
-            footer += " · ";
+            footer += kQuadroSep;
         footer += calib;
     }
     auto* popup = new QuadroIqexPopup(m_iqex, m_mode, footer, [this](QuadroProductionMode mode) {
@@ -792,7 +794,7 @@ void QuadroPrinterBox::refresh()
             m_calib->SetLabel(_L("Estimated: no calibration"));
         } else {
             m_calib_icon->SetBitmap(create_scaled_bitmap("quadro_calib_current", this, 16));
-            m_calib->SetLabel(_L("Current") + " · " + local_stamp(status.fetched_at));
+            m_calib->SetLabel(_L("Current") + kQuadroSep + local_stamp(status.fetched_at));
             m_refresh->Show();
         }
         break;
@@ -804,7 +806,7 @@ void QuadroPrinterBox::refresh()
         break;
     case QuadroCalibState::Unreachable:
         m_calib_icon->SetBitmap(create_scaled_bitmap("quadro_calib_unreachable", this, 16));
-        m_calib->SetLabel(status.fetched_at.empty() ? _L("Unreachable") : (_L("Unreachable") + " · " + local_stamp(status.fetched_at)));
+        m_calib->SetLabel(status.fetched_at.empty() ? _L("Unreachable") : (_L("Unreachable") + kQuadroSep + local_stamp(status.fetched_at)));
         m_action->SetLabel(_L("Try again"));
         m_action->SetToolTip(_L("Try downloading the calibration again"));
         m_action->Show();
