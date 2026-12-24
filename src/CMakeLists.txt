@@ -190,7 +190,7 @@ target_link_libraries(CoPrintSlicer libslic3r_gui wxInspector::wxInspector)
     if (MSVC)
         # Generate debug symbols even in release mode.
         target_link_options(CoPrintSlicer PUBLIC "$<$<CONFIG:RELEASE>:/DEBUG>")
-        target_link_libraries(CoPrintSlicer user32.lib Setupapi.lib)
+        target_link_libraries(CoPrintSlicer ws2_32.lib user32.lib Setupapi.lib)
     elseif (MINGW)
         target_link_libraries(CoPrintSlicer ws2_32 uxtheme setupapi)
     elseif (APPLE)
