@@ -144,6 +144,7 @@
 #include <wx/dnd.h>
 #include <wx/progdlg.h>
 #include <wx/strconv.h>
+#include <wx/stdpaths.h>
 #include <wx/string.h>
 #include <wx/types.h>
 #include <wx/utils.h>

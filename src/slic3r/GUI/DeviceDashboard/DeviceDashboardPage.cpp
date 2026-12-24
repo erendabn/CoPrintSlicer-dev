@@ -465,7 +465,7 @@ PrinterOfflineOverlay::PrinterOfflineOverlay(wxWindow *parent)
                 FromDIP(kCardRadiusDip));
         }
 #else
-        (void) 0;
+        (void) this;
 #endif
     });
     Bind(wxEVT_ERASE_BACKGROUND, [](wxEraseEvent &) {});
