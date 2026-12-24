@@ -579,6 +579,10 @@ if "!DEP_TREE_FLAG!" == "" if not "%build_dir%" == "!dep_name!" (
 set "VERBOSE_FLAG="
 if "%verbose%" == "ON" set "VERBOSE_FLAG=--verbose"
 
+REM Ninja can keep going after a failed compile, so CI sees every error in one run.
+set "KEEP_GOING="
+if "%using_ninja%" == "ON" set "KEEP_GOING=-- -k 0"
+
 REM The two generators count differently.
 REM
 REM Ninja counts compilers, so -j is exact. The deps superbuild reads
@@ -748,7 +752,7 @@ if "%build_slicer%" == "ON" (
         %error_check%
     )
 
-    call :print_and_run cmake --build "%build_dir%" --config %build_type% %SLICER_TARGET_FLAG% %JOBS_FLAG% %VERBOSE_FLAG%
+    call :print_and_run cmake --build "%build_dir%" --config %build_type% %SLICER_TARGET_FLAG% %JOBS_FLAG% %VERBOSE_FLAG% %KEEP_GOING%
     %error_check%
 
     if "%run_tests%" == "ON" (
