@@ -118,6 +118,9 @@ TEST_CASE("Copy Mode matches QPS on the Orca cube", "[QuadroCopy]")
     REQUIRE(plan.slots[0].tool == k_quadro_copy_primary_head);
     REQUIRE(plan.slots[1].tool == k_quadro_copy_follow_head);
     REQUIRE(plan.slots[0].x0 < plan.slots[1].x0);
+    REQUIRE(plan.heads == quadro_copy_heads());
+    REQUIRE(std::abs(plan.copy_delta[0] - profile.offsets[0].x) <= 0.001);
+    REQUIRE(std::abs(plan.copy_delta[1] - (plan.sync_pitch + profile.offsets[1].x)) <= 0.001);
     std::string detail;
     INFO(detail);
     REQUIRE(commands_match(gcode, read_all(dir + "/orca_cube_copy_2x.gcode"), detail));
@@ -153,8 +156,7 @@ TEST_CASE("Copy Mode refuses a model that does not fit", "[QuadroCopy]")
              error.find("PLAN_COPY_LIMITS") != std::string::npos || error.find("PLAN_PARKED_HEADS_CLEAR") != std::string::npos));
 }
 
-TEST_CASE("Copy Mode names the file model_copy_2x.gcode", "[QuadroCopy]")
+TEST_CASE("Copy Mode prints with heads T0 and T1", "[QuadroCopy]")
 {
-    REQUIRE(quadro_copy_gcode_filename("orca_cube") == "orca_cube_copy_2x.gcode");
     REQUIRE(quadro_copy_heads() == std::vector<int>{0, 1});
 }

@@ -12,6 +12,7 @@
 #include "Widgets/PopupWindow.hpp"
 #include "Widgets/ProgressBar.hpp"
 #include "Widgets/StaticBox.hpp"
+#include "Widgets/TextInput.hpp"
 #include "wxExtensions.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "libslic3r/AppConfig.hpp"
@@ -29,6 +30,7 @@
 #include <thread>
 #include <wx/choicdlg.h>
 #include <wx/datetime.h>
+#include <wx/event.h>
 #include <wx/dcclient.h>
 #include <wx/panel.h>
 #include <wx/scrolwin.h>
@@ -36,6 +38,7 @@
 #include <wx/statbmp.h>
 #include <wx/stattext.h>
 #include <wx/timer.h>
+#include <wx/valtext.h>
 
 #include <cstdlib>
 #include <map>
@@ -859,16 +862,11 @@ QuadroFarmBox::QuadroFarmBox(wxWindow* parent)
     m_minus->SetStyle(ButtonStyle::Regular, ButtonType::Compact);
     m_minus->SetMinSize(control_size);
     m_minus->SetMaxSize(control_size);
-    m_count_box = new StaticBox(m_content);
-    m_count_box->SetCornerRadius(FromDIP(4));
-    m_count_box->SetBorderColor(wxColour(219, 219, 219));
-    m_count_box->SetMinSize(FromDIP(wxSize(40, 24)));
-    m_count_box->SetMaxSize(FromDIP(wxSize(40, 24)));
-    m_count = new Label(m_count_box, "4", wxALIGN_CENTER_HORIZONTAL);
-    m_count->SetForegroundColour(wxColour("#262E30"));
-    auto* count_sizer = new wxBoxSizer(wxHORIZONTAL);
-    count_sizer->Add(m_count, 1, wxALIGN_CENTER);
-    m_count_box->SetSizer(count_sizer);
+    m_count = new TextInput(m_content, "4", wxEmptyString, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(48, 24)), wxTE_CENTRE);
+    m_count->SetMinSize(FromDIP(wxSize(48, 24)));
+    m_count->SetMaxSize(FromDIP(wxSize(48, 24)));
+    m_count->GetTextCtrl()->SetValidator(wxTextValidator(wxFILTER_DIGITS));
+    m_count->GetTextCtrl()->SetMaxLength(3);
     m_plus = new Button(m_content, "+");
     m_plus->SetStyle(ButtonStyle::Regular, ButtonType::Compact);
     m_plus->SetMinSize(control_size);
@@ -879,7 +877,7 @@ QuadroFarmBox::QuadroFarmBox(wxWindow* parent)
     m_maximum->SetMaxSize(FromDIP(wxSize(44, 24)));
     copies->Add(copies_label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
     copies->Add(m_minus, 0, wxALIGN_CENTER_VERTICAL);
-    copies->Add(m_count_box, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(4));
+    copies->Add(m_count, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, FromDIP(4));
     copies->Add(m_plus, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
     copies->Add(m_maximum, 0, wxALIGN_CENTER_VERTICAL);
     m_note = new wxStaticText(m_content, wxID_ANY, wxEmptyString);
@@ -901,6 +899,11 @@ QuadroFarmBox::QuadroFarmBox(wxWindow* parent)
     SetSizer(sizer);
     m_minus->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { apply_count(m_count_value - 4); });
     m_plus->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { apply_count(m_count_value + 4); });
+    m_count->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) { commit_count_text(); });
+    m_count->Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent& evt) {
+        commit_count_text();
+        evt.Skip();
+    });
     m_maximum->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         if (m_fit_count >= 4)
             apply_count(m_fit_count);
@@ -938,10 +941,30 @@ void QuadroFarmBox::apply_count(int count)
     if (m_fit_count >= 4)
         count = std::min(count, m_fit_count);
     m_count_value = count;
-    m_count->SetLabel(wxString::Format("%d", count));
+    m_count->GetTextCtrl()->ChangeValue(wxString::Format("%d", count));
     refresh_count_buttons();
     if (m_on_count)
         m_on_count(count);
+}
+
+void QuadroFarmBox::commit_count_text()
+{
+    if (m_internal || m_count == nullptr)
+        return;
+    const wxString text = m_count->GetTextCtrl()->GetValue();
+    long parsed = 0;
+    if (text.empty() || !text.ToLong(&parsed) || parsed < 0) {
+        m_count->GetTextCtrl()->ChangeValue(wxString::Format("%d", m_count_value));
+        return;
+    }
+    // Nearest multiple of 4; a midpoint rounds up (6 -> 8, 10 -> 12).
+    int count = int((parsed + 2) / 4 * 4);
+    int limit = k_quadro_farm_count_cap;
+    if (m_fit_count >= 4)
+        limit = std::min(limit, (m_fit_count / 4) * 4);
+    if (count > limit)
+        count = std::max(4, limit);
+    apply_count(count);
 }
 
 void QuadroFarmBox::refresh_count_buttons()
@@ -951,9 +974,7 @@ void QuadroFarmBox::refresh_count_buttons()
     const bool at_max = m_fit_count >= 4 && m_count_value >= m_fit_count;
     m_plus->Enable(active && (m_fit_count < 4 || !at_max));
     m_maximum->Enable(active && m_fit_count >= 4 && !at_max);
-    m_count_box->Enable(true);
     m_count->Enable(true);
-    m_count->SetForegroundColour(wxColour("#262E30"));
 }
 
 void QuadroFarmBox::sync(int count, int fit_count, const wxString& unit, const wxString& plate, const wxString& foundation,
@@ -964,7 +985,7 @@ void QuadroFarmBox::sync(int count, int fit_count, const wxString& unit, const w
     m_fit_count = fit_count;
     if (count >= 4)
         m_count_value = count;
-    m_count->SetLabel(wxString::Format("%d", m_count_value));
+    m_count->GetTextCtrl()->ChangeValue(wxString::Format("%d", m_count_value));
     refresh_count_buttons();
     m_estimated->Show(!empty_plate && estimated);
     m_note->SetLabel(note);
@@ -1232,10 +1253,12 @@ bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& targ
     return true;
 }
 
-std::string quadro_farm_gcode_stem(PartPlate* plate)
+std::string quadro_farm_gcode_stem(PartPlate* plate, const char* mode_tag, int copies)
 {
     if (plate == nullptr)
         return {};
+    if (mode_tag == nullptr || mode_tag[0] == '\0')
+        mode_tag = "farm";
 
     Print* print = plate->fff_print();
     std::string stem;
@@ -1281,12 +1304,14 @@ std::string quadro_farm_gcode_stem(PartPlate* plate)
         }
     }
 
-    int copies = plate->get_quadro_farm_count();
-    const QuadroFarmJob job = quadro_farm_get_job();
-    if (job.plan.count > 0)
-        copies = job.plan.count;
-    if (copies < 1)
-        copies = 4;
+    if (copies < 1) {
+        copies = plate->get_quadro_farm_count();
+        const QuadroFarmJob job = quadro_farm_get_job();
+        if (job.plan.count > 0)
+            copies = job.plan.count;
+        if (copies < 1)
+            copies = 4;
+    }
 
     auto clean = [](std::string value) {
         boost::algorithm::to_lower(value);
@@ -1298,7 +1323,7 @@ std::string quadro_farm_gcode_stem(PartPlate* plate)
         return value;
     };
 
-    std::string name = clean(model) + "_" + clean(filament) + "_farm_x" + std::to_string(copies);
+    std::string name = clean(model) + "_" + clean(filament) + "_" + mode_tag + "_x" + std::to_string(copies);
     if (!duration.empty()) {
         std::string pretty;
         duration = clean(duration);

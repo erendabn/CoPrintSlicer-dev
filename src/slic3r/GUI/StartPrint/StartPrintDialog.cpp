@@ -132,7 +132,10 @@ bool plate_ready_for_device_print(PartPlate *plate)
 bool farm_plate_locked(Plater *plater, int print_plate_idx)
 {
     PartPlate *plate = plate_for_dialog(plater, print_plate_idx);
-    return plate != nullptr && plate->get_quadro_mode() == "farm";
+    if (plate == nullptr)
+        return false;
+    const std::string mode = plate->get_quadro_mode();
+    return mode == "farm" || mode == "copy";
 }
 
 std::string farm_slice_printer_id()
@@ -1753,7 +1756,11 @@ void StartPrintDialog::apply_farm_printer_lock()
         m_farm_printer_note->Hide();
         return;
     }
-    m_farm_printer_note->SetLabel(_L("Farm G-code is made for this printer. Change the printer in the Farm panel."));
+    PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
+    const bool copy = plate != nullptr && plate->get_quadro_mode() == "copy";
+    m_farm_printer_note->SetLabel(copy
+        ? _L("Copy G-code is made for this printer. Change the printer in the Farm panel.")
+        : _L("Farm G-code is made for this printer. Change the printer in the Farm panel."));
     m_farm_printer_note->Wrap(FromDIP(480));
     m_farm_printer_note->Show();
     if (m_farm_printer_note->GetParent() != nullptr)
@@ -2148,12 +2155,10 @@ void StartPrintDialog::refresh_from_plate()
 
     if (!m_task_name_user_edited) {
         wxString filename;
-        if (farm_printer_locked())
+        if (plate != nullptr && plate->get_quadro_mode() == "farm")
             filename = from_u8(quadro_farm_gcode_stem(plate));
-        if (filename.empty() && plate != nullptr && plate->get_quadro_mode() == "copy") {
-            const std::string model = plate->fff_print() ? plate->fff_print()->get_model_name() : "print";
-            filename = from_u8(quadro_copy_gcode_filename(model));
-        }
+        else if (plate != nullptr && plate->get_quadro_mode() == "copy")
+            filename = from_u8(quadro_farm_gcode_stem(plate, "copy", k_quadro_copy_count));
         if (filename.empty() && plate != nullptr) {
             if (Print *print = plate->fff_print()) {
                 try {
@@ -2477,7 +2482,11 @@ void StartPrintDialog::update_filament_mapping_hint()
         return;
     }
     if (farm_printer_locked()) {
-        m_filament_hint->SetLabel(_L("Farm Mode uses every head as itself. Mapping is fixed."));
+        PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
+        const bool copy = plate != nullptr && plate->get_quadro_mode() == "copy";
+        m_filament_hint->SetLabel(copy
+            ? _L("Copy Mode uses every head as itself. Mapping is fixed.")
+            : _L("Farm Mode uses every head as itself. Mapping is fixed."));
         m_filament_hint->SetForegroundColour(Ui::accent());
         return;
     }
@@ -2650,9 +2659,13 @@ void StartPrintDialog::update_printer_status()
             m_printer_tool_swatches[i]->set_tool(wxNullColour, false);
         }
 
-        if (farm_printer_locked())
-            m_printer_status->SetLabel(_L("The printer this Farm G-code was sliced for is offline or not in the printer list."));
-        else
+        if (farm_printer_locked()) {
+            PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
+            const bool copy = plate != nullptr && plate->get_quadro_mode() == "copy";
+            m_printer_status->SetLabel(copy
+                ? _L("The printer this Copy G-code was sliced for is offline or not in the printer list.")
+                : _L("The printer this Farm G-code was sliced for is offline or not in the printer list."));
+        } else
             m_printer_status->SetLabel(_L("No printer selected."));
         m_printer_status->SetForegroundColour(Ui::danger());
         return;
@@ -2672,9 +2685,13 @@ void StartPrintDialog::update_printer_status()
     }
 
     if (!obj->is_online()) {
-        if (farm_printer_locked())
-            m_printer_status->SetLabel(_L("The printer this Farm G-code was sliced for is offline or not in the printer list."));
-        else
+        if (farm_printer_locked()) {
+            PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
+            const bool copy = plate != nullptr && plate->get_quadro_mode() == "copy";
+            m_printer_status->SetLabel(copy
+                ? _L("The printer this Copy G-code was sliced for is offline or not in the printer list.")
+                : _L("The printer this Farm G-code was sliced for is offline or not in the printer list."));
+        } else
             m_printer_status->SetLabel(_L("Printer is offline."));
         m_printer_status->SetForegroundColour(Ui::danger());
         return;

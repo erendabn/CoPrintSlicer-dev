@@ -19,6 +19,7 @@ class ProgressBar;
 class ScalableButton;
 class StaticBox;
 class Label;
+class TextInput;
 class wxStaticBitmap;
 class wxStaticText;
 
@@ -91,6 +92,7 @@ public:
 
 private:
     void apply_count(int count);
+    void commit_count_text();
     void refresh_count_buttons();
     void set_expanded(bool expanded, bool persist);
 
@@ -100,8 +102,7 @@ private:
     wxStaticText* m_note{nullptr};
     Button* m_minus{nullptr};
     Button* m_plus{nullptr};
-    StaticBox* m_count_box{nullptr};
-    Label* m_count{nullptr};
+    TextInput* m_count{nullptr};
     Button* m_maximum{nullptr};
     wxStaticText* m_unit{nullptr};
     wxStaticText* m_plate{nullptr};
@@ -161,8 +162,9 @@ bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& targ
 // After a freshness check: true when Farm G-code must be sliced again before export.
 bool quadro_farm_export_needs_reslice();
 
-// Farm G-code stem without ".gcode": <model>_<filament>_farm_x<copies>_<duration>.
-std::string quadro_farm_gcode_stem(PartPlate* plate);
+// G-code stem without ".gcode": <model>_<filament>_<mode>_x<copies>_<duration>.
+// Default mode "farm" and copies 0 keep the Farm name: copies come from the plate and job.
+std::string quadro_farm_gcode_stem(PartPlate* plate, const char* mode_tag = "farm", int copies = 0);
 
 wxString quadro_farm_error_label(const std::string& code, const std::string& fallback);
 wxString quadro_calib_status_text();

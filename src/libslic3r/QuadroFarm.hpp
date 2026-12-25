@@ -147,6 +147,10 @@ struct QuadroFarmPlan
     std::string fingerprint;
     std::vector<QuadroFarmSlot>  slots;
     std::vector<QuadroFarmError> errors;
+    // Printing heads and the COPY X shift of each head from the T0 command.
+    // Copy preview uses these. Farm preview keeps its own four-head offsets.
+    std::vector<int> heads;
+    std::array<double, 4> copy_delta{};
     bool ok() const { return errors.empty() && count >= 4 && !slots.empty(); }
 };
 

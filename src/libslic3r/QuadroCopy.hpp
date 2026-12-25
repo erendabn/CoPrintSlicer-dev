@@ -29,6 +29,4 @@ QuadroFarmPlan quadro_copy_preview_plan(const QuadroMachineProfile& profile, con
 
 bool quadro_rewrite_copy_file(const std::string& path, std::string& error, const QuadroFarmRewriteControl* control = nullptr);
 
-std::string quadro_copy_gcode_filename(const std::string& model_name);
-
 } // namespace Slic3r

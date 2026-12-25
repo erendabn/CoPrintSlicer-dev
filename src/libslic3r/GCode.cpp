@@ -2956,6 +2956,29 @@ static void quadro_preview_from_farm_file(const std::string& path, const QuadroF
             const int tool = part_tool;
             for (size_t i = 0; i < part_points.size(); ++i)
                 push_move(on_plate(part_points[i]), i > 0 && part_extrude[i] != 0, part_lines[i], part_layer, tool);
+        } else if (plan.count == 2) {
+            // Copy writes the T0 command. T1 is that command plus copy_delta[1].
+            // T2 and T3 stay parked, so they are not drawn.
+            const std::vector<int> heads = plan.heads.empty() ? std::vector<int>{0, 1} : plan.heads;
+            auto head_point = [&](size_t i, int tool) {
+                Vec3d point = part_points[i];
+                if (tool >= 0 && tool < 4)
+                    point.x() += plan.copy_delta[size_t(tool)];
+                return on_plate(point);
+            };
+            for (size_t i = 0; i < part_points.size(); ++i) {
+                const unsigned int line_no = part_lines[i];
+                // Follow heads first, primary last, so the nozzle marker stays on the G-code line.
+                for (int n = (int)heads.size() - 1; n >= 0; --n) {
+                    const int tool = heads[size_t(n)];
+                    if (i == 0)
+                        push_move(head_point(0, tool), false, line_no, part_layer, tool);
+                    else {
+                        push_move(head_point(i - 1, tool), false, line_no, part_layer, tool);
+                        push_move(head_point(i, tool), part_extrude[i] != 0, line_no, part_layer, tool);
+                    }
+                }
+            }
         } else {
             // COPY writes the T0 command. The other heads are that command plus
             // sync * tool and the tool X offset. Slot is 0..k-1, not a head index.

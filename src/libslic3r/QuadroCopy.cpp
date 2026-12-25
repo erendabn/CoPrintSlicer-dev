@@ -111,15 +111,4 @@ bool quadro_rewrite_copy_file(const std::string& path, std::string& error, const
     }
 }
 
-std::string quadro_copy_gcode_filename(const std::string& model_name)
-{
-    std::string model = model_name.empty() ? "print" : model_name;
-    const auto slash = model.find_last_of("/\\");
-    if (slash != std::string::npos)
-        model = model.substr(slash + 1);
-    if (model.size() > 6 && model.compare(model.size() - 6, 6, ".gcode") == 0)
-        model.resize(model.size() - 6);
-    return model + "_copy_2x.gcode";
-}
-
 } // namespace Slic3r

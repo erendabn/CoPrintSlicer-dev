@@ -2300,6 +2300,8 @@ void publish_plan(QuadroFarmPlan& out, const FarmPlan& plan, const SliceModel& m
     out.layer_height = layer_height;
     out.nozzle = nozzle;
     out.fingerprint = fingerprint;
+    out.heads = plan.o.heads;
+    out.copy_delta = plan.copy_delta;
     const double fx0 = model.bbox_extrude[0], fy0 = model.bbox_extrude[1], fx1 = model.bbox_extrude[2], fy1 = model.bbox_extrude[3];
     for (int t : plan.o.heads) {
         for (const ESlot& s : plan.slots) {

@@ -20883,15 +20883,14 @@ void Plater::export_gcode(bool prefer_removable)
         return;
     }
     default_output_file = fs::path(Slic3r::fold_utf8_to_ascii(default_output_file.string()));
-    if (PartPlate* plate = this->p->partplate_list.get_curr_plate();
-        plate != nullptr && plate->get_quadro_mode() == "farm") {
-        const std::string farm_stem = quadro_farm_gcode_stem(plate);
-        if (!farm_stem.empty())
-            default_output_file.replace_filename(farm_stem + ".gcode");
-    }
-    if (PartPlate* plate = this->p->partplate_list.get_curr_plate();
-        plate != nullptr && plate->get_quadro_mode() == "copy") {
-        default_output_file.replace_filename(quadro_copy_gcode_filename(plate->fff_print() ? plate->fff_print()->get_model_name() : "print"));
+    if (PartPlate* plate = this->p->partplate_list.get_curr_plate(); plate != nullptr) {
+        std::string stem;
+        if (plate->get_quadro_mode() == "farm")
+            stem = quadro_farm_gcode_stem(plate);
+        else if (plate->get_quadro_mode() == "copy")
+            stem = quadro_farm_gcode_stem(plate, "copy", k_quadro_copy_count);
+        if (!stem.empty())
+            default_output_file.replace_filename(stem + ".gcode");
     }
     AppConfig 				&appconfig 				 = *wxGetApp().app_config;
     RemovableDriveManager 	&removable_drive_manager = *wxGetApp().removable_drive_manager();
