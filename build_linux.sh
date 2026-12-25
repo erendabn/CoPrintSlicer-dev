@@ -630,7 +630,7 @@ if [[ -n "${BUILD_ORCA}" ]] || [[ -n "${BUILD_TESTS}" ]] ; then
     echo "done"
     if [[ -n "${BUILD_ORCA}" ]]; then
 	echo "Building CoPrintSlicer ..."
-	print_and_run cmake --build $BUILD_DIR --config "${BUILD_CONFIG}" --target CoPrintSlicer
+	print_and_run cmake --build $BUILD_DIR --config "${BUILD_CONFIG}" --target CoPrintSlicer -- -k 0
 	echo "Building CoPrintSlicer_profile_validator .."
 	print_and_run cmake --build $BUILD_DIR --config "${BUILD_CONFIG}" --target CoPrintSlicer_profile_validator
 	echo "Building generate_system_cache ..."
