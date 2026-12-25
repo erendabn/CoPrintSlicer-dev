@@ -230,6 +230,9 @@ struct PlanOpt
     double descend_feed = 600;
     double outlier_threshold = 0.25;
     std::vector<int> heads{0, 1, 2, 3};
+    bool timed_preheat = false;
+    bool omit_pa_when_unset = true;
+    std::string title = "Farm Mode";
 };
 
 struct FarmPlan
@@ -1353,17 +1356,19 @@ void stacks_of(const QuadroMachineProfile& prof, double margin, std::array<doubl
     }
 }
 
-bool layout_slots(const SliceModel& model, const QuadroMachineProfile& prof, int count, FarmPlan& plan, Diags& diags)
+bool layout_slots(const SliceModel& model, const QuadroMachineProfile& prof, int count, FarmPlan& plan, Diags& diags,
+                  const PlanOpt* opt = nullptr)
 {
-    PlanOpt o;
+    PlanOpt o = opt ? *opt : PlanOpt{};
     o.count = count;
-    if (count < 4 || count % 4) {
-        diags.error("PLAN_COUNT", "requested count " + std::to_string(count) + " is not a positive multiple of 4");
+    const int nh = (int)o.heads.size();
+    if (nh <= 0 || count < nh || count % nh) {
+        diags.error("PLAN_COUNT", "requested count " + std::to_string(count) + " is not a positive multiple of " + std::to_string(nh > 0 ? nh : 4));
         return false;
     }
     const double fx0 = model.bbox_extrude[0], fy0 = model.bbox_extrude[1], fx1 = model.bbox_extrude[2], fy1 = model.bbox_extrude[3];
     const double fcx = 0.5 * (fx0 + fx1), fcy = 0.5 * (fy0 + fy1);
-    const int k = count / 4;
+    const int k = count / nh;
     int cols = 0;
     double sync = 0, cp = 0, rp = 0, cxb = 0, cyb = 0;
     if (!auto_layout(model, prof, o, k, cols, sync, cp, rp, cxb, cyb)) {
@@ -1372,7 +1377,7 @@ bool layout_slots(const SliceModel& model, const QuadroMachineProfile& prof, int
     }
     cols = std::min(cols, k);
     const int rows = (int)std::ceil(k / (double)cols);
-    const double span_x = 3 * sync + (cols - 1) * cp;
+    const double span_x = (nh - 1) * sync + (cols - 1) * cp;
     const double x0 = cxb - span_x / 2.0;
     const double y0 = cyb - (rows - 1) * rp / 2.0;
     plan = FarmPlan{};
@@ -1413,7 +1418,7 @@ double sample_head_delta(const FarmPlan& plan, const double bbox[4])
             for (int iy = 0; iy <= ny; ++iy) {
                 const double y = y0 + (y1 - y0) * iy / ny;
                 double lo = 1e300, hi = -1e300;
-                for (int t = 0; t < 4; ++t) {
+                for (int t : plan.o.heads) {
                     const double v = plan.S(t, x, y);
                     lo = std::min(lo, v);
                     hi = std::max(hi, v);
@@ -1425,15 +1430,16 @@ double sample_head_delta(const FarmPlan& plan, const double bbox[4])
     return worst;
 }
 
-bool make_plan(const SliceModel& model, const QuadroMachineProfile& prof, int count, int foundation_layers, FarmPlan& plan, Diags& diags)
+bool make_plan(const SliceModel& model, const QuadroMachineProfile& prof, int count, int foundation_layers, FarmPlan& plan, Diags& diags,
+               const PlanOpt* opt = nullptr)
 {
-    PlanOpt o;
+    PlanOpt o = opt ? *opt : PlanOpt{};
     o.count = count;
     o.foundation_layers = foundation_layers;
     const int n = o.count;
-    const int nh = 4;
-    if (n < 4 || n % 4) {
-        diags.error("PLAN_COUNT", "requested count " + std::to_string(n) + " is not a positive multiple of 4");
+    const int nh = (int)o.heads.size();
+    if (nh <= 0 || n < nh || n % nh) {
+        diags.error("PLAN_COUNT", "requested count " + std::to_string(n) + " is not a positive multiple of " + std::to_string(nh > 0 ? nh : 4));
         return false;
     }
     const int F = o.foundation_layers;
@@ -1596,6 +1602,17 @@ bool make_plan(const SliceModel& model, const QuadroMachineProfile& prof, int co
     for (int i = 0; i + 1 < nh; ++i)
         spacing = std::min(spacing, plan.copy_delta[o.heads[i + 1]] - plan.copy_delta[o.heads[i]]);
     check("COPY_CLEARANCE", spacing >= c - 1e-9, "COPY carriage spacing is below min_clearance");
+    std::vector<int> unused;
+    for (int t = 0; t < 4; ++t) {
+        if (std::find(o.heads.begin(), o.heads.end(), t) == o.heads.end())
+            unused.push_back(t);
+    }
+    if (!unused.empty() && !o.heads.empty()) {
+        const int last = o.heads.back();
+        const int nxt = unused.front();
+        const double margin = plan.park_home[nxt] - (chi + plan.copy_delta[last]);
+        check("PARKED_HEADS_CLEAR", margin >= c - 1e-9, "COPY phase leaves a parked neighbour inside min_clearance");
+    }
     std::vector<double> ys;
     for (const ESlot& s : plan.slots) {
         ys.push_back(my0 + s.dy);
@@ -1695,6 +1712,11 @@ struct FarmGenerator
     const QuadroMachineProfile& p;
     const FarmPlan& plan;
     std::vector<std::string> lines;
+    std::vector<double> times;
+    std::map<std::string, int> marks;
+    std::array<double, 4> carriage{{-1e300, -1e300, -1e300, -1e300}};
+    bool have_carriage = false;
+    double now = 0;
     std::array<double, 4> level{};
     std::array<double, 4> fan{{-1, -1, -1, -1}};
     bool have_z = false;
@@ -1724,7 +1746,35 @@ struct FarmGenerator
         descend_f = std::min(plan.o.descend_feed, zmax_f);
     }
 
-    void out(const std::string& s) { lines.push_back(s); }
+    void out(const std::string& s, double dt = 0)
+    {
+        now += dt;
+        lines.push_back(s);
+        times.push_back(now);
+    }
+
+    void mark(const std::string& name) { marks[name] = (int)lines.size(); }
+
+    void insert_line(int idx, const std::string& text)
+    {
+        lines.insert(lines.begin() + idx, text);
+        times.insert(times.begin() + idx, idx > 0 ? times[idx - 1] : 0.0);
+        for (auto& kv : marks) {
+            if (kv.second >= idx)
+                ++kv.second;
+        }
+    }
+
+    void schedule_preheat(int head, double temp, double preheat_time, const std::string& since_mark)
+    {
+        const int lo = marks.count(since_mark) ? marks[since_mark] : 0;
+        int idx = (int)times.size();
+        while (idx - 1 > lo && now - times[idx - 1] < preheat_time)
+            --idx;
+        const double lead = now - (idx > 0 ? times[idx - 1] : 0.0);
+        insert_line(idx, "M104 T" + std::to_string(head) + " S" + py_fixed(temp, 0) + " ; preheat " + py_fixed(lead, 0) +
+                             " s ahead (preheat_time " + py_fixed(preheat_time, 0) + " s)");
+    }
 
     void g1(const double* x, const double* y, const double* zz, const double* e, const double* f)
     {
@@ -1742,11 +1792,25 @@ struct FarmGenerator
             feed = *f;
         }
         double npos[3] = {x ? *x : pos[0], y ? *y : pos[1], zz ? *zz : pos[2]};
+        double dt = 0;
+        if (have_pos[0] && have_pos[1] && have_pos[2] && (x || y || zz || e)) {
+            const bool known = (!x || have_pos[0]) && (!y || have_pos[1]) && (!zz || have_pos[2]);
+            if (known && have_pos[0] && have_pos[1] && have_pos[2]) {
+                double dist = std::sqrt((npos[0] - pos[0]) * (npos[0] - pos[0]) + (npos[1] - pos[1]) * (npos[1] - pos[1]) +
+                                        (npos[2] - pos[2]) * (npos[2] - pos[2]));
+                if (dist == 0 && e)
+                    dist = std::abs(*e);
+                double v = std::min(feed / 60.0, p.max_velocity);
+                if (zz && !x && !y)
+                    v = std::min(v, p.max_z_velocity);
+                dt = v > 0 ? dist / v : 0.0;
+            }
+        }
         pos[0] = npos[0]; pos[1] = npos[1]; pos[2] = npos[2];
         if (x) have_pos[0] = true;
         if (y) have_pos[1] = true;
         if (zz) have_pos[2] = true;
-        out(parts);
+        out(parts, dt);
     }
 
     void qpm(const std::array<double, 4>& target, const std::string& label)
@@ -1758,7 +1822,17 @@ struct FarmGenerator
         for (int t = 0; t < 4; ++t)
             line += " T" + std::to_string(t) + "=" + py_fixed(target[t], 5);
         line += " SPEED=" + py_fixed(plan.o.parallel_speed, 0) + " MIN_CLEARANCE=" + py_fixed(p.min_clearance, 2);
-        out(line);
+        double dt = 0;
+        if (have_carriage) {
+            double span = 0;
+            for (int t = 0; t < 4; ++t)
+                span = std::max(span, std::abs(target[t] - carriage[t]));
+            dt = plan.o.parallel_speed > 0 ? span / plan.o.parallel_speed : 0.0;
+        }
+        out(line, dt);
+        for (int t = 0; t < 4; ++t)
+            carriage[t] = target[t];
+        have_carriage = true;
         have_pos[0] = have_pos[1] = false;
         out("M400");
     }
@@ -1972,10 +2046,25 @@ struct FarmGenerator
         std::vector<ESlot> order_rev(slots.rbegin(), slots.rend());
         const std::vector<int> H = plan.o.heads;
         const int n = (int)slots.size() * (int)H.size();
-        out("; Quadro Print Studio 0.1.0 - Farm Mode");
+        auto in_heads = [&](int t) { return std::find(H.begin(), H.end(), t) != H.end(); };
+        out("; Quadro Print Studio 0.1.0 - " + plan.o.title);
         out("; CANDIDATE OUTPUT - software-verified only, NOT validated on hardware.");
-        out("; copies=" + std::to_string(n) + " (4 heads x " + std::to_string(slots.size()) + ") layers=" + std::to_string(nL) +
+        out("; copies=" + std::to_string(n) + " (" + std::to_string((int)H.size()) + " heads x " + std::to_string(slots.size()) + ") layers=" + std::to_string(nL) +
             " foundation_layers=" + std::to_string(F) + " preset=auto");
+        if ((int)H.size() < 4) {
+            std::string printing, parked;
+            for (int t : H) {
+                if (!printing.empty()) printing += ",";
+                printing += "T" + std::to_string(t);
+            }
+            for (int t = 0; t < 4; ++t) {
+                if (in_heads(t))
+                    continue;
+                if (!parked.empty()) parked += ",";
+                parked += "T" + std::to_string(t);
+            }
+            out("; printing heads: " + printing + "; parked for the whole print: " + parked);
+        }
         out("; slice_sha256=" + input_sha + " profile_fingerprint=" + profile_fp + " mesh=" + p.mesh_name);
         std::string offs = "; tool offsets (x,y,z) applied in coordinates:";
         for (int t = 0; t < 4; ++t)
@@ -1987,7 +2076,7 @@ struct FarmGenerator
         // values. When the slice has no PA, Farm leaves those printer values
         // alone and records the choice here. A slice that sets PA still writes
         // the same four commands as Studio.
-        if (!m.has_pa)
+        if (!m.has_pa && plan.o.omit_pa_when_unset)
             out("; pressure advance: printer per-head values (not set by file)");
         out("G90");
         out("M83");
@@ -2006,17 +2095,22 @@ struct FarmGenerator
         out("M190 S" + py_fixed(bed, 0));
         qpm(plan.park_home, "park-at-endstop-positions");
         for (int t = 0; t < 4; ++t) {
-            out("M104 T" + std::to_string(t) + " S" + py_fixed(plan.o.standby_temp, 0));
-            if (m.has_pa)
-                out(std::string("SET_PRESSURE_ADVANCE EXTRUDER=") + extr[t] + " ADVANCE=" + py_repr(m.pressure_advance));
+            mark("standby_T" + std::to_string(t));
+            const double standby = in_heads(t) ? plan.o.standby_temp : 0.0;
+            out("M104 T" + std::to_string(t) + " S" + py_fixed(standby, 0));
+            if (m.has_pa || !plan.o.omit_pa_when_unset)
+                out(std::string("SET_PRESSURE_ADVANCE EXTRUDER=") + extr[t] + " ADVANCE=" + py_repr(m.has_pa ? m.pressure_advance : 0.0));
             set_fans({t}, 0.0);
         }
         out("SET_PRINT_STATS_INFO TOTAL_LAYER=" + std::to_string(nL) + " CURRENT_LAYER=1");
 
+        const bool timed = plan.o.timed_preheat;
+        const double pre_t = m.config.count("preheat_time") ? m.config.at("preheat_time") : 0.0;
         for (size_t ai = 0; ai < H.size(); ++ai) {
             const int a = H[ai];
             out("; ===== FOUNDATION T" + std::to_string(a) + ": layers 1.." + std::to_string(F) + ", " + std::to_string(slots.size()) + " slots =====");
-            out("M104 T" + std::to_string(a) + " S" + py_fixed(temp, 0));
+            if (!(timed && ai > 0))
+                out("M104 T" + std::to_string(a) + " S" + py_fixed(temp, 0));
             const double zp = std::max(safe_z({0, 1, 2, 3}, plan.o.park_clearance), plan.o.start_z);
             lift_to(zp);
             std::array<double, 4> pos4{};
@@ -2044,6 +2138,8 @@ struct FarmGenerator
             const double ycmd = pg.y + plan.offsets[a][1];
             const double yf = 12000;
             g1(nullptr, &ycmd, nullptr, nullptr, &yf);
+            if (timed && ai > 0)
+                schedule_preheat(a, temp, pre_t, "standby_T" + std::to_string(a));
             out("M109 T" + std::to_string(a) + " S" + py_fixed(temp, 0));
             out("; FARM_PURGE tool=" + std::to_string(a));
             const double x0p = pg.x0;
@@ -2082,7 +2178,7 @@ struct FarmGenerator
                 out("M104 T" + std::to_string(a) + " S" + py_fixed(plan.o.standby_temp, 0));
         }
 
-        out("; ===== COPY MODE: layers " + std::to_string(F + 1) + ".." + std::to_string(nL) + ", 4 heads synchronized =====");
+        out("; ===== COPY MODE: layers " + std::to_string(F + 1) + ".." + std::to_string(nL) + ", " + std::to_string((int)H.size()) + " heads synchronized =====");
         for (int t : H)
             out("M104 T" + std::to_string(t) + " S" + py_fixed(temp, 0));
         for (int t : H)
@@ -2093,16 +2189,17 @@ struct FarmGenerator
         auto entry = plan.cmd_xy(0, first_slot, cm0.x0, cm0.y0, true);
         std::array<double, 4> cpos{};
         for (int t = 0; t < 4; ++t)
-            cpos[t] = entry.first + plan.copy_delta[t];
+            cpos[t] = in_heads(t) ? entry.first + plan.copy_delta[t] : plan.park_home[t];
         qpm(cpos, "copy-entry");
-        out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t0 MODE=PRIMARY");
-        out("ACTIVATE_EXTRUDER EXTRUDER=extruder");
+        const int primary = H.front();
+        out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t" + std::to_string(primary) + " MODE=PRIMARY");
+        out(std::string("ACTIVATE_EXTRUDER EXTRUDER=") + extr[primary]);
         out("SET_GCODE_OFFSET X=0 Y=0 Z=0 MOVE=0");
         out("G90");
         out("M83");
         for (size_t i = 1; i < H.size(); ++i) {
             out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t" + std::to_string(H[i]) + " MODE=COPY");
-            out(std::string("SYNC_EXTRUDER_MOTION EXTRUDER=") + extr[H[i]] + " MOTION_QUEUE=extruder");
+            out(std::string("SYNC_EXTRUDER_MOTION EXTRUDER=") + extr[H[i]] + " MOTION_QUEUE=" + extr[primary]);
         }
         for (int L = F + 1; L <= nL; ++L) {
             out("SET_PRINT_STATS_INFO TOTAL_LAYER=" + std::to_string(nL) + " CURRENT_LAYER=" + std::to_string(L));
@@ -2143,7 +2240,7 @@ struct FarmGenerator
         }
         out("BED_MESH_PROFILE LOAD=" + p.mesh_name);
         out("M82");
-        out("M117 Farm Mode complete");
+        out("M117 " + plan.o.title + " complete");
         std::string text;
         for (const std::string& line : lines)
             text += line + "\n";
@@ -2204,7 +2301,7 @@ void publish_plan(QuadroFarmPlan& out, const FarmPlan& plan, const SliceModel& m
     out.nozzle = nozzle;
     out.fingerprint = fingerprint;
     const double fx0 = model.bbox_extrude[0], fy0 = model.bbox_extrude[1], fx1 = model.bbox_extrude[2], fy1 = model.bbox_extrude[3];
-    for (int t = 0; t < 4; ++t) {
+    for (int t : plan.o.heads) {
         for (const ESlot& s : plan.slots) {
             QuadroFarmSlot slot;
             slot.index = s.index + t * (int)plan.slots.size();
@@ -2410,6 +2507,49 @@ bool quadro_farm_generate_gcode(const std::string& slice_path, const QuadroMachi
     }
     if (plan_out)
         publish_plan(*plan_out, plan, model, chosen, foundation, head_delta, layer_height, nozzle, profile.fingerprint);
+    return true;
+}
+
+bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMachineProfile& profile, const QuadroEngineCall& call,
+                                  std::string& gcode, std::string& error, QuadroFarmPlan* plan_out)
+{
+    Diags diags;
+    SliceModel model;
+    if (!load_slice(slice_path, model, diags)) {
+        error = diags.all_errors().empty() ? "The sliced G-code could not be read." : diags.all_errors();
+        return false;
+    }
+    if (profile.mesh.matrix.empty()) {
+        error = "The printer profile has no built bed mesh.";
+        return false;
+    }
+    PlanOpt o;
+    o.heads = call.heads;
+    o.count = call.count;
+    o.foundation_layers = call.foundation_layers;
+    o.standby_temp = call.standby_temp;
+    o.timed_preheat = call.timed_preheat;
+    o.omit_pa_when_unset = call.omit_pa_when_unset;
+    o.title = call.title;
+    FarmPlan plan;
+    if (!make_plan(model, profile, call.count, call.foundation_layers, plan, diags, &o)) {
+        error = diags.all_errors().empty() ? "The copies do not fit." : diags.all_errors();
+        return false;
+    }
+    boost::nowide::ifstream in(slice_path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    try {
+        FarmGenerator gen(model, profile, plan, sha256_hex(bytes), profile.fingerprint);
+        gcode = gen.run();
+    } catch (const std::exception& ex) {
+        error = ex.what();
+        return false;
+    }
+    if (plan_out) {
+        const double layer_height = model.config.at("layer_height");
+        const double nozzle = model.config.at("nozzle_diameter");
+        publish_plan(*plan_out, plan, model, call.count, call.foundation_layers, 0, layer_height, nozzle, profile.fingerprint);
+    }
     return true;
 }
 

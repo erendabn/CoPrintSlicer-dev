@@ -261,6 +261,21 @@ std::string quadro_farm_format_mm(double mm);
 bool quadro_farm_generate_gcode(const std::string& slice_path, const QuadroMachineProfile& profile, int count,
                                 std::string& gcode, std::string& error, QuadroFarmPlan* plan_out);
 
+// Parameterized Studio generator. Farm fills this with today's Farm values.
+struct QuadroEngineCall
+{
+    std::vector<int> heads{0, 1, 2, 3};
+    int              count = 0;
+    int              foundation_layers = 0;
+    double           standby_temp = 140;
+    bool             timed_preheat = false;
+    bool             omit_pa_when_unset = true;
+    std::string      title = "Farm Mode";
+};
+
+bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMachineProfile& profile, const QuadroEngineCall& call,
+                                  std::string& gcode, std::string& error, QuadroFarmPlan* plan_out);
+
 // Layout from the model bounds, before a slice exists. Uses the engine auto_layout.
 QuadroFarmPlan quadro_farm_preview_plan(const QuadroMachineProfile& profile, const QuadroModelFootprint& footprint,
                                         int requested_count, double first_layer_z, double layer_height, double nozzle,
