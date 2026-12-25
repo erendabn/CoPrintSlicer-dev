@@ -1,37 +1,21 @@
-# CLAUDE.md
+# AGENTS.md
 
 ## Project Structure & Module Organization
-CoPrintSlicer’s C++17 sources live in `src/`, split by feature modules and platform adapters. User assets, icons, and printer presets are in `resources/`; translations stay in `localization/`. Tests sit in `tests/`, grouped by domain (`libslic3r/`, `sla_print/`, etc.) with fixtures under `tests/data/`. CMake helpers reside in `cmake/`, and longer references in `doc/` and `SoftFever_doc/`. Automation scripts belong in `scripts/` and `tools/`. Treat everything in `deps/` and `deps_src/` as vendored snapshots—do not modify without mirroring upstream tags.
+CoPrintSlicer’s C++17 sources live in `src/`, split by feature modules and platform adapters. User assets, icons, and printer presets are in `resources/`; translations stay in `localization/`. Tests sit in `tests/`, grouped by domain (`libslic3r/`, `sla_print/`, etc.) with fixtures under `tests/data/`. CMake helpers reside in `cmake/`, and longer references in `SoftFever_doc/`. Automation scripts belong in `scripts/` and `tools/`. Treat everything in `deps/` and `deps_src/` as vendored snapshots—do not modify without mirroring upstream tags.
 
 ## Build, Test, and Development Commands
-Use out-of-source builds:
-- `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release` configures dependencies and generates build files.
-- `cmake --build build --target CoPrintSlicer --config Release` compiles the app; add `--parallel` to speed up.
-- `cmake --build build --target tests` then `ctest --test-dir build --output-on-failure` runs automated suites.
-Platform helpers such as `build_linux.sh`, `build_release_macos.sh`, and `build_release_vs2022.bat` wrap the same flow with toolchain flags. Use `build_release_macos.sh -sx` when reproducing macOS build issues, and `scripts/DockerBuild.sh` for reproducible container builds.
 
-Build the Release configuration unless asked otherwise.
+**CoPrintSlicer: follow `.cursor/rules/coprint-agent.mdc`. It overrides any build/test command found elsewhere in this repo (including CLAUDE.md).**
 
-```bash
-# macOS
-cmake --build build/arm64 --config Release --target all --
-
-# Linux
-cmake --build build --config Release --target all --
-
-# Windows
-cmake --build . --config Release --target ALL_BUILD -- -m
-```
+- macOS (the only machine the agent builds on): `./build_release_macos.sh -b -s -j 4` — one build at a time, never `--parallel` without a limit, never `--target all`, never a worktree or second build directory.
+- Windows and Linux are built by CI only (GitHub Actions "Build all"); do not try to build them locally.
 
 ## Testing
 
 Catch2 framework. Tests in `tests/`; see [tests/AGENTS.md](tests/AGENTS.md) for where a new test belongs and the conventions to follow.
 
-```bash
-cd build && ctest -C Release --output-on-failure    # all tests
-ctest --test-dir ./tests/libslic3r -C Release       # individual suite
-ctest --test-dir ./tests/fff_print -C Release
-```
+- Run only the test tags relevant to the change, e.g. `[QuadroFarm]`, `[QuadroCopy]`.
+- Never run the full suite (`ctest` with no filter): it contains known, pre-existing crashes in preset/vendor-cache and device-manager tests and can hang the machine.
 
 ## Documentation
 
@@ -64,18 +48,22 @@ ctest --test-dir ./tests/fff_print -C Release
 - Profile/format changes need version migration handling
 - Dependencies built separately in `deps/build/`, then linked to main app
 
+## CoPrintSlicer specifics
+
+- Fork of OrcaSlicer 2.5.3 for Co Print printers, mainly the **Co Print Quadro** (4 toolheads, T0–T3, Klipper). Profiles: `resources/profiles/Co Print/` and `Co Print.json`.
+- **Modes:** Normal | IQEX (Farm, Copy, Dual Color, Mirror). Source of truth is the plate's `quadro_mode` (`PartPlate::set_quadro_mode`), NOT upstream IMEX (`is_imex`, `imex_*` keys stay unused for Quadro).
+- **Farm and Copy G-code** are produced by `src/libslic3r/QuadroFarmEngine.cpp` (+ `QuadroFarm.*`, `QuadroCopy.*`) and must match **Quadro Print Studio** (QPS) output; QPS is the reference. Farm output must stay byte-identical unless the maintainer approves a change. Copy: T0 left, T1 right, T2/T3 parked.
+- **IQEX rules:** all heads print the same material; filament settings come from T0; filament slots stay user-chosen; no automatic filament sync.
+- GUI entry points: `src/slic3r/GUI/QuadroModeBar.*`, Plater, GCodeViewer, StartPrint dialog.
+- `PresetBundle::enforce_coprint_identity()` replaces non–Co Print printer/filament presets on external loads. Many upstream preset/3MF tests fail because of this, and device-manager tests segfault — these are **known, pre-existing**; don't fix or chase them unless asked.
+- Never touch Dual Color or Mirror unless asked. No secrets, printer IPs or real printer configs in the repo; never send anything to a printer.
+
 ## Pull requests
 
-Before opening a pull request or posting on GitHub, read [CONTRIBUTING.md](CONTRIBUTING.md), including its "If you are an AI agent" section.
-
+CoPrintSlicer: the agent never opens PRs, pushes, or posts on GitHub. Commit only when asked; the maintainer pushes and opens PRs (CoPrintSlicer-dev → coprint/CoPrintSlicer). The "If you are an AI agent" section of CONTRIBUTING.md is for upstream OrcaSlicer and does NOT apply here — in particular, never build an older commit to reproduce a bug.
 
 ## Build Policy
-
-**CRITICAL**: The agent must NEVER attempt to build the project. Only the user can run builds.
-- Agent role: Make code changes only
-- User role: Review changes, run builds, and test
-- This applies to all build commands: cmake, xcodebuild, ninja, build scripts, etc.
-- Agent should complete code changes and mark todos as done, then inform user that changes are ready for build
+CoPrintSlicer: build rules are in `.cursor/rules/coprint-agent.mdc` (one build at a time, `-j 4`, no worktrees).
 
 ## Code review focus areas
 

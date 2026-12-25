@@ -1,12 +1,5 @@
 ---
-description: macOS build commands the agent may run after a build failure
+description: macOS build commands
 alwaysApply: true
 ---
-
-# macOS build
-
-After a build failure, the agent may run the slicer build. Do not store or repeat phone-notification commands.
-
-- Slicer configure and build: `./build_release_macos.sh -s`
-- Deps are already built and CMake must not be reconfigured: `./build_release_macos.sh -b -s`
-- Deps only, when a new library is missing from `deps/build/arm64`: `./build_release_macos.sh -d`
+See coprint-agent.mdc for all build rules. Default: `./build_release_macos.sh -b -s -j 4`, one build at a time.

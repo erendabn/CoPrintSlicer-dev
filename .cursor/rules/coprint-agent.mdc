@@ -1,0 +1,44 @@
+---
+description: CoPrintSlicer agent rules — builds, tests, scope, git
+alwaysApply: true
+---
+
+# CoPrintSlicer agent rules (these override AGENTS.md "Build Policy")
+
+## Builds — ONE at a time, never heavy
+- Before ANY build, check nothing is already compiling:
+  `pgrep -fl "xcodebuild|ninja|clang|cmake --build"`. If anything is running, WAIT or STOP and ask. Never start a second build in parallel.
+- Default build command (no reconfigure, limited parallelism):
+  `./build_release_macos.sh -b -s -j 4`
+  Use `./build_release_macos.sh -s -j 4` only when CMake must reconfigure (new source file / CMake change).
+  Deps (`-d`) only if I explicitly ask.
+- NEVER: `git worktree add`, a second build directory, a second checkout, a clean/full rebuild, deleting build dirs, or building an old commit to compare. If a comparison with an older commit is needed, STOP and ask me.
+- Never run two long commands at once (build + tests, build + QPS, etc.). Finish one, then start the next.
+
+## Tests
+- Build only the test target you need and run only the relevant tags, e.g.
+  `[QuadroFarm]`, `[QuadroCopy]`. Never run the full libslic3r/fff_print suite
+  (it has known pre-existing segfaults in preset/device-manager tests and hangs).
+- Do not try to fix pre-existing failing tests unless asked.
+
+## The app
+- Never open, launch or watch CoPrintSlicer (no computer use, no screenshots).
+  I test the app myself. Do not run CLI slicing of real models unless asked.
+
+## Scope
+- Do only what the prompt asks. If the task needs a change outside that scope
+  (Farm engine/G-code behavior, Dual Color, Mirror, printer profiles, deps,
+  CI workflows), STOP and ask first.
+- Farm G-code must stay byte-identical unless I approve a change.
+- No secrets, tokens, passwords, printer IPs or real printer configs in the repo.
+- Never send anything to a printer.
+
+## Git
+- Commit only when asked; push only after my approval. Show the diff first.
+- Never commit: farm_review.zip, tests/data/test_3mf/Geräte, tests/data/test_stl/Geräte,
+  build outputs, docs/superpowers/.
+- Large test fixtures: keep total new test data small (< 1 MB); ask before adding more.
+
+## Reporting
+- End each task with: what changed (files), build result, test result (tags + counts),
+  anything skipped and why. If a command hung or was killed, say so.
