@@ -85,7 +85,7 @@ wxString mode_description(QuadroProductionMode mode)
     case QuadroProductionMode::DualColor:
         return _L("Two-color Copy or Mirror print with two head pairs.");
     case QuadroProductionMode::Copy:
-        return _L("Copy of the same part with head pairs (T0-T1, T1-T2, T2-T3).");
+        return _L("2 copies — T0 prints the left copy, T1 the right copy. T2 and T3 stay parked.");
     case QuadroProductionMode::Mirror:
         return _L("Mirrored copy of the part with the same head pairs.");
     case QuadroProductionMode::Normal: break;

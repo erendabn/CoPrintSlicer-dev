@@ -24,7 +24,7 @@ enum class QuadroProductionMode {
 
 QuadroProductionMode quadro_mode_from_string(const std::string& mode);
 const char*          quadro_mode_to_string(QuadroProductionMode mode);
-// Normal and Farm produce G-code. The other three are visible and block slicing.
+// Normal, Farm and Copy produce G-code. Dual Color and Mirror stay visible and block slicing.
 bool                 quadro_mode_ready(QuadroProductionMode mode);
 
 struct QuadroFarmError
@@ -275,6 +275,10 @@ struct QuadroEngineCall
 
 bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMachineProfile& profile, const QuadroEngineCall& call,
                                   std::string& gcode, std::string& error, QuadroFarmPlan* plan_out);
+
+QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, const QuadroModelFootprint& footprint,
+                                          const QuadroEngineCall& call, double first_layer_z, double layer_height, double nozzle,
+                                          double model_height, const std::string& printable_area);
 
 // Layout from the model bounds, before a slice exists. Uses the engine auto_layout.
 QuadroFarmPlan quadro_farm_preview_plan(const QuadroMachineProfile& profile, const QuadroModelFootprint& footprint,

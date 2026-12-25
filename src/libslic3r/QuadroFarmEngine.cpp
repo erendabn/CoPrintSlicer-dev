@@ -2553,6 +2553,65 @@ bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMac
     return true;
 }
 
+QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, const QuadroModelFootprint& footprint,
+                                          const QuadroEngineCall& call, double first_layer_z, double layer_height, double nozzle,
+                                          double model_height, const std::string& printable_area)
+{
+    QuadroFarmPlan out;
+    if (!profile.ok) {
+        out.errors = profile.errors;
+        if (out.errors.empty())
+            out.errors.push_back({"PROFILE_OFFLINE", "The printer calibration is missing."});
+        return out;
+    }
+    if (profile.mesh.matrix.empty()) {
+        out.errors.push_back({"PROFILE_MESH_INVALID", "The saved bed mesh cannot be read."});
+        return out;
+    }
+    if (footprint.empty()) {
+        out.errors.push_back({"SLICE_EMPTY", "Copy Mode needs one model on the plate."});
+        return out;
+    }
+
+    SliceModel model;
+    model.bbox_extrude[0] = model.bbox_motion[0] = footprint.min_x;
+    model.bbox_extrude[1] = model.bbox_motion[1] = footprint.min_y;
+    model.bbox_extrude[2] = model.bbox_motion[2] = footprint.max_x;
+    model.bbox_extrude[3] = model.bbox_motion[3] = footprint.max_y;
+    model.printable_area = printable_area;
+    model.config["filament_diameter"] = profile.extruders[0].filament_diameter > 0 ? profile.extruders[0].filament_diameter : 1.75;
+    Block first;
+    first.z = first_layer_z > 0 ? first_layer_z : 0.2;
+    model.blocks.push_back(first);
+    const double layer = layer_height > 0 ? layer_height : first.z;
+    const double used_nozzle = nozzle > 0 ? nozzle : profile.extruders[0].nozzle_diameter;
+    int layer_count = 0;
+    if (model_height > 0 && layer > 0)
+        layer_count = std::max(1, (int)std::ceil(model_height / layer - 1e-9));
+    if (layer_count > 0 && layer_count < call.foundation_layers + 1) {
+        out.errors.push_back({"PLAN_FOUNDATION", "The model is shorter than the Copy foundation."});
+        return out;
+    }
+
+    PlanOpt o;
+    o.heads = call.heads;
+    o.count = call.count;
+    o.foundation_layers = call.foundation_layers;
+    o.standby_temp = call.standby_temp;
+    o.timed_preheat = call.timed_preheat;
+    o.omit_pa_when_unset = call.omit_pa_when_unset;
+    o.title = call.title;
+    FarmPlan layout;
+    Diags diags;
+    if (!layout_slots(model, profile, call.count, layout, diags, &o)) {
+        out.errors.push_back({"PLAN_DOES_NOT_FIT", diags.all_errors().empty() ? "The copies do not fit the measured bed area." : diags.all_errors()});
+        return out;
+    }
+    publish_plan(out, layout, model, call.count, call.foundation_layers, 0, layer, used_nozzle, profile.fingerprint);
+    out.from_engine = false;
+    return out;
+}
+
 QuadroFarmPlan quadro_farm_preview_plan(const QuadroMachineProfile& profile, const QuadroModelFootprint& footprint,
                                         int requested_count, double first_layer_z, double layer_height, double nozzle,
                                         double model_height, const std::string& printable_area)

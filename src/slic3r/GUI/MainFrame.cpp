@@ -2269,7 +2269,7 @@ bool MainFrame::can_export_gcode() const
     if (!current_plate->is_slice_result_ready_for_print())
         return false;
 
-    if (current_plate->get_quadro_mode() == "farm" && quadro_calib_slice_is_estimated())
+    if ((current_plate->get_quadro_mode() == "farm" || current_plate->get_quadro_mode() == "copy") && quadro_calib_slice_is_estimated())
         return false;
 
     return true;
@@ -2291,7 +2291,7 @@ bool MainFrame::can_export_all_gcode() const
     if (!part_plate_list.is_all_slice_results_ready_for_print())
         return false;
     PartPlate* current_plate = part_plate_list.get_curr_plate();
-    if (current_plate && current_plate->get_quadro_mode() == "farm" && quadro_calib_slice_is_estimated())
+    if (current_plate && (current_plate->get_quadro_mode() == "farm" || current_plate->get_quadro_mode() == "copy") && quadro_calib_slice_is_estimated())
         return false;
     return true;
 }
@@ -2930,7 +2930,7 @@ bool MainFrame::get_enable_print_status()
         enable = enable && !is_all_plates;
     }
 
-    if (enable && current_plate && current_plate->get_quadro_mode() == "farm" && quadro_calib_slice_is_estimated())
+    if (enable && current_plate && (current_plate->get_quadro_mode() == "farm" || current_plate->get_quadro_mode() == "copy") && quadro_calib_slice_is_estimated())
         enable = false;
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": m_print_select %1%, enable= %2% ")%m_print_select %enable;
@@ -3028,7 +3028,7 @@ void MainFrame::update_slice_print_status(SlicePrintEventType event, bool can_sl
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" m_slice_select %1%: can_slice= %2%, can_print %3%, enable_slice %4%, enable_print %5% ")%m_slice_select % can_slice %can_print %enable_slice %enable_print;
     m_print_btn->Enable(enable_print);
     PartPlate* tip_plate = m_plater ? m_plater->get_partplate_list().get_curr_plate() : nullptr;
-    const bool farm_plate = tip_plate && tip_plate->get_quadro_mode() == "farm";
+    const bool farm_plate = tip_plate && (tip_plate->get_quadro_mode() == "farm" || tip_plate->get_quadro_mode() == "copy");
     if (farm_plate && quadro_calib_slice_is_estimated())
         m_print_btn->SetToolTip(_L("Estimated slice. Download the calibration from the selected printer to print."));
     else if (!enable_print && farm_plate && quadro_farm_export_needs_reslice())

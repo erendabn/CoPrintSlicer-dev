@@ -32,6 +32,7 @@
 #include "I18N.hpp"
 #include "IMEXHelpers.hpp"
 #include "QuadroFarm.hpp"
+#include "QuadroCopy.hpp"
 #include "GCode.hpp"
 #include <cstdio>
 #include "Exception.hpp"
@@ -3372,6 +3373,60 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
                         if (extruder_id >= result->filament_diameters.size() || extruder_id >= result->filament_densities.size())
                             continue;
                         const double radius = 0.5 * result->filament_diameters[extruder_id];
+                        const double area = PI * radius * radius;
+                        const double weight = volume.second * result->filament_densities[extruder_id] * 0.001;
+                        if (area > 0)
+                            stats.total_used_filament += volume.second / area;
+                        stats.total_weight += weight;
+                        if (extruder_id < result->filament_costs.size())
+                            stats.total_cost += weight * result->filament_costs[extruder_id] * 0.001;
+                    }
+                    stats.total_cost += print->config().time_cost.getFloat() * (print_time / 3600.0);
+                }
+            }
+        }
+        if (print->config().quadro_production_mode.value == "copy") {
+            std::string copy_error;
+            QuadroFarmRewriteControl copy_control;
+            copy_control.status = [print](int percent, const std::string& message) {
+                print->set_status(percent, message);
+            };
+            copy_control.cancel = [print]() { print->throw_if_canceled(); };
+            if (!quadro_rewrite_copy_file(path, copy_error, &copy_control)) {
+                boost::nowide::remove(path);
+                throw Slic3r::RuntimeError(copy_error.empty() ? std::string("Copy Mode could not write the G-code.") : copy_error);
+            }
+            if (result != nullptr) {
+                result->lines_ends.clear();
+                boost::nowide::ifstream copy_in(path, std::ios::binary);
+                std::string copy_text((std::istreambuf_iterator<char>(copy_in)), std::istreambuf_iterator<char>());
+                for (size_t i = 0; i < copy_text.size(); ++i) {
+                    if (copy_text[i] == '\n')
+                        result->lines_ends.push_back(i + 1);
+                }
+                if (result->lines_ends.empty() || result->lines_ends.back() != copy_text.size())
+                    result->lines_ends.push_back(copy_text.size());
+
+                const QuadroFarmJob copy_job = quadro_farm_get_job();
+                if (copy_job.plan.errors.empty() && !copy_job.plan.slots.empty()) {
+                    print->throw_if_canceled();
+                    print->set_status(96, L("Copy: preparing preview"));
+                    quadro_preview_from_farm_file(path, copy_job.plan, copy_job.profile, print->get_plate_origin(), *result, *result);
+                }
+                if (quadro_farm_apply_gcode_estimate(path, print->config(), copy_job.profile, *result)) {
+                    PrintStatistics& stats = print->print_statistics();
+                    const double print_time = result->print_statistics.modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)].time;
+                    stats.estimated_normal_print_time = get_time_dhms(float(print_time));
+                    stats.total_toolchanges = result->print_statistics.total_extruder_changes;
+                    stats.total_used_filament = 0;
+                    stats.total_extruded_volume = 0;
+                    stats.total_weight = 0;
+                    stats.total_cost = 0;
+                    stats.filament_stats.clear();
+                    for (const auto& volume : result->print_statistics.total_volumes_per_extruder) {
+                        const size_t extruder_id = volume.first;
+                        stats.total_extruded_volume += volume.second;
+                        const double radius = extruder_id < result->filament_diameters.size() ? result->filament_diameters[extruder_id] * 0.5 : 0.875;
                         const double area = PI * radius * radius;
                         const double weight = volume.second * result->filament_densities[extruder_id] * 0.001;
                         if (area > 0)

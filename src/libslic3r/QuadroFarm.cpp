@@ -516,7 +516,7 @@ const char* quadro_mode_to_string(QuadroProductionMode mode)
 
 bool quadro_mode_ready(QuadroProductionMode mode)
 {
-    return mode == QuadroProductionMode::Normal || mode == QuadroProductionMode::Farm;
+    return mode == QuadroProductionMode::Normal || mode == QuadroProductionMode::Farm || mode == QuadroProductionMode::Copy;
 }
 
 // QuadroBedMesh::build and z live in QuadroFarmEngine.cpp.

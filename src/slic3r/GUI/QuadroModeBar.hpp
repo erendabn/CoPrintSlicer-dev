@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../libslic3r/QuadroFarm.hpp"
+#include "../../libslic3r/QuadroCopy.hpp"
 #include "../../libslic3r/QuadroCalibCache.hpp"
 
 #include <wx/panel.h>

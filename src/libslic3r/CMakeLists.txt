@@ -347,6 +347,8 @@ set(lisbslic3r_sources
     QuadroCalibCache.cpp
     QuadroCalibCache.hpp
     QuadroFarmEngine.cpp
+    QuadroCopy.cpp
+    QuadroCopy.hpp
     InstanceLock.cpp
     InstanceLock.hpp
     Int128.hpp
@@ -624,10 +626,10 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${lisbslic3r_sources})
 # 4-decimal G-code digit, so these two files must match the Studio reference
 # byte for byte. The sources also keep #pragma STDC FP_CONTRACT OFF.
 if (MSVC)
-    set_source_files_properties(QuadroFarm.cpp QuadroFarmEngine.cpp
+    set_source_files_properties(QuadroFarm.cpp QuadroFarmEngine.cpp QuadroCopy.cpp
         PROPERTIES COMPILE_OPTIONS "/fp:precise")
 elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
-    set_source_files_properties(QuadroFarm.cpp QuadroFarmEngine.cpp
+    set_source_files_properties(QuadroFarm.cpp QuadroFarmEngine.cpp QuadroCopy.cpp
         PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif ()
 

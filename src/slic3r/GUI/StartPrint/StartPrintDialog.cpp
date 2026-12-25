@@ -2150,6 +2150,10 @@ void StartPrintDialog::refresh_from_plate()
         wxString filename;
         if (farm_printer_locked())
             filename = from_u8(quadro_farm_gcode_stem(plate));
+        if (filename.empty() && plate != nullptr && plate->get_quadro_mode() == "copy") {
+            const std::string model = plate->fff_print() ? plate->fff_print()->get_model_name() : "print";
+            filename = from_u8(quadro_copy_gcode_filename(model));
+        }
         if (filename.empty() && plate != nullptr) {
             if (Print *print = plate->fff_print()) {
                 try {

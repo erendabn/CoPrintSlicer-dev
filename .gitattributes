@@ -13,3 +13,7 @@
 
 # OCCT BRep fixtures, kept byte for byte as OCCT wrote them.
 *.brep -text
+
+# Copy Mode fixtures are compared as text against QPS output. Keep LF on every
+# platform so a Windows checkout does not change the command lines.
+tests/data/quadro_copy/** text eol=lf

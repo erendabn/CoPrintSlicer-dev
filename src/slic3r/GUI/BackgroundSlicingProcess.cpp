@@ -40,6 +40,7 @@
 // Xcode's GUI dependency file records this relative path. "libslic3r/QuadroFarm.hpp"
 // is omitted, so a QuadroFarm.hpp layout change would otherwise leave this file stale.
 #include "../../libslic3r/QuadroFarm.hpp"
+#include "../../libslic3r/QuadroCopy.hpp"
 #include "../../libslic3r/QuadroCalibCache.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Utils.hpp"
@@ -295,7 +296,8 @@ void BackgroundSlicingProcess::process_fff()
         // Orca: BBL printers post-process the g-code in place here, in the file the G-code viewer maps, so
         // the preview re-reads its moves and line offsets from the edited file. The rest of m_gcode_result,
         // including nozzle_group_result (consumed by the H2C print-dispatch nozzle mapping), is kept.
-        const bool farm_mode = m_fff_print->config().quadro_production_mode.value == "farm";
+        const bool farm_mode = m_fff_print->config().quadro_production_mode.value == "farm" ||
+                               m_fff_print->config().quadro_production_mode.value == "copy";
         if (farm_mode) {
             const QuadroFarmJob job = quadro_farm_get_job();
             m_farm_gcode_machine_id = job.profile.machine_id;
@@ -770,8 +772,8 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model& model, const Dyn
         // These modes do not emit EXCLUDE_OBJECT. The process preset stays as the user left it.
         new_config.set_key_value("exclude_object", new ConfigOptionBool(false));
     }
-    if (quadro_mode == "farm") {
-        // Farm Mode consumes one single-tool, relative-E, arc-free slice. The preset itself is left alone.
+    if (quadro_mode == "farm" || quadro_mode == "copy") {
+        // Farm and Copy consume one single-tool, relative-E, arc-free slice. The preset itself is left alone.
         new_config.set_key_value("enable_arc_fitting", new ConfigOptionEnum<ArcFittingMode>(ArcFittingMode::Disabled));
         new_config.set_key_value("use_relative_e_distances", new ConfigOptionBool(true));
         new_config.set_key_value("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
@@ -827,7 +829,7 @@ Print::ApplyStatus BackgroundSlicingProcess::apply(const Model& model, const Dyn
         }
     }
     Print::ApplyStatus invalidated = m_print->apply(*slice_model, new_config);
-    if (quadro_mode == "farm" && this->invalidate_stale_farm_gcode())
+    if ((quadro_mode == "farm" || quadro_mode == "copy") && this->invalidate_stale_farm_gcode())
         invalidated = PrintBase::APPLY_STATUS_INVALIDATED;
 
     // Orca: prevent resetting under gcode viewer mode
@@ -860,7 +862,8 @@ void BackgroundSlicingProcess::set_task(const PrintBase::TaskParams& params)
 
 bool BackgroundSlicingProcess::invalidate_farm_gcode_export()
 {
-    if (m_fff_print == nullptr || m_current_plate == nullptr || m_current_plate->get_quadro_mode() != "farm")
+    if (m_fff_print == nullptr || m_current_plate == nullptr ||
+        (m_current_plate->get_quadro_mode() != "farm" && m_current_plate->get_quadro_mode() != "copy"))
         return false;
 
     const bool export_done = m_fff_print->is_step_done(psGCodeExport);
@@ -879,7 +882,8 @@ bool BackgroundSlicingProcess::invalidate_farm_gcode_export()
 
 bool BackgroundSlicingProcess::invalidate_stale_farm_gcode()
 {
-    if (m_fff_print == nullptr || m_current_plate == nullptr || m_current_plate->get_quadro_mode() != "farm")
+    if (m_fff_print == nullptr || m_current_plate == nullptr ||
+        (m_current_plate->get_quadro_mode() != "farm" && m_current_plate->get_quadro_mode() != "copy"))
         return false;
 
     std::string slice_id = m_farm_gcode_machine_id;
