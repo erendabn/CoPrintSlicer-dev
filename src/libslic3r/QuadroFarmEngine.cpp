@@ -232,6 +232,7 @@ struct PlanOpt
     std::vector<int> heads{0, 1, 2, 3};
     bool timed_preheat = false;
     bool omit_pa_when_unset = true;
+    bool mirror = false;
     std::string title = "Farm Mode";
 };
 
@@ -249,13 +250,15 @@ struct FarmPlan
     struct Purge { double x0 = 0, x1 = 0, y = 0; };
     std::array<Purge, 4> purge{};
     std::array<double, 4> copy_delta{};
+    double mirror_axis = 0;
     const QuadroBedMesh* mesh = nullptr;
     const QuadroMachineProfile* profile = nullptr;
 
     double S(int t, double x, double y) const
     {
         const auto& o = offsets[t];
-        return mesh->z(x + sync_pitch * t, y - o[1]) + o[2];
+        const double sx = (this->o.mirror && t == 1) ? (2.0 * mirror_axis - x) : (x + sync_pitch * t);
+        return mesh->z(sx, y - o[1]) + o[2];
     }
     double mid(double x, double y) const
     {
@@ -295,6 +298,8 @@ struct FarmPlan
         const double y = sy + slot.dy;
         if (copy)
             return {x, y};
+        if (o.mirror && t == 1)
+            return {2.0 * mirror_axis - x + offsets[1][0], y};
         return {x + sync_pitch * t + offsets[t][0], y};
     }
 };
@@ -1356,6 +1361,41 @@ void stacks_of(const QuadroMachineProfile& prof, double margin, std::array<doubl
     }
 }
 
+bool apply_mirror_layout(const SliceModel& model, const QuadroMachineProfile& prof, FarmPlan& plan, Diags& diags)
+{
+    if (!plan.o.mirror)
+        return true;
+    if (plan.slots.size() != 1) {
+        diags.error("PLAN_MIRROR_LIMITS", "Mirror Mode needs one placed copy");
+        return false;
+    }
+    const double ox0 = plan.offsets[0][0];
+    const double ox1 = plan.offsets[1][0];
+    const double need = prof.min_clearance + plan.o.head_margin;
+    double xmin = model.bbox_motion[0] + plan.slots[0].dx;
+    double xmax = model.bbox_motion[2] + plan.slots[0].dx;
+    double bx0, by0, bx1, by1;
+    bed_bounds(model, bx0, by0, bx1, by1);
+    const double ux0 = std::max(bx0, prof.mesh.min_x);
+    const double ux1 = std::min(bx1, prof.mesh.max_x);
+    const double width = xmax - xmin;
+    const double span = 2.0 * width + need + ox0 - ox1;
+    if (span > (ux1 - ux0) + 1e-9) {
+        diags.error("PLAN_DOES_NOT_FIT", "Mirror Mode copies do not fit the measured bed area");
+        return false;
+    }
+    const double placed_xmin = 0.5 * (ux0 + ux1) - 0.5 * span;
+    const double shift = placed_xmin - xmin;
+    plan.slots[0].dx = round_n(plan.slots[0].dx + shift, 6);
+    plan.slots[0].cx = round_n(plan.slots[0].cx + shift, 6);
+    xmin = model.bbox_motion[0] + plan.slots[0].dx;
+    xmax = model.bbox_motion[2] + plan.slots[0].dx;
+    // Smallest M that keeps T0 and T1 at least min_clearance + head_margin apart
+    // when T0 is at xmax: (2M - xmax + ox1) - (xmax + ox0) >= need.
+    plan.mirror_axis = xmax + 0.5 * (need + ox0 - ox1);
+    return true;
+}
+
 bool layout_slots(const SliceModel& model, const QuadroMachineProfile& prof, int count, FarmPlan& plan, Diags& diags,
                   const PlanOpt* opt = nullptr)
 {
@@ -1401,7 +1441,7 @@ bool layout_slots(const SliceModel& model, const QuadroMachineProfile& prof, int
             }
         }
     }
-    return true;
+    return apply_mirror_layout(model, prof, plan, diags);
 }
 
 double sample_head_delta(const FarmPlan& plan, const double bbox[4])
@@ -1506,20 +1546,31 @@ bool make_plan(const SliceModel& model, const QuadroMachineProfile& prof, int co
             }
         }
     }
+    if (!apply_mirror_layout(model, prof, plan, diags))
+        return false;
 
     struct CopyBox { std::vector<Pt> hull; double bbox[4]; double motion[4]; int t; int slot; };
     std::vector<CopyBox> copies;
     for (int t : o.heads) {
         for (const ESlot& s : plan.slots) {
-            const double dxp = s.dx + sync * t;
             const double dyp = s.dy - plan.offsets[t][1];
             CopyBox box;
             box.t = t;
             box.slot = s.index;
-            for (const Pt& p : model.hull)
-                box.hull.push_back({p.first + dxp, p.second + dyp});
-            box.bbox[0] = fx0 + dxp; box.bbox[1] = fy0 + dyp; box.bbox[2] = fx1 + dxp; box.bbox[3] = fy1 + dyp;
-            box.motion[0] = mx0 + dxp; box.motion[1] = my0 + dyp; box.motion[2] = mx1 + dxp; box.motion[3] = my1 + dyp;
+            if (o.mirror && t == 1) {
+                for (const Pt& p : model.hull)
+                    box.hull.push_back({2.0 * plan.mirror_axis - (p.first + s.dx), p.second + dyp});
+                box.bbox[0] = 2.0 * plan.mirror_axis - (fx1 + s.dx); box.bbox[1] = fy0 + dyp;
+                box.bbox[2] = 2.0 * plan.mirror_axis - (fx0 + s.dx); box.bbox[3] = fy1 + dyp;
+                box.motion[0] = 2.0 * plan.mirror_axis - (mx1 + s.dx); box.motion[1] = my0 + dyp;
+                box.motion[2] = 2.0 * plan.mirror_axis - (mx0 + s.dx); box.motion[3] = my1 + dyp;
+            } else {
+                const double dxp = s.dx + sync * t;
+                for (const Pt& p : model.hull)
+                    box.hull.push_back({p.first + dxp, p.second + dyp});
+                box.bbox[0] = fx0 + dxp; box.bbox[1] = fy0 + dyp; box.bbox[2] = fx1 + dxp; box.bbox[3] = fy1 + dyp;
+                box.motion[0] = mx0 + dxp; box.motion[1] = my0 + dyp; box.motion[2] = mx1 + dxp; box.motion[3] = my1 + dyp;
+            }
             copies.push_back(std::move(box));
         }
     }
@@ -1570,48 +1621,86 @@ bool make_plan(const SliceModel& model, const QuadroMachineProfile& prof, int co
     plan.purge[3] = {rx0, rx0 + o.purge_length, laneB};
 
     const double c = prof.min_clearance;
-    for (int t : o.heads) {
-        std::vector<double> xs;
-        for (const ESlot& s : plan.slots) {
-            xs.push_back(mx0 + s.dx + sync * t + plan.offsets[t][0]);
-            xs.push_back(mx1 + s.dx + sync * t + plan.offsets[t][0]);
-        }
-        xs.push_back(plan.purge[t].x0 + plan.offsets[t][0]);
-        xs.push_back(plan.purge[t].x1 + plan.offsets[t][0]);
-        const double lo = *std::min_element(xs.begin(), xs.end());
-        const double hi = *std::max_element(xs.begin(), xs.end());
-        const double allow_lo = std::max(prof.carriages[t].position_min, t > 0 ? plan.left_stack[t - 1] + c : -1e9);
-        const double allow_hi = std::min(prof.carriages[t].position_max, t < 3 ? plan.right_stack[t + 1] - c : 1e9);
-        check("TOOL_REACH_T" + std::to_string(t), allow_lo - 1e-6 <= lo && hi <= allow_hi + 1e-6, "a head cannot reach its copies");
+    for (int t : o.heads)
         plan.copy_delta[t] = sync * t + plan.offsets[t][0];
-    }
-    std::vector<double> cxs;
-    for (const ESlot& s : plan.slots) {
-        cxs.push_back(mx0 + s.dx);
-        cxs.push_back(mx1 + s.dx);
-    }
-    const double clo = *std::min_element(cxs.begin(), cxs.end());
-    const double chi = *std::max_element(cxs.begin(), cxs.end());
-    bool copy_ok = true;
-    for (int t : o.heads) {
-        if (clo + plan.copy_delta[t] < prof.carriages[t].position_min - 1e-6 || chi + plan.copy_delta[t] > prof.carriages[t].position_max + 1e-6)
-            copy_ok = false;
-    }
-    check("COPY_LIMITS", copy_ok, "COPY carriage range is outside the limits");
-    double spacing = 1e300;
-    for (int i = 0; i + 1 < nh; ++i)
-        spacing = std::min(spacing, plan.copy_delta[o.heads[i + 1]] - plan.copy_delta[o.heads[i]]);
-    check("COPY_CLEARANCE", spacing >= c - 1e-9, "COPY carriage spacing is below min_clearance");
-    std::vector<int> unused;
-    for (int t = 0; t < 4; ++t) {
-        if (std::find(o.heads.begin(), o.heads.end(), t) == o.heads.end())
-            unused.push_back(t);
-    }
-    if (!unused.empty() && !o.heads.empty()) {
-        const int last = o.heads.back();
-        const int nxt = unused.front();
-        const double margin = plan.park_home[nxt] - (chi + plan.copy_delta[last]);
-        check("PARKED_HEADS_CLEAR", margin >= c - 1e-9, "COPY phase leaves a parked neighbour inside min_clearance");
+    if (o.mirror) {
+        const ESlot& slot = plan.slots.front();
+        const double xmin = mx0 + slot.dx;
+        const double xmax = mx1 + slot.dx;
+        const double ox0 = plan.offsets[0][0];
+        const double ox1 = plan.offsets[1][0];
+        const double M = plan.mirror_axis;
+        const double need = c + o.head_margin;
+        const double closest = (2.0 * M - xmax + ox1) - (xmax + ox0);
+        check("MIRROR_CLEARANCE", closest + 1e-9 >= need, "Mirror Mode heads would be closer than min_clearance + head_margin");
+        const double t0_lo = xmin + ox0;
+        const double t0_hi = xmax + ox0;
+        const double t1_lo = 2.0 * M - xmax + ox1;
+        const double t1_hi = 2.0 * M - xmin + ox1;
+        const bool limits_ok =
+            t0_lo >= prof.carriages[0].position_min - 1e-6 && t0_hi <= prof.carriages[0].position_max + 1e-6 &&
+            t1_lo >= prof.carriages[1].position_min - 1e-6 && t1_hi <= prof.carriages[1].position_max + 1e-6;
+        check("MIRROR_LIMITS", limits_ok, "Mirror Mode carriage range is outside the limits");
+        for (int t : o.heads) {
+            std::vector<double> xs;
+            if (t == 1) {
+                xs.push_back(2.0 * M - (mx1 + slot.dx) + plan.offsets[t][0]);
+                xs.push_back(2.0 * M - (mx0 + slot.dx) + plan.offsets[t][0]);
+            } else {
+                xs.push_back(mx0 + slot.dx + plan.offsets[t][0]);
+                xs.push_back(mx1 + slot.dx + plan.offsets[t][0]);
+            }
+            xs.push_back(plan.purge[t].x0 + plan.offsets[t][0]);
+            xs.push_back(plan.purge[t].x1 + plan.offsets[t][0]);
+            const double lo = *std::min_element(xs.begin(), xs.end());
+            const double hi = *std::max_element(xs.begin(), xs.end());
+            check("TOOL_REACH_T" + std::to_string(t),
+                  prof.carriages[t].position_min - 1e-6 <= lo && hi <= prof.carriages[t].position_max + 1e-6,
+                  "a head cannot reach its copies");
+        }
+    } else {
+        for (int t : o.heads) {
+            std::vector<double> xs;
+            for (const ESlot& s : plan.slots) {
+                xs.push_back(mx0 + s.dx + sync * t + plan.offsets[t][0]);
+                xs.push_back(mx1 + s.dx + sync * t + plan.offsets[t][0]);
+            }
+            xs.push_back(plan.purge[t].x0 + plan.offsets[t][0]);
+            xs.push_back(plan.purge[t].x1 + plan.offsets[t][0]);
+            const double lo = *std::min_element(xs.begin(), xs.end());
+            const double hi = *std::max_element(xs.begin(), xs.end());
+            const double allow_lo = std::max(prof.carriages[t].position_min, t > 0 ? plan.left_stack[t - 1] + c : -1e9);
+            const double allow_hi = std::min(prof.carriages[t].position_max, t < 3 ? plan.right_stack[t + 1] - c : 1e9);
+            check("TOOL_REACH_T" + std::to_string(t), allow_lo - 1e-6 <= lo && hi <= allow_hi + 1e-6, "a head cannot reach its copies");
+        }
+        std::vector<double> cxs;
+        for (const ESlot& s : plan.slots) {
+            cxs.push_back(mx0 + s.dx);
+            cxs.push_back(mx1 + s.dx);
+        }
+        const double clo = *std::min_element(cxs.begin(), cxs.end());
+        const double chi = *std::max_element(cxs.begin(), cxs.end());
+        bool copy_ok = true;
+        for (int t : o.heads) {
+            if (clo + plan.copy_delta[t] < prof.carriages[t].position_min - 1e-6 || chi + plan.copy_delta[t] > prof.carriages[t].position_max + 1e-6)
+                copy_ok = false;
+        }
+        check("COPY_LIMITS", copy_ok, "COPY carriage range is outside the limits");
+        double spacing = 1e300;
+        for (int i = 0; i + 1 < nh; ++i)
+            spacing = std::min(spacing, plan.copy_delta[o.heads[i + 1]] - plan.copy_delta[o.heads[i]]);
+        check("COPY_CLEARANCE", spacing >= c - 1e-9, "COPY carriage spacing is below min_clearance");
+        std::vector<int> unused;
+        for (int t = 0; t < 4; ++t) {
+            if (std::find(o.heads.begin(), o.heads.end(), t) == o.heads.end())
+                unused.push_back(t);
+        }
+        if (!unused.empty() && !o.heads.empty()) {
+            const int last = o.heads.back();
+            const int nxt = unused.front();
+            const double margin = plan.park_home[nxt] - (chi + plan.copy_delta[last]);
+            check("PARKED_HEADS_CLEAR", margin >= c - 1e-9, "COPY phase leaves a parked neighbour inside min_clearance");
+        }
     }
     std::vector<double> ys;
     for (const ESlot& s : plan.slots) {
@@ -1983,6 +2072,10 @@ struct FarmGenerator
                 continue;
             }
             const Move& mv = it.mv;
+            if (plan.o.mirror && !copy && tools[0] == 1 &&
+                mv.kind != "extrude" && mv.kind != "travel" && mv.kind != "wipe" &&
+                mv.kind != "retract" && mv.kind != "deretract" && mv.kind != "zmove")
+                throw std::runtime_error("Mirror Mode does not support move '" + mv.kind + "'");
             if (mv.kind == "retract" || mv.kind == "deretract") {
                 g1(nullptr, nullptr, nullptr, &mv.e, &mv.f);
                 for (int t : tools) {
@@ -2178,7 +2271,7 @@ struct FarmGenerator
                 out("M104 T" + std::to_string(a) + " S" + py_fixed(plan.o.standby_temp, 0));
         }
 
-        out("; ===== COPY MODE: layers " + std::to_string(F + 1) + ".." + std::to_string(nL) + ", " + std::to_string((int)H.size()) + " heads synchronized =====");
+        out(std::string("; ===== ") + (plan.o.mirror ? "MIRROR MODE" : "COPY MODE") + ": layers " + std::to_string(F + 1) + ".." + std::to_string(nL) + ", " + std::to_string((int)H.size()) + " heads synchronized =====");
         for (int t : H)
             out("M104 T" + std::to_string(t) + " S" + py_fixed(temp, 0));
         for (int t : H)
@@ -2188,9 +2281,17 @@ struct FarmGenerator
         const Move cm0 = cb.moves()[0];
         auto entry = plan.cmd_xy(0, first_slot, cm0.x0, cm0.y0, true);
         std::array<double, 4> cpos{};
-        for (int t = 0; t < 4; ++t)
-            cpos[t] = in_heads(t) ? entry.first + plan.copy_delta[t] : plan.park_home[t];
-        qpm(cpos, "copy-entry");
+        for (int t = 0; t < 4; ++t) {
+            if (!in_heads(t))
+                cpos[t] = plan.park_home[t];
+            else if (plan.o.mirror && t == 1)
+                cpos[t] = 2.0 * plan.mirror_axis - entry.first + plan.offsets[1][0];
+            else if (plan.o.mirror)
+                cpos[t] = entry.first + plan.offsets[t][0];
+            else
+                cpos[t] = entry.first + plan.copy_delta[t];
+        }
+        qpm(cpos, plan.o.mirror ? "mirror-entry" : "copy-entry");
         const int primary = H.front();
         out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t" + std::to_string(primary) + " MODE=PRIMARY");
         out(std::string("ACTIVATE_EXTRUDER EXTRUDER=") + extr[primary]);
@@ -2198,7 +2299,7 @@ struct FarmGenerator
         out("G90");
         out("M83");
         for (size_t i = 1; i < H.size(); ++i) {
-            out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t" + std::to_string(H[i]) + " MODE=COPY");
+            out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t" + std::to_string(H[i]) + (plan.o.mirror ? " MODE=MIRROR" : " MODE=COPY"));
             out(std::string("SYNC_EXTRUDER_MOTION EXTRUDER=") + extr[H[i]] + " MOTION_QUEUE=" + extr[primary]);
         }
         for (int L = F + 1; L <= nL; ++L) {
@@ -2220,18 +2321,28 @@ struct FarmGenerator
                         set_fans(H, std::strtod(c.text.c_str() + 4, nullptr));
             }
         }
+        auto unsync_and_release = [&]() {
+            out("M400");
+            for (int t = 0; t < 4; ++t)
+                out(std::string("SYNC_EXTRUDER_MOTION EXTRUDER=") + extr[t] + " MOTION_QUEUE=" + extr[t]);
+            out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t0 MODE=PRIMARY");
+            out("ACTIVATE_EXTRUDER EXTRUDER=extruder");
+            out("SET_GCODE_OFFSET X=0 Y=0 Z=0 MOVE=0");
+            out("G90");
+            out("M83");
+            for (int t = 1; t <= 3; ++t)
+                out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t" + std::to_string(t) + " MODE=INACTIVE");
+        };
+        // Mirror firmware keeps reflecting every later XY move, so leave Mirror
+        // before the end lift, park and any other non-print motion.
+        if (plan.o.mirror)
+            unsync_and_release();
         out("; ===== END =====");
         lift_to(safe_z(H, plan.o.park_clearance));
-        out("M400");
-        for (int t = 0; t < 4; ++t)
-            out(std::string("SYNC_EXTRUDER_MOTION EXTRUDER=") + extr[t] + " MOTION_QUEUE=" + extr[t]);
-        out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t0 MODE=PRIMARY");
-        out("ACTIVATE_EXTRUDER EXTRUDER=extruder");
-        out("SET_GCODE_OFFSET X=0 Y=0 Z=0 MOVE=0");
-        out("G90");
-        out("M83");
-        for (int t = 1; t <= 3; ++t)
-            out("SET_DUAL_CARRIAGE CARRIAGE=carriage_t" + std::to_string(t) + " MODE=INACTIVE");
+        if (!plan.o.mirror)
+            unsync_and_release();
+        else
+            out("M400");
         qpm(plan.park_home, "final-park");
         out("TURN_OFF_HEATERS");
         for (int t = 0; t < 4; ++t) {
@@ -2302,17 +2413,24 @@ void publish_plan(QuadroFarmPlan& out, const FarmPlan& plan, const SliceModel& m
     out.fingerprint = fingerprint;
     out.heads = plan.o.heads;
     out.copy_delta = plan.copy_delta;
+    out.mirror = plan.o.mirror;
+    out.mirror_axis = plan.mirror_axis;
     const double fx0 = model.bbox_extrude[0], fy0 = model.bbox_extrude[1], fx1 = model.bbox_extrude[2], fy1 = model.bbox_extrude[3];
     for (int t : plan.o.heads) {
         for (const ESlot& s : plan.slots) {
             QuadroFarmSlot slot;
             slot.index = s.index + t * (int)plan.slots.size();
             slot.tool = t;
-            const double dxp = s.dx + plan.sync_pitch * t;
             const double dyp = s.dy - plan.offsets[t][1];
-            slot.x0 = fx0 + dxp;
+            if (plan.o.mirror && t == 1) {
+                slot.x0 = 2.0 * plan.mirror_axis - (fx1 + s.dx);
+                slot.x1 = 2.0 * plan.mirror_axis - (fx0 + s.dx);
+            } else {
+                const double dxp = s.dx + plan.sync_pitch * t;
+                slot.x0 = fx0 + dxp;
+                slot.x1 = fx1 + dxp;
+            }
             slot.y0 = fy0 + dyp;
-            slot.x1 = fx1 + dxp;
             slot.y1 = fy1 + dyp;
             out.slots.push_back(slot);
         }
@@ -2519,6 +2637,10 @@ bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMac
     SliceModel model;
     if (!load_slice(slice_path, model, diags)) {
         error = diags.all_errors().empty() ? "The sliced G-code could not be read." : diags.all_errors();
+        if (call.mirror && (error.find("arc") != std::string::npos || error.find("G2") != std::string::npos || error.find("G3") != std::string::npos))
+            error = "Mirror Mode does not support arc moves (G2/G3).";
+        else if (call.mirror && error.find("not supported") != std::string::npos)
+            error = "Mirror Mode rejected an unsupported command: " + error;
         return false;
     }
     if (profile.mesh.matrix.empty()) {
@@ -2532,6 +2654,7 @@ bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMac
     o.standby_temp = call.standby_temp;
     o.timed_preheat = call.timed_preheat;
     o.omit_pa_when_unset = call.omit_pa_when_unset;
+    o.mirror = call.mirror;
     o.title = call.title;
     FarmPlan plan;
     if (!make_plan(model, profile, call.count, call.foundation_layers, plan, diags, &o)) {
@@ -2571,7 +2694,7 @@ QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, c
         return out;
     }
     if (footprint.empty()) {
-        out.errors.push_back({"SLICE_EMPTY", "Copy Mode needs one model on the plate."});
+        out.errors.push_back({"SLICE_EMPTY", call.mirror ? "Mirror Mode needs one model on the plate." : "Copy Mode needs one model on the plate."});
         return out;
     }
 
@@ -2591,7 +2714,7 @@ QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, c
     if (model_height > 0 && layer > 0)
         layer_count = std::max(1, (int)std::ceil(model_height / layer - 1e-9));
     if (layer_count > 0 && layer_count < call.foundation_layers + 1) {
-        out.errors.push_back({"PLAN_FOUNDATION", "The model is shorter than the Copy foundation."});
+        out.errors.push_back({"PLAN_FOUNDATION", call.mirror ? "The model is shorter than the Mirror foundation." : "The model is shorter than the Copy foundation."});
         return out;
     }
 
@@ -2602,6 +2725,7 @@ QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, c
     o.standby_temp = call.standby_temp;
     o.timed_preheat = call.timed_preheat;
     o.omit_pa_when_unset = call.omit_pa_when_unset;
+    o.mirror = call.mirror;
     o.title = call.title;
     FarmPlan layout;
     Diags diags;

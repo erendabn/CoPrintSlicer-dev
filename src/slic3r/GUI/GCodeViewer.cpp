@@ -3468,7 +3468,7 @@ void GCodeViewer::render_shells(int canvas_width, int canvas_height)
     // model stays at its original place, so its shell would show behind the copies.
     if (wxGetApp().is_editor() && wxGetApp().plater() != nullptr) {
         const PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
-        if (plate != nullptr && (plate->get_quadro_mode() == "farm" || plate->get_quadro_mode() == "copy"))
+        if (plate != nullptr && quadro_mode_uses_engine(plate->get_quadro_mode()))
             return;
     }
     //BBS: add shell previewing logic
@@ -3512,7 +3512,7 @@ void GCodeViewer::update_farm_slot_frames()
     }
 
     PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
-    const bool farm_or_copy = plate != nullptr && (plate->get_quadro_mode() == "farm" || plate->get_quadro_mode() == "copy");
+    const bool farm_or_copy = plate != nullptr && quadro_mode_uses_engine(plate->get_quadro_mode());
     if (!farm_or_copy || has_data()) {
         clear_frames();
         return;
@@ -5366,8 +5366,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         }
 
         const bool farm_preview = wxGetApp().plater() && wxGetApp().plater()->get_partplate_list().get_curr_plate() &&
-                                  (wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_quadro_mode() == "farm" ||
-                                   wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_quadro_mode() == "copy");
+                                  quadro_mode_uses_engine(wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_quadro_mode());
         if (!farm_preview) {
             //BBS display filament change times
             ImGui::Dummy({window_padding, window_padding});

@@ -2958,11 +2958,14 @@ static void quadro_preview_from_farm_file(const std::string& path, const QuadroF
                 push_move(on_plate(part_points[i]), i > 0 && part_extrude[i] != 0, part_lines[i], part_layer, tool);
         } else if (plan.count == 2) {
             // Copy writes the T0 command. T1 is that command plus copy_delta[1].
+            // Mirror writes the T0 command. T1 is that command reflected about mirror_axis, plus the T1 X offset.
             // T2 and T3 stay parked, so they are not drawn.
             const std::vector<int> heads = plan.heads.empty() ? std::vector<int>{0, 1} : plan.heads;
             auto head_point = [&](size_t i, int tool) {
                 Vec3d point = part_points[i];
-                if (tool >= 0 && tool < 4)
+                if (plan.mirror && tool == 1)
+                    point.x() = 2.0 * plan.mirror_axis - point.x() + profile.offsets[1].x;
+                else if (tool >= 0 && tool < 4)
                     point.x() += plan.copy_delta[size_t(tool)];
                 return on_plate(point);
             };
@@ -3014,7 +3017,7 @@ static void quadro_preview_from_farm_file(const std::string& path, const QuadroF
         ++line_id;
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
-        if (line.rfind("; ===== COPY MODE", 0) == 0) {
+        if (line.rfind("; ===== COPY MODE", 0) == 0 || line.rfind("; ===== MIRROR MODE", 0) == 0) {
             flush_part();
             copy_mode = true;
             continue;
@@ -3408,16 +3411,19 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
                 }
             }
         }
-        if (print->config().quadro_production_mode.value == "copy") {
+        if (print->config().quadro_production_mode.value == "copy" || print->config().quadro_production_mode.value == "mirror") {
+            const bool mirror_mode = print->config().quadro_production_mode.value == "mirror";
             std::string copy_error;
             QuadroFarmRewriteControl copy_control;
             copy_control.status = [print](int percent, const std::string& message) {
                 print->set_status(percent, message);
             };
             copy_control.cancel = [print]() { print->throw_if_canceled(); };
-            if (!quadro_rewrite_copy_file(path, copy_error, &copy_control)) {
+            const bool rewritten = mirror_mode ? quadro_rewrite_mirror_file(path, copy_error, &copy_control)
+                                               : quadro_rewrite_copy_file(path, copy_error, &copy_control);
+            if (!rewritten) {
                 boost::nowide::remove(path);
-                throw Slic3r::RuntimeError(copy_error.empty() ? std::string("Copy Mode could not write the G-code.") : copy_error);
+                throw Slic3r::RuntimeError(copy_error.empty() ? std::string(mirror_mode ? "Mirror Mode could not write the G-code." : "Copy Mode could not write the G-code.") : copy_error);
             }
             if (result != nullptr) {
                 result->lines_ends.clear();
@@ -3433,7 +3439,7 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
                 const QuadroFarmJob copy_job = quadro_farm_get_job();
                 if (copy_job.plan.errors.empty() && !copy_job.plan.slots.empty()) {
                     print->throw_if_canceled();
-                    print->set_status(96, L("Copy: preparing preview"));
+                    print->set_status(96, mirror_mode ? L("Mirror: preparing preview") : L("Copy: preparing preview"));
                     quadro_preview_from_farm_file(path, copy_job.plan, copy_job.profile, print->get_plate_origin(), *result, *result);
                 }
                 if (quadro_farm_apply_gcode_estimate(path, print->config(), copy_job.profile, *result)) {

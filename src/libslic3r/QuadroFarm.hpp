@@ -24,8 +24,18 @@ enum class QuadroProductionMode {
 
 QuadroProductionMode quadro_mode_from_string(const std::string& mode);
 const char*          quadro_mode_to_string(QuadroProductionMode mode);
-// Normal, Farm and Copy produce G-code. Dual Color and Mirror stay visible and block slicing.
+// Normal, Farm, Copy and Mirror produce G-code. Dual Color stays visible and blocks slicing.
 bool                 quadro_mode_ready(QuadroProductionMode mode);
+
+inline bool quadro_mode_uses_engine(const std::string& mode)
+{
+    return mode == "farm" || mode == "copy" || mode == "mirror";
+}
+
+inline bool quadro_mode_is_pair(const std::string& mode)
+{
+    return mode == "copy" || mode == "mirror";
+}
 
 struct QuadroFarmError
 {
@@ -151,6 +161,9 @@ struct QuadroFarmPlan
     // Copy preview uses these. Farm preview keeps its own four-head offsets.
     std::vector<int> heads;
     std::array<double, 4> copy_delta{};
+    // Mirror preview reflects the T1 copy about mirror_axis. Copy and Farm leave these unset.
+    bool   mirror = false;
+    double mirror_axis = 0;
     bool ok() const { return errors.empty() && count >= 4 && !slots.empty(); }
 };
 
@@ -274,6 +287,7 @@ struct QuadroEngineCall
     double           standby_temp = 140;
     bool             timed_preheat = false;
     bool             omit_pa_when_unset = true;
+    bool             mirror = false;
     std::string      title = "Farm Mode";
 };
 

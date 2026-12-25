@@ -56,6 +56,7 @@ add_executable(${_TEST_NAME}_tests
     test_imex_helpers.cpp
     test_quadro_farm.cpp
     test_quadro_copy.cpp
+    test_quadro_mirror.cpp
     test_imex_zones.cpp
     test_multimaterial_segmentation.cpp
     test_placeholder_parser.cpp

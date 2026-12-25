@@ -90,7 +90,7 @@ wxString mode_description(QuadroProductionMode mode)
     case QuadroProductionMode::Copy:
         return _L("2 copies — T0 prints the left copy, T1 the right copy. T2 and T3 stay parked.");
     case QuadroProductionMode::Mirror:
-        return _L("Mirrored copy of the part with the same head pairs.");
+        return _L("2 copies. T0 prints the model, T1 prints the mirrored copy. T2 and T3 stay parked.");
     case QuadroProductionMode::Normal: break;
     }
     return {};
@@ -477,6 +477,10 @@ wxString quadro_farm_error_label(const std::string& code, const std::string& fal
         return _L("That many copies of this model do not fit on the measured bed.");
     if (code == "PLAN_COPY_GAP" || code == "PLAN_COPY_CLEARANCE")
         return _L("The copies or the four heads would be too close to each other.");
+    if (code == "PLAN_MIRROR_CLEARANCE")
+        return _L("The Mirror heads would be too close to each other.");
+    if (code == "PLAN_MIRROR_LIMITS")
+        return _L("The Mirror heads would leave their carriage limits.");
     if (code == "PLAN_PURGE_LANES")
         return _L("There is not enough room at the front of the bed for the prime lines.");
     if (code == "PROFILE_MESH_MISSING")
