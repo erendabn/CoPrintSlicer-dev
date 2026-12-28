@@ -700,6 +700,21 @@ static double diag_farm_named_number(const std::string& line, const std::string&
     return std::atof(line.c_str() + at + key.size());
 }
 
+static void diag_process_buffer_lines(GCodeProcessor& processor, const std::string& buffer)
+{
+    std::istringstream lines(buffer);
+    std::string line;
+    size_t index = 0;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        std::fprintf(stderr, "DIAG line %zu: %.80s\n", index, line.c_str());
+        std::fflush(stderr);
+        processor.process_buffer(line + "\n");
+        ++index;
+    }
+}
+
 // TEMPORARY - remove after Windows SIGSEGV is located
 TEST_CASE("DIAG Farm preview steps (temporary)", "[QuadroFarm]")
 {
@@ -872,7 +887,7 @@ TEST_CASE("DIAG Farm preview steps (temporary)", "[QuadroFarm]")
     diag_step("processor_apply_config", "end");
 
     diag_step("processor_process_buffer", "begin");
-    processor.process_buffer(timed);
+    diag_process_buffer_lines(processor, timed);
     diag_step("processor_process_buffer", "end");
 
     diag_step("processor_finalize", "begin");
@@ -937,6 +952,19 @@ TEST_CASE("DIAG Farm preview steps (temporary)", "[QuadroFarm]")
     diag_step("apply_gcode_estimate", "begin");
     REQUIRE(quadro_farm_apply_gcode_estimate(path, config, profile, real_result));
     diag_step("apply_gcode_estimate", "end");
+
+    diag_step("small_buffer", "begin");
+    GCodeProcessor small_processor;
+    small_processor.reset();
+    small_processor.initialize(path);
+    small_processor.initialize_result_moves();
+    small_processor.apply_config(config);
+    const std::string small_buffer =
+        "G90\nM83\nT0\nSET_VELOCITY_LIMIT ACCEL=5000 ACCEL_TO_DECEL=2500\n"
+        "G1 X10 Y10 F6000\nG1 X20 Y10 E1 F3000\n";
+    diag_process_buffer_lines(small_processor, small_buffer);
+    small_processor.finalize(false);
+    diag_step("small_buffer", "end");
 }
 
 TEST_CASE("Farm Mode rejects a slice that labels two objects", "[QuadroFarm]")
