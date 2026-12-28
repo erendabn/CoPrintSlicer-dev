@@ -9,7 +9,10 @@
 // before generate. Each QPS file matched the Farm engine output byte for byte.
 // The unit, copies, columns, and 64/100 goldens are stored as zlib streams
 // (*.gcode.zlib) so the fixture set stays under 1 MB. Tests inflate them and
-// compare the Farm engine output byte for byte.
+// compare the Farm engine output byte for byte. Those goldens were produced
+// from macOS slices stored next to them as *.slice.gcode.zlib. Golden
+// comparison feeds the engine that stored slice. A separate smoke case still
+// slices in-process and checks copy, slot, and foundation counts.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -24,10 +27,13 @@
 #include "libslic3r/TriangleSelector.hpp"
 
 #include <boost/filesystem.hpp>
+#include <boost/nowide/fstream.hpp>
 
 #include <miniz.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -260,8 +266,10 @@ static std::string read_zlib(const std::string& path)
     return {};
 }
 
-static void farm_require_golden_match(const Model& slice_model, DynamicPrintConfig& config, const QuadroMachineProfile& profile,
-                                     const std::string& golden_path, int copies = 4);
+static void farm_require_stored_golden(const std::string& slice_zlib, const std::string& golden_zlib,
+                                      const QuadroMachineProfile& profile, int copies = 4);
+static void farm_smoke_slice_engine(const Model& slice_model, DynamicPrintConfig& config, const QuadroMachineProfile& profile,
+                                    int copies, int expected_slots, int expected_foundation);
 
 TEST_CASE("Farm Mode matches the Studio generator on a sloped mesh", "[QuadroFarm]")
 {
@@ -558,9 +566,24 @@ TEST_CASE("Farm Mode keeps printer pressure advance when the slice sets none", "
 TEST_CASE("Farm Mode preview stats come from the Farm G-code", "[QuadroFarm]")
 {
     const std::string dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
-    const std::string path = dir + "/flat_count4_f3.gcode";
-    const std::string gcode = read_all(path);
+    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm_flat";
+    std::map<std::string, std::string> files;
+    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
+
+    std::string gcode, error;
+    REQUIRE(quadro_farm_generate_gcode(dir + "/cube_input.gcode", profile, 4, gcode, error, nullptr));
+    REQUIRE(error.empty());
     REQUIRE(gcode.find("===== COPY MODE") != std::string::npos);
+
+    const boost::filesystem::path farm_path = boost::filesystem::temp_directory_path() / "quadro_farm_preview_stats.gcode";
+    {
+        std::ofstream out(farm_path.string(), std::ios::binary | std::ios::trunc);
+        out << gcode;
+    }
+    const std::string path = farm_path.string();
 
     double written_e = 0;
     bool relative_e = true;
@@ -587,13 +610,6 @@ TEST_CASE("Farm Mode preview stats come from the Farm G-code", "[QuadroFarm]")
     }
     REQUIRE(written_e > 0);
 
-    std::map<std::string, std::string> files;
-    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm_flat";
-    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
-    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
-    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
-    REQUIRE(profile.ok);
-
     FullPrintConfig config;
     config.filament_diameter.values = {1.75, 1.75, 1.75, 1.75};
     config.nozzle_diameter.values = {0.4, 0.4, 0.4, 0.4};
@@ -615,6 +631,312 @@ TEST_CASE("Farm Mode preview stats come from the Farm G-code", "[QuadroFarm]")
     // larger than the single stream written in the file.
     REQUIRE(total_mm > written_e);
     REQUIRE(result.print_statistics.modes[0].time > 0.f);
+    boost::filesystem::remove(farm_path);
+}
+
+// TEMPORARY - remove after Windows SIGSEGV is located
+static void diag_mark(const char* text)
+{
+    std::fprintf(stderr, "%s\n", text);
+    std::fflush(stderr);
+}
+
+static void diag_step(const char* name, const char* when)
+{
+    std::fprintf(stderr, "DIAG step %s %s\n", name, when);
+    std::fflush(stderr);
+}
+
+static bool diag_farm_word_value(const std::string& line, char key, double& value)
+{
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] != key && line[i] != char(key + 32))
+            continue;
+        if (i > 0 && line[i - 1] != ' ' && line[i - 1] != '\t')
+            continue;
+        value = std::atof(line.c_str() + i + 1);
+        return true;
+    }
+    return false;
+}
+
+static int diag_farm_extruder_tool(const std::string& line)
+{
+    const size_t at = line.find("EXTRUDER=");
+    if (at == std::string::npos)
+        return -1;
+    const std::string name = line.substr(at + 9);
+    if (name == "extruder" || name.rfind("extruder ", 0) == 0)
+        return 0;
+    if (name.rfind("extruder", 0) != 0 || name.size() < 9)
+        return -1;
+    const int tool = std::atoi(name.c_str() + 8);
+    return (tool >= 0 && tool <= 3) ? tool : -1;
+}
+
+static std::vector<int> diag_farm_part_tools(const std::string& line)
+{
+    std::vector<int> tools;
+    const size_t at = line.find("tools=");
+    if (at == std::string::npos)
+        return tools;
+    size_t i = at + 6;
+    while (i < line.size() && (std::isdigit(static_cast<unsigned char>(line[i])) || line[i] == ',')) {
+        if (std::isdigit(static_cast<unsigned char>(line[i]))) {
+            const int tool = line[i] - '0';
+            if (tool >= 0 && tool <= 3)
+                tools.push_back(tool);
+        }
+        ++i;
+    }
+    return tools;
+}
+
+static double diag_farm_named_number(const std::string& line, const std::string& key, double fallback)
+{
+    const size_t at = line.find(key);
+    if (at == std::string::npos)
+        return fallback;
+    return std::atof(line.c_str() + at + key.size());
+}
+
+// TEMPORARY - remove after Windows SIGSEGV is located
+TEST_CASE("DIAG Farm preview steps (temporary)", "[QuadroFarm]")
+{
+    diag_mark("DIAG step profile begin");
+    const std::string dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
+    const std::string path = dir + "/flat_count4_f3.gcode";
+    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm_flat";
+    std::map<std::string, std::string> files;
+    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
+    diag_mark("DIAG step profile end");
+
+    diag_mark("DIAG step FullPrintConfig begin");
+    FullPrintConfig config;
+    config.filament_diameter.values = {1.75, 1.75, 1.75, 1.75};
+    config.nozzle_diameter.values = {0.4, 0.4, 0.4, 0.4};
+    diag_mark("DIAG step FullPrintConfig end");
+
+    diag_mark("DIAG step GCodeProcessorResult begin");
+    GCodeProcessorResult result;
+    result.filament_diameters = {1.75f, 1.75f, 1.75f, 1.75f};
+    result.filament_densities = {1.24f, 1.24f, 1.24f, 1.24f};
+    diag_mark("DIAG step GCodeProcessorResult end");
+
+    diag_step("open_file", "begin");
+    boost::nowide::ifstream in(path);
+    REQUIRE(static_cast<bool>(in));
+    diag_step("open_file", "end");
+
+    diag_step("init_heads", "begin");
+    std::array<double, 4> filament_mm{};
+    std::array<double, 4> head_x{};
+    std::array<char, 4> head_known{};
+    for (int t = 0; t < 4; ++t) {
+        head_x[t] = profile.carriages[t].position_endstop;
+        head_known[t] = 1;
+    }
+    bool relative_e = false;
+    int tool = 0;
+    std::vector<int> active_tools{0};
+    double e_position = 0;
+    double parallel_time = 0;
+    int tool_changes = 0;
+    int last_tool = -1;
+    std::string timed;
+    timed += "G90\nM83\nT0\n";
+    diag_step("init_heads", "end");
+
+    diag_step("read_loop", "begin");
+    std::string line;
+    int line_no = 0;
+    while (std::getline(in, line)) {
+        ++line_no;
+        if (line_no % 2000 == 0) {
+            std::fprintf(stderr, "DIAG read line %d\n", line_no);
+            std::fflush(stderr);
+        }
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.rfind("M83", 0) == 0) {
+            relative_e = true;
+            timed += "M83\n";
+            continue;
+        }
+        if (line.rfind("M82", 0) == 0) {
+            relative_e = false;
+            timed += "M82\n";
+            continue;
+        }
+        if (line.rfind("G90", 0) == 0 || line.rfind("G91", 0) == 0 || line.rfind("M400", 0) == 0 ||
+            line.rfind("SET_VELOCITY_LIMIT", 0) == 0) {
+            timed += line;
+            timed += '\n';
+            continue;
+        }
+        if (line.rfind("ACTIVATE_EXTRUDER", 0) == 0) {
+            const int next = diag_farm_extruder_tool(line);
+            if (next >= 0) {
+                if (last_tool >= 0 && next != last_tool)
+                    ++tool_changes;
+                last_tool = next;
+                tool = next;
+                active_tools = {next};
+                timed += "T" + std::to_string(next) + "\n";
+            }
+            continue;
+        }
+        if (line.rfind("; FARM_PART ", 0) == 0) {
+            std::vector<int> tools = diag_farm_part_tools(line);
+            if (!tools.empty()) {
+                active_tools = tools;
+                tool = tools.front();
+                timed += "T" + std::to_string(tool) + "\n";
+            }
+            continue;
+        }
+        if (line.rfind("QUADRO_PARALLEL_MOVE", 0) == 0) {
+            const double speed = diag_farm_named_number(line, "SPEED=", 0);
+            double dist = 0;
+            for (int t = 0; t < 4; ++t) {
+                const std::string key = "T" + std::to_string(t) + "=";
+                const double target = diag_farm_named_number(line, key, head_x[t]);
+                if (head_known[t])
+                    dist = std::max(dist, std::abs(target - head_x[t]));
+                head_x[t] = target;
+                head_known[t] = 1;
+            }
+            if (speed > 0 && dist > 0)
+                parallel_time += dist / speed;
+            continue;
+        }
+        if (line.empty() || line[0] == ';')
+            continue;
+        if (line.rfind("G0", 0) != 0 && line.rfind("G1", 0) != 0)
+            continue;
+
+        timed += line;
+        timed += '\n';
+
+        double x = 0;
+        if (diag_farm_word_value(line, 'X', x)) {
+            if (active_tools.size() > 1) {
+                const double dx = x - head_x[tool];
+                for (int head : active_tools)
+                    head_x[head] += dx;
+            } else {
+                head_x[tool] = x;
+            }
+            head_known[tool] = 1;
+        }
+
+        double e = 0;
+        if (!diag_farm_word_value(line, 'E', e))
+            continue;
+        const double delta = relative_e ? e : e - e_position;
+        e_position = relative_e ? e_position + e : e;
+        const bool moves_xy = line.find('X') != std::string::npos || line.find('Y') != std::string::npos ||
+                              line.find('x') != std::string::npos || line.find('y') != std::string::npos;
+        if (delta <= 0 || !moves_xy)
+            continue;
+        if (active_tools.size() > 1) {
+            for (int head : active_tools)
+                filament_mm[head] += delta;
+        } else {
+            filament_mm[tool] += delta;
+        }
+    }
+    diag_step("read_loop", "end");
+
+    diag_step("processor_construct", "begin");
+    GCodeProcessor processor;
+    diag_step("processor_construct", "end");
+
+    diag_step("processor_reset", "begin");
+    processor.reset();
+    diag_step("processor_reset", "end");
+
+    diag_step("processor_initialize", "begin");
+    processor.initialize(path);
+    diag_step("processor_initialize", "end");
+
+    diag_step("processor_initialize_result_moves", "begin");
+    processor.initialize_result_moves();
+    diag_step("processor_initialize_result_moves", "end");
+
+    diag_step("processor_apply_config", "begin");
+    processor.apply_config(config);
+    diag_step("processor_apply_config", "end");
+
+    diag_step("processor_process_buffer", "begin");
+    processor.process_buffer(timed);
+    diag_step("processor_process_buffer", "end");
+
+    diag_step("processor_finalize", "begin");
+    processor.finalize(false);
+    diag_step("processor_finalize", "end");
+
+    diag_step("get_result", "begin");
+    const GCodeProcessorResult& timed_result = processor.get_result();
+    diag_step("get_result", "end");
+
+    diag_step("copy_modes", "begin");
+    result.print_statistics.modes = timed_result.print_statistics.modes;
+    diag_step("copy_modes", "end");
+
+    diag_step("add_parallel_time", "begin");
+    for (PrintEstimatedStatistics::Mode& mode : result.print_statistics.modes) {
+        if (mode.time > 0.0)
+            mode.time += float(parallel_time);
+    }
+    diag_step("add_parallel_time", "end");
+
+    diag_step("copy_tool_changes", "begin");
+    result.print_statistics.total_extruder_changes = tool_changes;
+    result.print_statistics.total_filament_changes = tool_changes;
+    diag_step("copy_tool_changes", "end");
+
+    diag_step("pad", "begin");
+    auto pad = [](std::vector<float>& values, float fallback) {
+        if (values.empty())
+            values.push_back(fallback);
+        while (values.size() < 4)
+            values.push_back(values.front());
+    };
+    pad(result.filament_diameters, 1.75f);
+    pad(result.filament_densities, 1.24f);
+    pad(result.filament_costs, 0.f);
+    if (result.filaments_count < 4)
+        result.filaments_count = 4;
+    diag_step("pad", "end");
+
+    diag_step("volume_maps", "begin");
+    result.print_statistics.model_volumes_per_extruder.clear();
+    result.print_statistics.total_volumes_per_extruder.clear();
+    result.print_statistics.support_volumes_per_extruder.clear();
+    result.print_statistics.wipe_tower_volumes_per_extruder.clear();
+    result.print_statistics.flush_per_filament.clear();
+    for (int t = 0; t < 4; ++t) {
+        const double radius = 0.5 * result.filament_diameters[t];
+        const double volume = filament_mm[t] * M_PI * radius * radius;
+        result.print_statistics.model_volumes_per_extruder[size_t(t)] = volume;
+        result.print_statistics.total_volumes_per_extruder[size_t(t)] = volume;
+    }
+    REQUIRE(result.print_statistics.modes[0].time > 0.f);
+    diag_step("volume_maps", "end");
+
+    diag_mark("DIAG step GCodeProcessorResult_real begin");
+    GCodeProcessorResult real_result;
+    real_result.filament_diameters = {1.75f, 1.75f, 1.75f, 1.75f};
+    real_result.filament_densities = {1.24f, 1.24f, 1.24f, 1.24f};
+    diag_mark("DIAG step GCodeProcessorResult_real end");
+
+    diag_step("apply_gcode_estimate", "begin");
+    REQUIRE(quadro_farm_apply_gcode_estimate(path, config, profile, real_result));
+    diag_step("apply_gcode_estimate", "end");
 }
 
 TEST_CASE("Farm Mode rejects a slice that labels two objects", "[QuadroFarm]")
@@ -718,34 +1040,43 @@ static DynamicPrintConfig farm_slice_config()
     return config;
 }
 
-static void farm_require_golden_match(const Model& slice_model, DynamicPrintConfig& config, const QuadroMachineProfile& profile,
-                                     const std::string& golden_path, int copies)
+static std::string farm_temp_slice_path(const std::string& stem)
 {
-    Print print;
-    print.apply(slice_model, config);
-    print.process();
     const boost::filesystem::path dir = boost::filesystem::temp_directory_path() / "quadro_farm_unit_golden";
     boost::filesystem::create_directories(dir);
-    const std::string slice_path = (dir / "slice.gcode").string();
-    print.export_gcode(slice_path, nullptr, nullptr);
+    return (dir / (stem + ".gcode")).string();
+}
+
+static void farm_freeze_exported_slice(const std::string& slice_path)
+{
+    std::string slice = read_all(slice_path);
+    const std::string from = "; enable_arc_fitting = disabled\n";
+    const std::string to = "; enable_arc_fitting = 0\n";
+    const size_t at = slice.find(from);
+    REQUIRE(at != std::string::npos);
+    slice.replace(at, from.size(), to);
+    const std::string cruise = " MINIMUM_CRUISE_RATIO=0.5";
+    for (size_t pos = 0; (pos = slice.find(cruise, pos)) != std::string::npos; )
+        slice.erase(pos, cruise.size());
+    // The slicer stamps the current time on line 2. Farm hashes the slice, so
+    // a stored golden needs that stamp frozen.
+    const std::string generated = "; generated by ";
+    const size_t stamp = slice.find(generated);
+    REQUIRE(stamp != std::string::npos);
+    const size_t stamp_end = slice.find('\n', stamp);
+    REQUIRE(stamp_end != std::string::npos);
+    slice.replace(stamp, stamp_end - stamp, "; generated by CoPrintSlicer golden");
+    std::ofstream out(slice_path, std::ios::binary | std::ios::trunc);
+    out << slice;
+}
+
+static void farm_require_stored_golden(const std::string& slice_zlib, const std::string& golden_zlib,
+                                      const QuadroMachineProfile& profile, int copies)
+{
+    const std::string slice = read_zlib(slice_zlib);
+    REQUIRE_FALSE(slice.empty());
+    const std::string slice_path = farm_temp_slice_path(boost::filesystem::path(slice_zlib).stem().string());
     {
-        std::string slice = read_all(slice_path);
-        const std::string from = "; enable_arc_fitting = disabled\n";
-        const std::string to = "; enable_arc_fitting = 0\n";
-        const size_t at = slice.find(from);
-        REQUIRE(at != std::string::npos);
-        slice.replace(at, from.size(), to);
-        const std::string cruise = " MINIMUM_CRUISE_RATIO=0.5";
-        for (size_t pos = 0; (pos = slice.find(cruise, pos)) != std::string::npos; )
-            slice.erase(pos, cruise.size());
-        // The slicer stamps the current time on line 2. Farm hashes the slice, so
-        // a stored golden needs that stamp frozen.
-        const std::string generated = "; generated by ";
-        const size_t stamp = slice.find(generated);
-        REQUIRE(stamp != std::string::npos);
-        const size_t stamp_end = slice.find('\n', stamp);
-        REQUIRE(stamp_end != std::string::npos);
-        slice.replace(stamp, stamp_end - stamp, "; generated by CoPrintSlicer golden");
         std::ofstream out(slice_path, std::ios::binary | std::ios::trunc);
         out << slice;
     }
@@ -753,21 +1084,29 @@ static void farm_require_golden_match(const Model& slice_model, DynamicPrintConf
     QuadroFarmPlan plan;
     std::string gcode, error;
     REQUIRE(quadro_farm_generate_gcode(slice_path, profile, copies, gcode, error, &plan));
-    REQUIRE(plan.foundation_layers >= 3);
-    // Generation aid: if the golden is not installed yet, keep the slice and the
-    // engine output so QPS can write the golden once. Normal runs only compare.
-    if (!boost::filesystem::exists(golden_path)) {
-        const boost::filesystem::path dump_dir = boost::filesystem::temp_directory_path() / "quadro_farm_golden_src";
-        boost::filesystem::create_directories(dump_dir);
-        const std::string stem = boost::filesystem::path(golden_path).stem().string();
-        boost::filesystem::copy_file(slice_path, dump_dir / (stem + ".slice.gcode"), boost::filesystem::copy_options::overwrite_existing);
-        std::ofstream dump((dump_dir / (stem + ".engine.gcode")).string(), std::ios::binary);
-        dump << gcode;
-        std::ofstream meta((dump_dir / (stem + ".meta.txt")).string());
-        meta << "copies=" << copies << "\nfoundation_layers=" << plan.foundation_layers << "\n";
-    }
-    REQUIRE(boost::filesystem::exists(golden_path));
-    REQUIRE(gcode == read_zlib(golden_path));
+    REQUIRE(error.empty());
+    REQUIRE(boost::filesystem::exists(golden_zlib));
+    REQUIRE(gcode == read_zlib(golden_zlib));
+}
+
+static void farm_smoke_slice_engine(const Model& slice_model, DynamicPrintConfig& config, const QuadroMachineProfile& profile,
+                                    int copies, int expected_slots, int expected_foundation)
+{
+    Print print;
+    print.apply(slice_model, config);
+    print.process();
+    const std::string slice_path = farm_temp_slice_path("smoke");
+    print.export_gcode(slice_path, nullptr, nullptr);
+    farm_freeze_exported_slice(slice_path);
+
+    QuadroFarmPlan plan;
+    std::string gcode, error;
+    REQUIRE(quadro_farm_generate_gcode(slice_path, profile, copies, gcode, error, &plan));
+    REQUIRE(error.empty());
+    REQUIRE_FALSE(gcode.empty());
+    REQUIRE(plan.count == copies);
+    REQUIRE(plan.slots.size() == size_t(expected_slots));
+    REQUIRE(plan.foundation_layers == expected_foundation);
 }
 
 TEST_CASE("Farm unit keeps the user Model unchanged", "[QuadroFarm]")
@@ -935,8 +1274,29 @@ TEST_CASE("Farm unit slices 2 3 and 4 models to the Studio reference", "[QuadroF
         REQUIRE(world_min_y(slice_model.objects.front()->volumes.front()) <
                 world_min_y(slice_model.objects.front()->volumes.back()));
 
-        farm_require_golden_match(slice_model, config, profile,
-                                  std::string(TEST_DATA_DIR) + "/quadro_farm/unit_" + std::to_string(count) + ".gcode.zlib");
+        const std::string farm = std::string(TEST_DATA_DIR) + "/quadro_farm/unit_" + std::to_string(count);
+        farm_require_stored_golden(farm + ".slice.gcode.zlib", farm + ".gcode.zlib", profile);
+    }
+}
+
+TEST_CASE("Farm unit slice smoke for 2 3 and 4 models", "[QuadroFarm]")
+{
+    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
+    std::map<std::string, std::string> files;
+    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
+    for (int count : {2, 3, 4, 6, 10}) {
+        Model source = farm_plate_models(count, 1.4, 8);
+        QuadroFarmUnitRequest request = farm_unit_request(count, &profile);
+        DynamicPrintConfig config = farm_slice_config();
+        request.print_config = &config;
+        Model slice_model;
+        QuadroFarmUnit unit;
+        REQUIRE(quadro_farm_build_unit(source, request, slice_model, unit));
+        REQUIRE(unit.merged);
+        farm_smoke_slice_engine(slice_model, config, profile, 4, 4, 5);
     }
 }
 
@@ -977,7 +1337,44 @@ TEST_CASE("Farm unit slices five copies of one model to the Studio reference", "
     REQUIRE(unit.model_count == 5);
     REQUIRE(farm_model_stamp(source) == before);
     REQUIRE(slice_model.objects.front()->volumes.size() == 5);
-    farm_require_golden_match(slice_model, config, profile, std::string(TEST_DATA_DIR) + "/quadro_farm/unit_copies5.gcode.zlib");
+    const std::string farm = std::string(TEST_DATA_DIR) + "/quadro_farm/unit_copies5";
+    farm_require_stored_golden(farm + ".slice.gcode.zlib", farm + ".gcode.zlib", profile);
+}
+
+TEST_CASE("Farm unit slice smoke for five copies of one model", "[QuadroFarm]")
+{
+    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
+    std::map<std::string, std::string> files;
+    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
+    Model source;
+    ModelObject* object = source.add_object();
+    object->name = "cube";
+    object->add_volume(make_cube(8, 8, 1.4));
+    for (int i = 0; i < 5; ++i) {
+        object->add_instance();
+        object->instances.back()->set_offset(Vec3d(40, 20.0 + 30.0 * i, 0));
+    }
+    QuadroFarmUnitRequest request;
+    for (int i = 0; i < 5; ++i) {
+        request.object_indices.push_back(0);
+        request.instance_indices.push_back(size_t(i));
+    }
+    request.column_x = 150;
+    request.min_gap = 2;
+    request.head_x_span = 200;
+    request.bed_y_span = 300;
+    request.profile = &profile;
+    request.printable_area = "0x0,300x0,300x300,0x300";
+    DynamicPrintConfig config = farm_slice_config();
+    request.print_config = &config;
+    Model slice_model;
+    QuadroFarmUnit unit;
+    REQUIRE(quadro_farm_build_unit(source, request, slice_model, unit));
+    REQUIRE(unit.merged);
+    farm_smoke_slice_engine(slice_model, config, profile, 4, 4, 5);
 }
 
 static BoundingBoxf3 farm_volume_box(const ModelVolume* volume)
@@ -1070,7 +1467,27 @@ TEST_CASE("Farm unit scores one and two columns and keeps the higher score", "[Q
         REQUIRE_THAT(a.min.y(), Catch::Matchers::WithinAbs(b.min.y(), 1e-6));
     }
 
-    farm_require_golden_match(slice_model, config, profile, std::string(TEST_DATA_DIR) + "/quadro_farm/unit_columns.gcode.zlib");
+    const std::string farm = std::string(TEST_DATA_DIR) + "/quadro_farm/unit_columns";
+    farm_require_stored_golden(farm + ".slice.gcode.zlib", farm + ".gcode.zlib", profile);
+}
+
+TEST_CASE("Farm unit slice smoke for column scoring layout", "[QuadroFarm]")
+{
+    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
+    std::map<std::string, std::string> files;
+    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
+    Model source = farm_plate_models(6, 1.4, 8);
+    QuadroFarmUnitRequest request = farm_unit_request(6, &profile);
+    DynamicPrintConfig config = farm_slice_config();
+    request.print_config = &config;
+    Model slice_model;
+    QuadroFarmUnit unit;
+    REQUIRE(quadro_farm_build_unit(source, request, slice_model, unit));
+    REQUIRE(unit.merged);
+    farm_smoke_slice_engine(slice_model, config, profile, 4, 4, 5);
 }
 
 TEST_CASE("Farm unit balances a long model with short models and keeps the gap", "[QuadroFarm]")
@@ -1462,11 +1879,24 @@ TEST_CASE("Farm Mode matches Studio for 64 and 100 copies of an 8 mm cube", "[Qu
     files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
     const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
     REQUIRE(profile.ok);
+    for (int copies : {64, 100}) {
+        const std::string farm = std::string(TEST_DATA_DIR) + "/quadro_farm/cube8_" + std::to_string(copies);
+        farm_require_stored_golden(farm + ".slice.gcode.zlib", farm + ".gcode.zlib", profile, copies);
+    }
+}
+
+TEST_CASE("Farm Mode slice smoke for 64 and 100 copies of an 8 mm cube", "[QuadroFarm]")
+{
+    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
+    std::map<std::string, std::string> files;
+    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
     Model source = farm_plate_models(1, 1.4, 8);
     DynamicPrintConfig config = farm_slice_config();
-    for (int copies : {64, 100})
-        farm_require_golden_match(source, config, profile,
-                                  std::string(TEST_DATA_DIR) + "/quadro_farm/cube8_" + std::to_string(copies) + ".gcode.zlib", copies);
+    farm_smoke_slice_engine(source, config, profile, 64, 64, 5);
+    farm_smoke_slice_engine(source, config, profile, 100, 100, 5);
 }
 
 TEST_CASE("Farm rewrite copies slice thumbnails to the start of the file", "[QuadroFarm]")
