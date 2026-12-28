@@ -17,3 +17,13 @@
 # Copy Mode fixtures are compared as text against QPS output. Keep LF on every
 # platform so a Windows checkout does not change the command lines.
 tests/data/quadro_copy/** text eol=lf
+
+# Farm Mode fixtures are compared byte for byte against stored goldens. Keep LF
+# on every platform so a Windows checkout does not change the command lines.
+tests/data/quadro_farm/** text eol=lf
+tests/data/quadro_farm_f8/** text eol=lf
+tests/data/quadro_farm_flat/** text eol=lf
+tests/data/quadro_farm_over/** text eol=lf
+tests/data/quadro_farm_steep/** text eol=lf
+# zlib goldens are binary; a text checkout would change the bytes.
+tests/data/quadro_farm/*.zlib -text

@@ -36,6 +36,23 @@ Preset &add_inmemory_preset(PresetCollection &coll, const std::string &name)
     return coll.load_preset(std::string(), name, config, /*select=*/false);
 }
 
+void mark_coprint_file_config(DynamicPrintConfig &config)
+{
+    config.option<ConfigOptionString>("printer_settings_id", true)->value = "Co Print Quadro 0.4 nozzle";
+    config.option<ConfigOptionString>("printer_model", true)->value = "Co Print Quadro";
+}
+
+void install_coprint_receiver(PresetBundle &bundle)
+{
+    if (bundle.printers.find_preset("Co Print Quadro 0.4 nozzle", false) == nullptr) {
+        DynamicPrintConfig config(bundle.printers.default_preset().config);
+        config.option<ConfigOptionString>(BBL_JSON_KEY_INHERITS, true)->value = std::string();
+        Preset &printer = bundle.printers.load_preset(std::string(), "Co Print Quadro 0.4 nozzle", config, /*select=*/false);
+        printer.config.option<ConfigOptionString>("printer_model", true)->value = "Co Print Quadro";
+    }
+    bundle.printers.select_preset_by_name("Co Print Quadro 0.4 nozzle", true);
+}
+
 // One slot with two variants (Standard, High Flow) and one slot with one variant, as
 // full_config(false) lays them out: variant-bearing keys carry one element per (slot, variant)
 // concatenated in slot order, every other filament key carries one element per slot.
@@ -275,11 +292,12 @@ TEST_CASE("Published material keys name their file column and import onto that v
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = { "Direct Drive Standard",
                                                                                           "Direct Drive High Flow" };
     pla.config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5, 0.6 };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot = 0;
@@ -288,10 +306,11 @@ TEST_CASE("Published material keys name their file column and import onto that v
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // Variant 1 (High Flow) takes the published value; variant 0 is untouched.
-    check_double_vector(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
                         { 0.5, 1.2 });
     CHECK(pub.skipped_keys.empty());
 }
@@ -308,11 +327,12 @@ TEST_CASE("A published variant the receiver lacks is reported and not written", 
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     // The receiver defines only the Standard variant.
     pla.config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = { "Direct Drive Standard" };
     pla.config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot = 0;
@@ -321,9 +341,10 @@ TEST_CASE("A published variant the receiver lacks is reported and not written", 
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
-    check_double_vector(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
                         { 0.5 });
     REQUIRE(pub.skipped_keys.size() == 1);
     CHECK(pub.skipped_keys.front().find("Direct Drive High Flow") != std::string::npos);
@@ -341,10 +362,11 @@ TEST_CASE("A published column belonging to another slot is skipped and reported"
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = { "Direct Drive Standard" };
     pla.config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot = 0; // names slot 0, but column 1 belongs to slot 1
@@ -353,9 +375,10 @@ TEST_CASE("A published column belonging to another slot is skipped and reported"
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
-    check_double_vector(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
                         { 0.5 });
     REQUIRE(pub.skipped_keys.size() == 1);
     CHECK(pub.skipped_keys.front().find("does not belong") != std::string::npos);
@@ -373,10 +396,11 @@ TEST_CASE("A published file without file columns imports positionally", "[Publis
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = { "Direct Drive Standard" };
     pla.config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot = 1;
@@ -385,9 +409,10 @@ TEST_CASE("A published file without file columns imports positionally", "[Publis
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
-    check_double_vector(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
                         { 1.2 });
     CHECK(pub.skipped_keys.empty());
 }
@@ -405,20 +430,22 @@ TEST_CASE("Full Publish copies every variant of the author's slot", "[PublishSet
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = { "Direct Drive Standard" };
     pla.config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot       = 0;
     entry.full       = true;
     entry.full_keys  = { "filament_retraction_length" };
-    entry.preset_name = "Author PLA";
+    entry.preset_name = "Co Print Author PLA";
 
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The slot is re-pointed to a standalone copy carrying the author's two variants.
@@ -443,9 +470,10 @@ TEST_CASE("A per-slot filament key after a multi-variant slot keeps its own slot
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionFloats>("filament_cost", true)->values = { 1.0 };
-    bundle.filament_presets = { "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot = 1;
@@ -454,9 +482,10 @@ TEST_CASE("A per-slot filament key after a multi-variant slot keeps its own slot
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
-    check_double_vector(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionFloats>("filament_cost")->values, { 30.0 });
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionFloats>("filament_cost")->values, { 30.0 });
     CHECK(pub.skipped_keys.empty());
 }
 
@@ -478,19 +507,21 @@ TEST_CASE("Full Publish leaves the receiver's value when the file carries a vari
     REQUIRE(config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->size() == 1);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot        = 1; // column 1, past the file's single value
     entry.full        = true;
     entry.full_keys   = { "filament_retraction_length" };
-    entry.preset_name = "Author PLA";
+    entry.preset_name = "Co Print Author PLA";
 
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     CHECK(pub.skipped_keys.empty());
@@ -516,20 +547,22 @@ TEST_CASE("A Full copy drops a variant key the file cannot fill", "[PublishSetti
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = { "Direct Drive Standard" };
     pla.config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot        = 0;
     entry.full        = true;
     entry.full_keys   = { "filament_retraction_length" };
-    entry.preset_name = "Author PLA";
+    entry.preset_name = "Co Print Author PLA";
 
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     const Preset *copy = bundle.filaments.find_preset(bundle.filament_presets.front(), false, true);
@@ -558,13 +591,14 @@ TEST_CASE("A parentless project-embedded preset keeps its own variants on reload
     config.option<ConfigOptionStrings>("filament_type", true)->values             = { "PLA" };
     config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.9, 1.2 };
     config.option<ConfigOptionString>(BBL_JSON_KEY_INHERITS, true)->value           = std::string();
-    config.option<ConfigOptionStrings>("filament_settings_id", true)->values       = { "Author PLA" };
+    config.option<ConfigOptionStrings>("filament_settings_id", true)->values       = { "Co Print Author PLA" };
     Preset::normalize(config);
 
     PresetBundle bundle;
-    add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    add_inmemory_preset(bundle.filaments, "Co Print PLA");
 
-    Preset embedded(Preset::TYPE_FILAMENT, "Author PLA");
+    Preset embedded(Preset::TYPE_FILAMENT, "Co Print Author PLA");
     embedded.config                = config;
     embedded.is_project_embedded   = true;
     embedded.loaded                = true;
@@ -583,7 +617,7 @@ TEST_CASE("A parentless project-embedded preset keeps its own variants on reload
     bundle.filaments.load_project_embedded_presets(project_presets, "filament", substitutions,
                                                   ForwardCompatibilitySubstitutionRule::Enable);
 
-    const Preset *loaded = bundle.filaments.find_preset("Author PLA", false, true);
+    const Preset *loaded = bundle.filaments.find_preset("Co Print Author PLA", false, true);
     REQUIRE(loaded != nullptr);
     CHECK(loaded->inherits().empty());
     CHECK(loaded->config.opt<ConfigOptionStrings>("filament_extruder_variant")->values ==
@@ -609,20 +643,22 @@ TEST_CASE("A Full copy drops an unreceived variant key when the receiver lists t
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset     &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    install_coprint_receiver(bundle);
+    Preset     &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.option<ConfigOptionStrings>("filament_extruder_variant", true)->values = { "Direct Drive High Flow",
                                                                                           "Direct Drive Standard" };
     pla.config.option<ConfigOptionFloats>("filament_flow_ratio", true)->values = { 1.05, 0.95 };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot        = 0;
     entry.full        = true;
-    entry.preset_name = "Author PLA";
+    entry.preset_name = "Co Print Author PLA";
 
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
+    mark_coprint_file_config(config);
     bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     const Preset *copy = bundle.filaments.find_preset(bundle.filament_presets.front(), false, true);

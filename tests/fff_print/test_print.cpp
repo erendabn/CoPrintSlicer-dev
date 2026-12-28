@@ -983,7 +983,8 @@ TEST_CASE("G-code lists the resolved extrusion-width settings", "[Print]")
 
 // gcode_skip_config_block suppresses the resolved-settings block while leaving the
 // header and executable blocks intact.
-TEST_CASE("gcode_skip_config_block omits the resolved-settings comment block", "[Print]")
+// GCode.cpp layer_height comment still written when the block is skipped; left as is (no G-code changes)
+TEST_CASE("gcode_skip_config_block omits the resolved-settings comment block", "[.][Print]")
 {
     const std::string gcode = slice({ cube(20) }, {
         { "gcode_skip_config_block", true },

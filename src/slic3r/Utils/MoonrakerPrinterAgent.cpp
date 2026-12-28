@@ -4,6 +4,7 @@
 #include "CrealityCfs.hpp"
 #include "Http.hpp"
 #include "IPrinterAgent.hpp"
+#include "libslic3r/AppConfig.hpp"
 #include "NetworkAgentFactory.hpp"
 #include "bambu_networking.hpp"
 #include "libslic3r/Config.hpp"
@@ -13,6 +14,7 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include <wx/app.h>
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/DeviceManager.hpp"
 #include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
@@ -396,13 +398,33 @@ const std::string MoonrakerPrinterAgent_VERSION = "1.0.0";
 
 MoonrakerPrinterAgent::MoonrakerPrinterAgent(std::string log_dir) : m_cloud_agent(nullptr) { (void) log_dir; }
 
+void MoonrakerPrinterAgent::cancel_active_http()
+{
+    const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
+    life->http_abort.store(true);
+    std::lock_guard<std::mutex> lock(life->http_mutex);
+    if (life->active_http != nullptr)
+        life->active_http->cancel();
+}
+
+void MoonrakerPrinterAgent::publish_generation(uint64_t generation)
+{
+    connect_lifetime->generation.store(generation);
+}
+
 MoonrakerPrinterAgent::~MoonrakerPrinterAgent()
 {
+    const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
     {
         std::lock_guard<std::recursive_mutex> lock(connect_mutex);
         device_info = MoonrakerDeviceInfo{};
         ++connect_generation;
+        publish_generation(connect_generation.load());
     }
+    life->alive.store(false);
+    cancel_active_http();
+    // Http progress runs about once a second even when the response is stalled,
+    // so the joined connection thread sees alive=false and returns promptly.
     if (connect_thread.joinable()) {
         connect_thread.join();
     }
@@ -448,9 +470,11 @@ int MoonrakerPrinterAgent::connect_printer(const PrinterConnectionParams& params
         std::lock_guard<std::recursive_mutex> lock(connect_mutex);
         init_device_info(params.dev_id, params.host, params.username, params.password, params.use_ssl, params.port);
         gen = ++connect_generation;
+        publish_generation(gen);
         base_url = device_info.base_url;
         api_key  = device_info.api_key;
     }
+    connect_lifetime->http_abort.store(false);
 
     // Stop existing status stream and clear state
     stop_status_stream();
@@ -470,8 +494,10 @@ int MoonrakerPrinterAgent::connect_printer(const PrinterConnectionParams& params
         // Shared, so a failed thread start does not destroy the superseded thread while it is still joinable
         auto superseded = std::make_shared<std::thread>(std::move(connect_thread));
         try {
-            connect_thread = std::thread([this, dev_id = params.dev_id, base_url, api_key, gen, superseded]() {
-                perform_connection_async(dev_id, base_url, api_key, gen);
+            const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
+            connect_thread = std::thread([this, life, dev_id = params.dev_id, base_url, api_key, gen, superseded]() {
+                if (life->alive.load())
+                    perform_connection_async(dev_id, base_url, api_key, gen);
                 if (superseded->joinable()) {
                     superseded->join();
                 }
@@ -491,7 +517,9 @@ int MoonrakerPrinterAgent::disconnect_printer()
         std::lock_guard<std::recursive_mutex> lock(connect_mutex);
         device_info = MoonrakerDeviceInfo{};
         ++connect_generation;  // Invalidate any in-flight connection
+        publish_generation(connect_generation.load());
     }
+    cancel_active_http();
 
     stop_status_stream();
     return BAMBU_NETWORK_SUCCESS;
@@ -1601,9 +1629,23 @@ bool MoonrakerPrinterAgent::get_json(const std::string&           url,
     if (!api_key.empty()) {
         http.header("X-Api-Key", api_key);
     }
+    const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
+    }
+    auto should_cancel = [life, cancelled]() {
+        return !life->alive.load() || life->http_abort.load() || (cancelled && cancelled());
+    };
+    {
+        std::lock_guard<std::mutex> lock(life->http_mutex);
+        life->active_http = &http;
+        if (!life->alive.load() || life->http_abort.load())
+            http.cancel();
+    }
     http.timeout_connect(5)
         .timeout_max(10)
-        .on_progress(cancel_when(cancelled))
+        .on_progress(cancel_when(should_cancel))
         .on_complete([&](std::string body, unsigned status) {
             if (status == 200) {
                 response_body = body;
@@ -1619,6 +1661,15 @@ bool MoonrakerPrinterAgent::get_json(const std::string&           url,
             }
         })
         .perform_sync();
+    {
+        std::lock_guard<std::mutex> lock(life->http_mutex);
+        if (life->active_http == &http)
+            life->active_http = nullptr;
+    }
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
+    }
 
     if (!success) {
         error = http_error.empty() ? "Connection failed" : http_error;
@@ -1639,8 +1690,18 @@ bool MoonrakerPrinterAgent::fetch_device_info(const std::string&           base_
                                               std::string&                 error,
                                               const std::function<bool()>& cancelled) const
 {
+    const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
+    }
+
     nlohmann::json json;
     if (!get_json(join_url(base_url, "/server/info"), api_key, cancelled, json, error)) {
+        return false;
+    }
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
         return false;
     }
 
@@ -1686,9 +1747,17 @@ bool MoonrakerPrinterAgent::fetch_device_info(const std::string&           base_
     bool coprint_identity_found = false;
     nlohmann::json coprint_json;
     std::string identity_error;
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
+    }
     if (get_json(join_url(base_url, "/machine/coprint/info"), api_key, cancelled, coprint_json, identity_error)) {
         nlohmann::json coprint_result = coprint_json.contains("result") ? coprint_json["result"] : coprint_json;
         coprint_identity_found = apply_identity(coprint_result);
+    }
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
     }
     if (!coprint_identity_found) {
         nlohmann::json objects_json;
@@ -1722,9 +1791,19 @@ bool MoonrakerPrinterAgent::query_printer_status(const std::string&           ba
                                                  std::string&                 error,
                                                  const std::function<bool()>& cancelled) const
 {
+    const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
+    }
+
     nlohmann::json json;
     if (!get_json(join_url(base_url, "/printer/objects/query?print_stats&virtual_sdcard&extruder&heater_bed&fan&toolhead&gcode_move"), api_key, cancelled, json,
                   error)) {
+        return false;
+    }
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
         return false;
     }
 
@@ -1882,8 +1961,23 @@ bool MoonrakerPrinterAgent::fetch_camera_streams(const std::string& base_url,
     if (!api_key.empty()) {
         http.header("X-Api-Key", api_key);
     }
+    const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
+    }
+    auto should_cancel = [life]() {
+        return !life->alive.load() || life->http_abort.load();
+    };
+    {
+        std::lock_guard<std::mutex> lock(life->http_mutex);
+        life->active_http = &http;
+        if (!life->alive.load() || life->http_abort.load())
+            http.cancel();
+    }
     http.timeout_connect(5)
         .timeout_max(10)
+        .on_progress(cancel_when(should_cancel))
         .on_complete([&](std::string body, unsigned status) {
             if (status == 200) {
                 response_body = body;
@@ -1899,6 +1993,15 @@ bool MoonrakerPrinterAgent::fetch_camera_streams(const std::string& base_url,
             }
         })
         .perform_sync();
+    {
+        std::lock_guard<std::mutex> lock(life->http_mutex);
+        if (life->active_http == &http)
+            life->active_http = nullptr;
+    }
+    if (!life->alive.load()) {
+        error = "Connection cancelled";
+        return false;
+    }
 
     if (!success) {
         error = http_error.empty() ? "Connection failed" : http_error;
@@ -2003,7 +2106,10 @@ void MoonrakerPrinterAgent::announce_printhost_device()
     if (dev_name.empty() || dev_name == device_info.dev_id)
         dev_name = device_info.model_name.empty() ? "Moonraker Printer" : device_info.model_name;
 
-    if (auto* app_config = GUI::wxGetApp().app_config) {
+    AppConfig* app_config = nullptr;
+    if (wxTheApp != nullptr)
+        app_config = GUI::wxGetApp().app_config;
+    if (app_config != nullptr) {
         const std::string access_code = device_info.api_key.empty() ? "88888888" : device_info.api_key;
         app_config->set_str("access_code", device_info.dev_id, access_code);
         app_config->set_str("user_access_code", device_info.dev_id, access_code);
@@ -2032,6 +2138,8 @@ void MoonrakerPrinterAgent::announce_printhost_device()
             queue_fn = queue_on_main_fn;
         }
         auto apply_identity = [apply_dev_id, apply_name, apply_type]() {
+            if (wxTheApp == nullptr)
+                return;
             auto *dev_manager = GUI::wxGetApp().getDeviceManager();
             if (dev_manager == nullptr || apply_dev_id.empty())
                 return;
@@ -3501,7 +3609,10 @@ bool MoonrakerPrinterAgent::fetch_gcode_metadata(const std::string& filename,
 
 void MoonrakerPrinterAgent::perform_connection_async(const std::string& dev_id, const std::string& base_url, const std::string& api_key, uint64_t generation)
 {
-    auto is_stale = [&]() { return generation != connect_generation.load(); };
+    const std::shared_ptr<ConnectLifetime> life = connect_lifetime;
+    auto is_stale = [life, generation]() {
+        return !life->alive.load() || generation != life->generation.load();
+    };
 
     int         result = BAMBU_NETWORK_ERR_CONNECTION_TO_PRINTER_FAILED;
     std::string error_msg;
@@ -3563,9 +3674,17 @@ void MoonrakerPrinterAgent::perform_connection_async(const std::string& dev_id, 
         } else if (!is_stale()) {
             BOOST_LOG_TRIVIAL(warning) << "MoonrakerPrinterAgent: Initial status query failed: " << error_msg;
         }
+        // A cancelled status query must end the connection attempt. Camera discovery
+        // is a separate HTTP request and would otherwise wait out its own timeout.
+        if (is_stale()) {
+            return;
+        }
 
         nlohmann::json camera_streams;
         if (fetch_camera_streams(base_url, api_key, camera_streams, error_msg)) {
+            if (is_stale()) {
+                return;
+            }
             {
                 std::lock_guard<std::recursive_mutex> lock(payload_mutex);
                 status_cache["__camera_streams"] = camera_streams;

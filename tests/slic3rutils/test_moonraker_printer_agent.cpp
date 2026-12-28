@@ -1102,7 +1102,7 @@ TEST_CASE("The job name reaches the print start as a file name the printer can s
 
     REQUIRE(agent.start_local_print(params, nullptr, nullptr) == BAMBU_NETWORK_SUCCESS);
     CHECK(printer.upload().find("filename=\"" + file_name + "\"") != std::string::npos);
-    CHECK(printer.script() == "SDCARD_PRINT_FILE FILENAME=\"" + file_name + "\"");
+    CHECK(printer.script() == "SDCARD_PRINT_FILE FILENAME=\"" + file_name + "\"\n");
 }
 
 TEST_CASE("A file that is not a 3MF is uploaded as it is, named after the job when there is one", "[MoonrakerPrinterAgent][Upload]")

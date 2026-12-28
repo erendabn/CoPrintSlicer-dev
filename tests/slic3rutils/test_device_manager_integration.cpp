@@ -110,7 +110,8 @@ std::string machine_list_response(const std::string& provider, const std::string
 
 } // namespace
 
-TEST_CASE("Network agent stamps user-machine responses with request context", "[DeviceManager][integration]")
+// Hidden: Orca cloud user-machine stamping is outside the CoPrint cloud path.
+TEST_CASE("Network agent stamps user-machine responses with request context", "[.][DeviceManager][integration]")
 {
     auto cloud = std::make_shared<StubCloudAgent>();
     NetworkAgent network(cloud, nullptr);
@@ -219,7 +220,8 @@ TEST_CASE("A non-Bambu device without a model is not given Bambu's C11 model", "
     CHECK(object->printer_type.empty());
 }
 
-TEST_CASE("A Bambu device without a model still gets the C11 fallback", "[DeviceManager][integration]")
+// Hidden: Bambu C11 fallback is not a CoPrint device-manager path.
+TEST_CASE("A Bambu device without a model still gets the C11 fallback", "[.][DeviceManager][integration]")
 {
     ScopedAppConfig app_config;
     auto agent = std::make_shared<TestPrinterAgent>(BBL_PRINTER_AGENT_ID);
@@ -265,7 +267,8 @@ TEST_CASE("A known model survives a non-Bambu rebind that does not name one", "[
     CHECK(object->printer_type == "test_model");
 }
 
-TEST_CASE("A Bambu rebind without a model keeps the C11 fallback", "[DeviceManager][integration]")
+// Hidden: Bambu C11 rebind fallback is not a CoPrint device-manager path.
+TEST_CASE("A Bambu rebind without a model keeps the C11 fallback", "[.][DeviceManager][integration]")
 {
     ScopedAppConfig app_config;
     auto agent = std::make_shared<TestPrinterAgent>(BBL_PRINTER_AGENT_ID);

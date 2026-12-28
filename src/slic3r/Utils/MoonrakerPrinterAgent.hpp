@@ -21,7 +21,7 @@
 #include <nlohmann/json.hpp>
 #include <vector>
 
-namespace Slic3r { class ICloudServiceAgent; }
+namespace Slic3r { class ICloudServiceAgent; class Http; }
 
 namespace Slic3r {
 
@@ -294,6 +294,21 @@ private:
     std::atomic<uint64_t>  connect_generation{0};
     std::thread            connect_thread;
     std::recursive_mutex   connect_mutex;
+
+    // Shared with in-flight HTTP so destroy and disconnect can mark the request
+    // stale. The destructor joins the connection thread before the agent dies,
+    // so the thread never outlives this object. alive/generation still stop a
+    // cancelled request from writing its result.
+    struct ConnectLifetime {
+        std::atomic<bool>     alive{true};
+        std::atomic<uint64_t> generation{0};
+        std::atomic<bool>     http_abort{false};
+        std::mutex            http_mutex;
+        Http*                 active_http{nullptr};
+    };
+    void cancel_active_http();
+    void publish_generation(uint64_t generation);
+    std::shared_ptr<ConnectLifetime> connect_lifetime{std::make_shared<ConnectLifetime>()};
 };
 
 } // namespace Slic3r

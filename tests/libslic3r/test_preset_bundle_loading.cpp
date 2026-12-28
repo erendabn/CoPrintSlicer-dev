@@ -139,7 +139,24 @@ DynamicPrintConfig published_pla_file_config()
     config.opt<ConfigOptionStrings>("filament_vendor")->values = { "Generic" };
     config.opt<ConfigOptionStrings>("filament_ids")->values = { "GFL99" };
     config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.9 };
+    config.opt_string("printer_settings_id", true) = "Co Print Quadro 0.4 nozzle";
+    config.opt_string("printer_model", true) = "Co Print Quadro";
     return config;
+}
+
+void mark_coprint_file_config(DynamicPrintConfig &config)
+{
+    config.opt_string("printer_settings_id", true) = "Co Print Quadro 0.4 nozzle";
+    config.opt_string("printer_model", true) = "Co Print Quadro";
+}
+
+void install_coprint_receiver(PresetBundle &bundle)
+{
+    if (bundle.printers.find_preset("Co Print Quadro 0.4 nozzle", false) == nullptr) {
+        Preset &printer = add_inmemory_preset(bundle.printers, "Co Print Quadro 0.4 nozzle");
+        printer.config.opt_string("printer_model", true) = "Co Print Quadro";
+    }
+    bundle.printers.select_preset_by_name("Co Print Quadro 0.4 nozzle", true);
 }
 
 // A standalone print preset collection that exposes the protected rename-map builder, so a
@@ -1242,7 +1259,7 @@ TEST_CASE("A project filament storing one value for a per-variant key applies it
 {
     PresetCollection filaments(Preset::TYPE_FILAMENT, Preset::filament_options(),
                                static_cast<const PrintRegionConfig &>(FullPrintConfig::defaults()));
-    Preset &parent = add_inmemory_preset(filaments, "Parent Filament");
+    Preset &parent = add_inmemory_preset(filaments, "Co Print Parent Filament");
     parent.config.set_key_value("filament_extruder_variant", new ConfigOptionStrings({"Direct Drive Standard", "Direct Drive High Flow"}));
     parent.config.set_key_value("adaptive_pressure_advance_model", new ConfigOptionStrings({"parent standard", "parent high flow"}));
     parent.config.set_deserialize_strict("pressure_advance", "0.02,0.03");
@@ -1251,11 +1268,11 @@ TEST_CASE("A project filament storing one value for a per-variant key applies it
     // A filament saved before these keys became per-variant lists both variants but stores each key once.
     const std::string model = "0.025,15.6,5000";
     DynamicPrintConfig config;
-    config.set_key_value(BBL_JSON_KEY_INHERITS, new ConfigOptionString("Parent Filament"));
+    config.set_key_value(BBL_JSON_KEY_INHERITS, new ConfigOptionString("Co Print Parent Filament"));
     config.set_key_value("filament_extruder_variant", new ConfigOptionStrings({"Direct Drive Standard", "Direct Drive High Flow"}));
     config.set_key_value("adaptive_pressure_advance_model", new ConfigOptionStrings({model}));
     config.set_deserialize_strict("pressure_advance", "0.016");
-    auto embedded                 = std::make_unique<Preset>(Preset::TYPE_FILAMENT, "Project Filament", false);
+    auto embedded                 = std::make_unique<Preset>(Preset::TYPE_FILAMENT, "Co Print Project Filament", false);
     embedded->config              = std::move(config);
     embedded->is_project_embedded = true;
 
@@ -1263,7 +1280,7 @@ TEST_CASE("A project filament storing one value for a per-variant key applies it
     PresetsConfigSubstitutions substitutions;
     filaments.load_project_embedded_presets(project_presets, PRESET_FILAMENT_NAME, substitutions, ForwardCompatibilitySubstitutionRule::Disable);
 
-    const Preset *loaded = filaments.find_preset("Project Filament");
+    const Preset *loaded = filaments.find_preset("Co Print Project Filament");
     REQUIRE(loaded != nullptr);
     CHECK(loaded->config.option<ConfigOptionStrings>("adaptive_pressure_advance_model")->values == std::vector<std::string>{model, model});
     check_double_vector(loaded->config.option<ConfigOptionFloats>("pressure_advance")->values, {0.016, 0.016});
@@ -3087,6 +3104,7 @@ TEST_CASE("Published 3MF overlays only the author-selected process keys onto the
     };
 
     PresetBundle bundle;
+        install_coprint_receiver(bundle);
     const std::string pre_load_name = bundle.prints.get_edited_preset().name;
     const size_t      pre_load_size = bundle.prints.size();
 
@@ -3108,7 +3126,8 @@ TEST_CASE("Published 3MF overlays only the author-selected process keys onto the
     PublishedConfig pub;
     pub.published      = true;
     pub.published_keys = published_keys;
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // a) Process scalar overlaid; matching-size vector applied, mismatched one lands in
     // skipped_keys; applied keys are not reported.
@@ -3142,12 +3161,14 @@ TEST_CASE("Published 3MF overlays only the author-selected process keys onto the
     // f) Non-published control: the overlay is disabled, the file's presets are imported
     // instead, and no skipped_keys are produced.
     PresetBundle     control_bundle;
+    install_coprint_receiver(control_bundle);
     const size_t     control_pre_size = control_bundle.prints.size();
     PublishedConfig  control_pub;
     control_pub.published      = false;
     control_pub.published_keys = published_keys;
     DynamicPrintConfig control_config = make_file_config();
     Preset::normalize(control_config);
+    mark_coprint_file_config(control_config);
     control_bundle.load_config_model("test.3mf", std::move(control_config), Semver(), &control_pub);
 
     CHECK(control_pub.skipped_keys.empty());
@@ -3170,6 +3191,7 @@ TEST_CASE("Published 3MF overlays only the allowlisted retraction and z-hop keys
     config.opt_string("machine_start_gcode") = "G28 ; from file";                  // outside the allowlist
 
     PresetBundle bundle;
+        install_coprint_receiver(bundle);
     bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.8 };
     // A recognizable non-default value: the skipped mismatch below must leave it untouched
     // (asserting the default instead would silently test PrintConfig's retraction_speed).
@@ -3179,7 +3201,8 @@ TEST_CASE("Published 3MF overlays only the allowlisted retraction and z-hop keys
     PublishedConfig pub;
     pub.published      = true;
     pub.published_keys = { "retraction_length", "retraction_speed", "machine_start_gcode" };
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // Matching-size retraction vector applied; mismatched vector reported as skipped and the
     // receiver's own value survives.
@@ -3216,19 +3239,20 @@ TEST_CASE("Published 3MF applies positional material keys onto the receiver's ma
     };
 
     PresetBundle bundle;
-    Preset &pla  = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla  = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.filament_id = "GFL99";
     pla.config.opt_string("filament_type", 0u)   = "PLA";
     pla.config.opt_string("filament_vendor", 0u) = "Generic";
     pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
     pla.config.opt<ConfigOptionStrings>("filament_settings_id")->values = { "receiver-pla" };
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.filament_id = "GFT99";
     petg.config.opt_string("filament_type", 0u)   = "PETG";
     petg.config.opt_string("filament_vendor", 0u) = "Generic";
     petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
     petg.config.opt<ConfigOptionFloatsNullable>("filament_z_hop", true)->values = { 0.1 };
-    bundle.filament_presets = { "My PLA", "My PETG" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PETG" };
 
     PublishedMaterialEntry pla_entry;
     pla_entry.filament_id = "GFL99";
@@ -3248,15 +3272,16 @@ TEST_CASE("Published 3MF applies positional material keys onto the receiver's ma
     pub.material_keys  = { pla_entry, petg_entry, noslot_entry };
     DynamicPrintConfig config = make_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The author's slot values are written onto the receiver's stored presets in place.
-    check_double_vector(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
-    check_double_vector(bundle.filaments.find_preset("My PETG")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 1.2 });
-    check_double_vector(bundle.filaments.find_preset("My PETG")->config.opt<ConfigOptionFloatsNullable>("filament_z_hop")->values, { 0.3 });
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
+    check_double_vector(bundle.filaments.find_preset("Co Print PETG")->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 1.2 });
+    check_double_vector(bundle.filaments.find_preset("Co Print PETG")->config.opt<ConfigOptionFloatsNullable>("filament_z_hop")->values, { 0.3 });
     // Structural keys inside a material entry are silently ignored: the receiver's own
     // filament_settings_id is untouched and nothing is reported for it.
-    CHECK(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionStrings>("filament_settings_id")->values == std::vector<std::string>{ "receiver-pla" });
+    CHECK(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionStrings>("filament_settings_id")->values == std::vector<std::string>{ "receiver-pla" });
     CHECK_FALSE(contains_key(pub.skipped_keys, "material:GFL99 (filament_settings_id)"));
     // Everything applied; the slot-less entry produced no skipped entry.
     CHECK(pub.skipped_keys.empty());
@@ -3293,10 +3318,11 @@ TEST_CASE("Published 3MF full-published slots are imported as standalone detache
 
     SECTION("type match still creates a detached copy instead of mutating the receiver material") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-        bundle.filament_presets = { "My PLA", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PLA" };
 
         PublishedMaterialEntry full = make_full_abs_entry();
         full.publish_type_value     = "PLA"; // author requires PLA, receiver slot is PLA
@@ -3306,6 +3332,7 @@ TEST_CASE("Published 3MF full-published slots are imported as standalone detache
         pub.material_keys = { full };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The type matches, but the import still detaches: the slot lands on a fresh copy
@@ -3315,27 +3342,29 @@ TEST_CASE("Published 3MF full-published slots are imported as standalone detache
         Preset *copy = bundle.filaments.find_preset("PLA", false, true);
         REQUIRE(copy != nullptr);
         check_double_vector(copy->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
-        check_double_vector(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
+        check_double_vector(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
         CHECK(pub.skipped_keys.empty());
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 0: My PLA -> PLA");
+        CHECK(pub.material_replacements[0] == "slot 0: Co Print PLA -> PLA");
     }
 
     SECTION("type mismatch also detaches: a fresh same-type copy replaces the slot") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
         Preset &abs = add_inmemory_preset(bundle.filaments, "My ABS");
         abs.config.opt_string("filament_type", 0u) = "ABS";
         abs.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.3 };
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedConfig pub;
         pub.published     = true;
         pub.material_keys = { make_full_abs_entry() };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 1);
@@ -3346,21 +3375,22 @@ TEST_CASE("Published 3MF full-published slots are imported as standalone detache
         REQUIRE(copy != nullptr);
         check_double_vector(copy->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
         check_double_vector(bundle.filaments.find_preset("My ABS", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.3 });
-        check_double_vector(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
+        check_double_vector(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
         CHECK(pub.skipped_keys.empty());
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 0: My PLA -> ABS");
+        CHECK(pub.material_replacements[0] == "slot 0: Co Print PLA -> ABS");
     }
 
     SECTION("the author's identity rides on the copy when the type has no library match") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
         Preset &other = add_inmemory_preset(bundle.filaments, "Other PLA");
         other.config.opt_string("filament_type", 0u) = "PLA";
         other.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.7 };
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedMaterialEntry full = make_full_abs_entry();
         // The dump carries the identity too, so the created copy takes the author's type
@@ -3374,6 +3404,7 @@ TEST_CASE("Published 3MF full-published slots are imported as standalone detache
         // The author's slot 0 really is ABS.
         config.opt<ConfigOptionStrings>("filament_type")->values = { "ABS", "PETG" };
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // No ABS preset needs to exist in the library: the copy carries the author's values,
@@ -3384,12 +3415,12 @@ TEST_CASE("Published 3MF full-published slots are imported as standalone detache
         check_double_vector(copy->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
         CHECK(copy->config.opt_string("filament_type", 0u) == "ABS");
         CHECK(copy->config.opt_string("filament_vendor", 0u) == "Generic");
-        check_double_vector(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
-        CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt_string("filament_type", 0u) == "PLA");
+        check_double_vector(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
+        CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt_string("filament_type", 0u) == "PLA");
         check_double_vector(bundle.filaments.find_preset("Other PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.7 });
         CHECK(pub.skipped_keys.empty());
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 0: My PLA -> ABS");
+        CHECK(pub.material_replacements[0] == "slot 0: Co Print PLA -> ABS");
     }
 }
 
@@ -3423,12 +3454,13 @@ TEST_CASE("Published 3MF imports a full material under the author's stripped nam
 
     SECTION("an exact-name library preset exists: a detached copy is created beside it") {
         PresetBundle bundle;
-        Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+        Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
         petg.config.opt_string("filament_type", 0u) = "PETG";
         petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
         add_pla(bundle, "Generic PLA @System", "OGFL99", "Generic", "RcBNzytWgwRrwXXz");
         add_pla(bundle, "Bambu PLA Basic @System", "OGFA00", "Bambu Lab", "zkc85XTKi4cb6cOw");
-        bundle.filament_presets = { "My PETG" };
+        bundle.filament_presets = { "Co Print PETG" };
 
         PublishedMaterialEntry entry;
         entry.slot               = 0;
@@ -3446,6 +3478,7 @@ TEST_CASE("Published 3MF imports a full material under the author's stripped nam
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The copy is named after the stripped author name; the receiver's exact-name preset
@@ -3453,20 +3486,21 @@ TEST_CASE("Published 3MF imports a full material under the author's stripped nam
         CHECK(bundle.filament_presets[0] == "Generic PLA");
         check_double_vector(bundle.filaments.find_preset("Generic PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
         check_double_vector(bundle.filaments.find_preset("Generic PLA @System", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
-        check_double_vector(bundle.filaments.find_preset("My PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.6 });
+        check_double_vector(bundle.filaments.find_preset("Co Print PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.6 });
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 0: My PETG -> Generic PLA");
+        CHECK(pub.material_replacements[0] == "slot 0: Co Print PETG -> Generic PLA");
         CHECK(pub.skipped_keys.empty());
     }
 
     SECTION("only the name is present (broken/stale ids): the copy is still created") {
         PresetBundle bundle;
-        Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+        Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
         petg.config.opt_string("filament_type", 0u) = "PETG";
         petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
         add_pla(bundle, "Generic PLA @System", "OGFL99", "Generic", "RcBNzytWgwRrwXXz");
         add_pla(bundle, "Bambu PLA Basic @System", "OGFA00", "Bambu Lab", "zkc85XTKi4cb6cOw");
-        bundle.filament_presets = { "My PETG" };
+        bundle.filament_presets = { "Co Print PETG" };
 
         PublishedMaterialEntry entry;
         entry.slot               = 0;
@@ -3481,12 +3515,13 @@ TEST_CASE("Published 3MF imports a full material under the author's stripped nam
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         CHECK(bundle.filament_presets[0] == "Generic PLA");
         check_double_vector(bundle.filaments.find_preset("Bambu PLA Basic @System", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 0: My PETG -> Generic PLA");
+        CHECK(pub.material_replacements[0] == "slot 0: Co Print PETG -> Generic PLA");
         CHECK(pub.skipped_keys.empty());
     }
 
@@ -3505,12 +3540,13 @@ TEST_CASE("Published 3MF imports a full material under the author's stripped nam
         };
 
         PresetBundle bundle;
-        Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+        Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
         petg.config.opt_string("filament_type", 0u) = "PETG";
         petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
         add_pla(bundle, "Generic PLA @System", "OGFL99", "Generic", "RcBNzytWgwRrwXXz");
         add_pla(bundle, "Bambu PLA Basic @System", "OGFA00", "Bambu Lab", "zkc85XTKi4cb6cOw");
-        bundle.filament_presets = { "My PETG" };
+        bundle.filament_presets = { "Co Print PETG" };
 
         PublishedMaterialEntry entry;
         entry.slot               = 1;
@@ -3525,18 +3561,19 @@ TEST_CASE("Published 3MF imports a full material under the author's stripped nam
         pub.material_keys = { entry };
         DynamicPrintConfig config = two_slot_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 2);
-        CHECK(bundle.filament_presets[0] == "My PETG");
-        // The grown slot seeds the receiver's last preset ("My PETG"), then the full material
+        CHECK(bundle.filament_presets[0] == "Co Print PETG");
+        // The grown slot seeds the receiver's last preset ("Co Print PETG"), then the full material
         // detaches onto a copy carrying the author's slot-1 value; "Generic PLA @System" is
         // left untouched.
         CHECK(bundle.filament_presets[1] == "Generic PLA");
         check_double_vector(bundle.filaments.find_preset("Generic PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.8 });
         check_double_vector(bundle.filaments.find_preset("Generic PLA @System", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 1: My PETG -> Generic PLA");
+        CHECK(pub.material_replacements[0] == "slot 1: Co Print PETG -> Generic PLA");
         CHECK(pub.skipped_keys.empty());
     }
 }
@@ -3547,7 +3584,8 @@ TEST_CASE("Published 3MF imports a full material under the author's stripped nam
 TEST_CASE("Published 3MF uniquifies an imported full material name on collision", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.config.opt_string("filament_type", 0u) = "PETG";
     petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
     // A legacy bundle preset literally named "Generic PLA" - collides with the stripped name.
@@ -3565,7 +3603,7 @@ TEST_CASE("Published 3MF uniquifies an imported full material name on collision"
     sys.config.opt_string("filament_type", 0u) = "PLA";
     sys.config.opt_string("filament_vendor", 0u) = "Generic";
     sys.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PETG" };
+    bundle.filament_presets = { "Co Print PETG" };
 
     PublishedMaterialEntry entry;
     entry.slot               = 0;
@@ -3580,7 +3618,8 @@ TEST_CASE("Published 3MF uniquifies an imported full material name on collision"
     pub.material_keys = { entry };
     DynamicPrintConfig config = published_pla_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The copy lands beside the collision, suffixed; every pre-existing preset keeps its own
     // values.
@@ -3590,7 +3629,7 @@ TEST_CASE("Published 3MF uniquifies an imported full material name on collision"
     check_double_vector(bundle.filaments.find_preset("Generic PLA @Qidi Q2 0.4 nozzle", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
     check_double_vector(bundle.filaments.find_preset("Generic PLA @System", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
     REQUIRE(pub.material_replacements.size() == 1);
-    CHECK(pub.material_replacements[0] == "slot 0: My PETG -> Generic PLA (Published)");
+    CHECK(pub.material_replacements[0] == "slot 0: Co Print PETG -> Generic PLA (Published)");
     CHECK(pub.skipped_keys.empty());
 }
 
@@ -3615,16 +3654,17 @@ TEST_CASE("Published 3MF writes to the stored preset when the edited layer is re
     };
 
     PresetBundle bundle;
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.config.opt_string("filament_type", 0u) = "PETG";
     petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
     pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
     pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PETG", "My PLA" };
+    bundle.filament_presets = { "Co Print PETG", "Co Print PLA" };
     // The user is viewing slot 1's material.
-    REQUIRE(bundle.filaments.select_preset_by_name("My PLA", false));
+    REQUIRE(bundle.filaments.select_preset_by_name("Co Print PLA", false));
 
     PublishedMaterialEntry entry;
     entry.slot                = 1;
@@ -3639,18 +3679,19 @@ TEST_CASE("Published 3MF writes to the stored preset when the edited layer is re
     pub.material_keys = { entry };
     DynamicPrintConfig config = make_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The published values survived on the stored preset (the edited layer was re-selected to
     // slot 0's material and must not have been the only copy).
-    Preset *stored = bundle.filaments.find_preset("My PLA", false, true);
+    Preset *stored = bundle.filaments.find_preset("Co Print PLA", false, true);
     REQUIRE(stored != nullptr);
     CHECK(stored->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
     check_double_vector(stored->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
     // The load re-selected slot 0's material, mirroring a normal project load.
-    CHECK(bundle.filaments.get_edited_preset().name == "My PETG");
+    CHECK(bundle.filaments.get_edited_preset().name == "Co Print PETG");
     // Selecting the slot's material afterwards surfaces the applied values.
-    REQUIRE(bundle.filaments.select_preset_by_name("My PLA", false));
+    REQUIRE(bundle.filaments.select_preset_by_name("Co Print PLA", false));
     CHECK(bundle.filaments.get_edited_preset().config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
     check_double_vector(bundle.filaments.get_edited_preset().config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
     CHECK(pub.skipped_keys.empty());
@@ -3677,13 +3718,14 @@ TEST_CASE("publish_material_base_name strips the variant tail from a published p
 TEST_CASE("Published 3MF imports a full material as a detached project-embedded preset", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.config.opt_string("filament_type", 0u) = "PETG";
     petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
-    Preset &spare = add_inmemory_preset(bundle.filaments, "Spare PLA");
+    Preset &spare = add_inmemory_preset(bundle.filaments, "Co Print Spare PLA");
     spare.config.opt_string("filament_type", 0u) = "PLA";
     spare.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.4 };
-    bundle.filament_presets = { "My PETG" };
+    bundle.filament_presets = { "Co Print PETG" };
 
     PublishedMaterialEntry entry;
     entry.slot                = 0;
@@ -3694,7 +3736,7 @@ TEST_CASE("Published 3MF imports a full material as a detached project-embedded 
     entry.color               = "#ABCDEF";
     entry.filament_id         = "AFL01";
     entry.setting_id          = "Sid000111222";
-    entry.preset_name         = "Author PLA @Vendor";
+    entry.preset_name         = "Co Print Author PLA @Vendor";
     entry.full_keys           = { "filament_retraction_length" };
 
     PublishedConfig pub;
@@ -3702,11 +3744,12 @@ TEST_CASE("Published 3MF imports a full material as a detached project-embedded 
     pub.material_keys = { entry };
     DynamicPrintConfig config = published_pla_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The slot lands on the freshly created copy, named after the stripped author name.
-    CHECK(bundle.filament_presets[0] == "Author PLA");
-    Preset *copy = bundle.filaments.find_preset("Author PLA", false, true);
+    CHECK(bundle.filament_presets[0] == "Co Print Author PLA");
+    Preset *copy = bundle.filaments.find_preset("Co Print Author PLA", false, true);
     REQUIRE(copy != nullptr);
     // Detached + project-embedded contract.
     CHECK(copy->is_project_embedded);
@@ -3718,7 +3761,7 @@ TEST_CASE("Published 3MF imports a full material as a detached project-embedded 
     CHECK_FALSE(copy->is_external);
     CHECK(copy->is_visible);
     CHECK(copy->filament_id == "AFL01");
-    CHECK(copy->config.opt<ConfigOptionStrings>("filament_settings_id")->values == std::vector<std::string>{ "Author PLA" });
+    CHECK(copy->config.opt<ConfigOptionStrings>("filament_settings_id")->values == std::vector<std::string>{ "Co Print Author PLA" });
     // The published values and colour live on the copy.
     check_double_vector(copy->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
     CHECK(copy->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
@@ -3728,11 +3771,11 @@ TEST_CASE("Published 3MF imports a full material as a detached project-embedded 
     CHECK(copy->config.opt<ConfigOptionString>("compatible_printers_condition")->value.empty());
     CHECK(copy->config.opt<ConfigOptionString>("compatible_prints_condition")->value.empty());
     // Nothing pre-existing was touched.
-    check_double_vector(bundle.filaments.find_preset("My PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.6 });
-    check_double_vector(bundle.filaments.find_preset("Spare PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.4 });
+    check_double_vector(bundle.filaments.find_preset("Co Print PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.6 });
+    check_double_vector(bundle.filaments.find_preset("Co Print Spare PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.4 });
     CHECK(pub.skipped_keys.empty());
     REQUIRE(pub.material_replacements.size() == 1);
-    CHECK(pub.material_replacements[0] == "slot 0: My PETG -> Author PLA");
+    CHECK(pub.material_replacements[0] == "slot 0: Co Print PETG -> Co Print Author PLA");
 }
 
 // Compatibility restrictions riding on the receiver's baseline preset must not leak onto the
@@ -3740,6 +3783,7 @@ TEST_CASE("Published 3MF imports a full material as a detached project-embedded 
 TEST_CASE("Published 3MF clears printer restrictions on the imported full material", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
+        install_coprint_receiver(bundle);
     Preset &restricted = add_inmemory_preset(bundle.filaments, "Restricted PLA");
     restricted.config.opt_string("filament_type", 0u) = "PLA";
     restricted.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
@@ -3761,7 +3805,8 @@ TEST_CASE("Published 3MF clears printer restrictions on the imported full materi
     pub.material_keys = { entry };
     DynamicPrintConfig config = published_pla_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The copy (named from the published type; no identity fields) has no restrictions left.
     CHECK(bundle.filament_presets[0] == "PLA");
@@ -3804,41 +3849,43 @@ TEST_CASE("Published 3MF shares one imported copy between identical full slots",
         entry.publish_type_value  = "PLA";
         entry.filament_id         = "AFL01";
         entry.setting_id          = "Sid000111222";
-        entry.preset_name         = "Author PLA @Vendor";
+        entry.preset_name         = "Co Print Author PLA @Vendor";
         entry.full_keys           = { "filament_retraction_length" };
         return entry;
     };
 
     PresetBundle bundle;
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.config.opt_string("filament_type", 0u) = "PETG";
     petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
-    Preset &other = add_inmemory_preset(bundle.filaments, "Other PETG");
+    Preset &other = add_inmemory_preset(bundle.filaments, "Co Print Other PETG");
     other.config.opt_string("filament_type", 0u) = "PETG";
     other.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.65 };
-    bundle.filament_presets = { "My PETG", "Other PETG" };
+    bundle.filament_presets = { "Co Print PETG", "Co Print Other PETG" };
 
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { make_entry(0), make_entry(1) };
     DynamicPrintConfig config = make_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // Both slots point at the single shared copy; no second "(Published)" instance exists.
     REQUIRE(bundle.filament_presets.size() == 2);
-    CHECK(bundle.filament_presets[0] == "Author PLA");
-    CHECK(bundle.filament_presets[1] == "Author PLA");
-    CHECK(bundle.filaments.find_preset("Author PLA", false, true) != nullptr);
-    CHECK(bundle.filaments.find_preset("Author PLA (Published)", false, true) == nullptr);
+    CHECK(bundle.filament_presets[0] == "Co Print Author PLA");
+    CHECK(bundle.filament_presets[1] == "Co Print Author PLA");
+    CHECK(bundle.filaments.find_preset("Co Print Author PLA", false, true) != nullptr);
+    CHECK(bundle.filaments.find_preset("Co Print Author PLA (Published)", false, true) == nullptr);
     // The first entry's slot values won.
-    check_double_vector(bundle.filaments.find_preset("Author PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
+    check_double_vector(bundle.filaments.find_preset("Co Print Author PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
     // Both slots reported, same target; originals untouched.
     REQUIRE(pub.material_replacements.size() == 2);
-    CHECK(pub.material_replacements[0] == "slot 0: My PETG -> Author PLA");
-    CHECK(pub.material_replacements[1] == "slot 1: Other PETG -> Author PLA");
-    check_double_vector(bundle.filaments.find_preset("My PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.6 });
-    check_double_vector(bundle.filaments.find_preset("Other PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.65 });
+    CHECK(pub.material_replacements[0] == "slot 0: Co Print PETG -> Co Print Author PLA");
+    CHECK(pub.material_replacements[1] == "slot 1: Co Print Other PETG -> Co Print Author PLA");
+    check_double_vector(bundle.filaments.find_preset("Co Print PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.6 });
+    check_double_vector(bundle.filaments.find_preset("Co Print Other PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.65 });
     CHECK(pub.skipped_keys.empty());
 }
 
@@ -3861,10 +3908,11 @@ TEST_CASE("Published 3MF names unidentified full materials from their fallback f
 
     SECTION("empty preset_name falls back to the filament_id") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedMaterialEntry entry;
         entry.slot                = 0;
@@ -3879,6 +3927,7 @@ TEST_CASE("Published 3MF names unidentified full materials from their fallback f
         pub.material_keys = { entry };
         DynamicPrintConfig config = published_pla_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         CHECK(bundle.filament_presets[0] == "AFL01");
@@ -3888,13 +3937,14 @@ TEST_CASE("Published 3MF names unidentified full materials from their fallback f
 
     SECTION("fully anonymous entries get slot-scoped copies") {
         PresetBundle bundle;
-        Preset &first = add_inmemory_preset(bundle.filaments, "First PLA");
+        install_coprint_receiver(bundle);
+        Preset &first = add_inmemory_preset(bundle.filaments, "Co Print First PLA");
         first.config.opt_string("filament_type", 0u) = "PLA";
         first.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-        Preset &second = add_inmemory_preset(bundle.filaments, "Second PLA");
+        Preset &second = add_inmemory_preset(bundle.filaments, "Co Print Second PLA");
         second.config.opt_string("filament_type", 0u) = "PLA";
         second.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.55 };
-        bundle.filament_presets = { "First PLA", "Second PLA" };
+        bundle.filament_presets = { "Co Print First PLA", "Co Print Second PLA" };
 
         PublishedMaterialEntry entry0;
         entry0.slot                = 0;
@@ -3910,6 +3960,7 @@ TEST_CASE("Published 3MF names unidentified full materials from their fallback f
         pub.material_keys = { entry0, entry1 };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // No shared identity: each slot gets its own uniquified copy.
@@ -3926,10 +3977,11 @@ TEST_CASE("Published 3MF names unidentified full materials from their fallback f
 TEST_CASE("Re-importing a published full material uniquifies the second copy", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.config.opt_string("filament_type", 0u) = "PETG";
     petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
-    bundle.filament_presets = { "My PETG" };
+    bundle.filament_presets = { "Co Print PETG" };
 
     auto make_entry = [] {
         PublishedMaterialEntry entry;
@@ -3939,7 +3991,7 @@ TEST_CASE("Re-importing a published full material uniquifies the second copy", "
         entry.publish_type_value  = "PLA";
         entry.filament_id         = "AFL01";
         entry.setting_id          = "Sid000111222";
-        entry.preset_name         = "Author PLA @Vendor";
+        entry.preset_name         = "Co Print Author PLA @Vendor";
         entry.full_keys           = { "filament_retraction_length" };
         return entry;
     };
@@ -3950,18 +4002,19 @@ TEST_CASE("Re-importing a published full material uniquifies the second copy", "
         pub.material_keys = { make_entry() };
         DynamicPrintConfig config = published_pla_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         if (round == 0) {
-            CHECK(bundle.filament_presets[0] == "Author PLA");
-            CHECK(bundle.filaments.find_preset("Author PLA (Published)", false, true) == nullptr);
+            CHECK(bundle.filament_presets[0] == "Co Print Author PLA");
+            CHECK(bundle.filaments.find_preset("Co Print Author PLA (Published)", false, true) == nullptr);
         } else {
             // The second import uniquifies beside the first instead of touching it.
-            CHECK(bundle.filament_presets[0] == "Author PLA (Published)");
-            check_double_vector(bundle.filaments.find_preset("Author PLA (Published)", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
-            check_double_vector(bundle.filaments.find_preset("Author PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
+            CHECK(bundle.filament_presets[0] == "Co Print Author PLA (Published)");
+            check_double_vector(bundle.filaments.find_preset("Co Print Author PLA (Published)", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
+            check_double_vector(bundle.filaments.find_preset("Co Print Author PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
             REQUIRE(pub.material_replacements.size() == 1);
-            CHECK(pub.material_replacements[0] == "slot 0: Author PLA -> Author PLA (Published)");
+            CHECK(pub.material_replacements[0] == "slot 0: Co Print Author PLA -> Co Print Author PLA (Published)");
         }
         CHECK(pub.skipped_keys.empty());
     }
@@ -3988,11 +4041,12 @@ TEST_CASE("Published 3MF partial slots apply colour and gate keys by the publish
 
     SECTION("matching type applies the keys and the colour") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
         pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedMaterialEntry entry;
         entry.slot                = 0;
@@ -4007,10 +4061,11 @@ TEST_CASE("Published 3MF partial slots apply colour and gate keys by the publish
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // Type matched: keys and colour applied onto the receiver's preset in place.
-        Preset *pla_preset = bundle.filaments.find_preset("My PLA", false, true);
+        Preset *pla_preset = bundle.filaments.find_preset("Co Print PLA", false, true);
         REQUIRE(pla_preset != nullptr);
         check_double_vector(pla_preset->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
         CHECK(pla_preset->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
@@ -4020,11 +4075,12 @@ TEST_CASE("Published 3MF partial slots apply colour and gate keys by the publish
 
     SECTION("type mismatch without a replacement keeps the material and skips the keys") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
         pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedMaterialEntry entry;
         entry.slot                = 0;
@@ -4039,12 +4095,13 @@ TEST_CASE("Published 3MF partial slots apply colour and gate keys by the publish
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The slot keeps the receiver's material: the colour applies in place, the keys are
         // skipped.
-        CHECK(bundle.filament_presets[0] == "My PLA");
-        Preset *pla_preset = bundle.filaments.find_preset("My PLA", false, true);
+        CHECK(bundle.filament_presets[0] == "Co Print PLA");
+        Preset *pla_preset = bundle.filaments.find_preset("Co Print PLA", false, true);
         REQUIRE(pla_preset != nullptr);
         check_double_vector(pla_preset->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
         CHECK(pla_preset->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
@@ -4054,15 +4111,16 @@ TEST_CASE("Published 3MF partial slots apply colour and gate keys by the publish
 
     SECTION("receiver slot count grows to fit the highest published slot and assigns matching type preset") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
         pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
-        Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
         petg.config.opt_string("filament_type", 0u) = "PETG";
         petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.8 };
         // The receiver has a single slot; the file carries two, only slot 1 is published.
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedMaterialEntry entry;
         entry.slot                = 1;
@@ -4075,14 +4133,15 @@ TEST_CASE("Published 3MF partial slots apply colour and gate keys by the publish
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The slot list was grown so author slot 1 has a material (the PETG preset), which
         // then receives the author's values in place.
         REQUIRE(bundle.filament_presets.size() == 2);
-        CHECK(bundle.filament_presets[1] == "My PETG");
-        check_double_vector(bundle.filaments.find_preset("My PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 1.2 });
-        check_double_vector(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
+        CHECK(bundle.filament_presets[1] == "Co Print PETG");
+        check_double_vector(bundle.filaments.find_preset("Co Print PETG", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 1.2 });
+        check_double_vector(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
     }
 }
 
@@ -4104,7 +4163,7 @@ TEST_CASE("Published 3MF grows the receiver's slots only as far as the published
         return config;
     };
     auto add_pla_preset = [](PresetBundle &bundle) {
-        Preset &preset = add_inmemory_preset(bundle.filaments, "My PLA");
+        Preset &preset = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         preset.config.opt_string("filament_type", 0u) = "PLA";
         preset.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
         return &preset;
@@ -4120,17 +4179,19 @@ TEST_CASE("Published 3MF grows the receiver's slots only as far as the published
     // A file whose author published nothing for any slot: the receiver's setup is untouched.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         add_pla_preset(bundle);
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedConfig pub;
         pub.published = true; // no material entries at all
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         CHECK(bundle.filament_presets.size() == 1);
-        CHECK(bundle.filaments.find_preset("My PLA")->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#123456" });
+        CHECK(bundle.filaments.find_preset("Co Print PLA")->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#123456" });
         CHECK(pub.skipped_keys.empty());
     }
 
@@ -4138,42 +4199,46 @@ TEST_CASE("Published 3MF grows the receiver's slots only as far as the published
     // three slots pull nothing in.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         add_pla_preset(bundle);
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedConfig pub;
         pub.published     = true;
         pub.material_keys = { make_color_entry(0) };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         CHECK(bundle.filament_presets.size() == 1);
         // The published colour lands on the slot's preset in place.
-        CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
+        CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
     }
 
     // Slot 3 published: the receiver grows to 4 so the published slot exists. Unpublished
     // filler slots repeat the receiver's last preset ("Add one filament" behaviour).
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         add_pla_preset(bundle);
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedConfig pub;
         pub.published     = true;
         pub.material_keys = { make_color_entry(3) };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 4);
-        CHECK(bundle.filament_presets[1] == "My PLA");
-        CHECK(bundle.filament_presets[2] == "My PLA");
-        // Only "My PLA" exists in the library, so the published slot keeps the aliasing and the
+        CHECK(bundle.filament_presets[1] == "Co Print PLA");
+        CHECK(bundle.filament_presets[2] == "Co Print PLA");
+        // Only "Co Print PLA" exists in the library, so the published slot keeps the aliasing and the
         // colour is written onto the shared preset (every slot references it).
-        CHECK(bundle.filament_presets[3] == "My PLA");
-        CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
+        CHECK(bundle.filament_presets[3] == "Co Print PLA");
+        CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
         // The project-level per-slot vectors were grown and seeded: fillers take their preset's
         // colour, the published slot its published colour.
         CHECK(bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values.size() == 4);
@@ -4188,26 +4253,29 @@ TEST_CASE("Published 3MF grows the receiver's slots only as far as the published
     // Slots 0 and 2 published: the receiver grows to 3, never to the file's 4.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         add_pla_preset(bundle);
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedConfig pub;
         pub.published     = true;
         pub.material_keys = { make_color_entry(0), make_color_entry(2) };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
-        CHECK(bundle.filament_presets[1] == "My PLA");
+        CHECK(bundle.filament_presets[1] == "Co Print PLA");
     }
 
     // A receiver with more slots than the file's filament count keeps its setup: neither the
     // preset list nor the project-level vectors are shrunk to the file's smaller size.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         add_pla_preset(bundle);
-        bundle.filament_presets = { "My PLA", "My PLA", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA" };
         // Distinct project colours make a shrink observable.
         bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values       = { "#111111", "#222222", "#333333" };
         bundle.project_config.opt<ConfigOptionStrings>("filament_multi_colour")->values = { "#111111", "#222222", "#333333" };
@@ -4225,6 +4293,7 @@ TEST_CASE("Published 3MF grows the receiver's slots only as far as the published
         config.opt<ConfigOptionStrings>("filament_vendor")->values           = { "Generic" };
         config.opt<ConfigOptionStrings>("filament_ids")->values              = { "GFL99" };
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
@@ -4234,7 +4303,7 @@ TEST_CASE("Published 3MF grows the receiver's slots only as far as the published
         CHECK(bundle.project_config.opt<ConfigOptionStrings>("filament_multi_colour")->values == std::vector<std::string>{ "#ABCDEF", "#222222", "#333333" });
         CHECK(bundle.project_config.opt<ConfigOptionInts>("filament_map")->values.size() == 3);
         // The published colour still reached slot 0's preset in place.
-        CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
+        CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
     }
 }
 
@@ -4256,16 +4325,17 @@ TEST_CASE("Published 3MF grows published slots to the receiver's last preset and
 
     // Receiver with its own material plus one more library preset; author publishes only slot 4
     // (Red). Growth always repeats the receiver's last filament ("Add one filament"), so the
-    // grown slot references the shared "My PLA" preset and the published red recolors it in
+    // grown slot references the shared "Co Print PLA" preset and the published red recolors it in
     // place; the unused "Other PLA" preset is left untouched.
     PresetBundle bundle;
-    Preset &mine = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &mine = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     mine.config.opt_string("filament_type", 0u) = "PLA";
     mine.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
     Preset &other = add_inmemory_preset(bundle.filaments, "Other PLA");
     other.config.opt_string("filament_type", 0u) = "PLA";
     other.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#654321" };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot          = 3;
@@ -4276,16 +4346,17 @@ TEST_CASE("Published 3MF grows published slots to the receiver's last preset and
     pub.material_keys = { entry };
     DynamicPrintConfig config = make_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     REQUIRE(bundle.filament_presets.size() == 4);
     // Every grown slot (published or filler) repeats the receiver's last preset.
-    CHECK(bundle.filament_presets[1] == "My PLA");
-    CHECK(bundle.filament_presets[2] == "My PLA");
-    // The published red recolors the shared "My PLA" preset in place; the unused "Other PLA"
+    CHECK(bundle.filament_presets[1] == "Co Print PLA");
+    CHECK(bundle.filament_presets[2] == "Co Print PLA");
+    // The published red recolors the shared "Co Print PLA" preset in place; the unused "Other PLA"
     // preset is left untouched.
-    CHECK(bundle.filament_presets[3] == "My PLA");
-    CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
+    CHECK(bundle.filament_presets[3] == "Co Print PLA");
+    CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
     CHECK(bundle.filaments.find_preset("Other PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#654321" });
     // The project-level colours are sized and seeded for every grown slot.
     CHECK(bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values.size() == 4);
@@ -4321,11 +4392,12 @@ TEST_CASE("Published 3MF re-points an aliased grown slot by published identity o
     entry.keys            = { "filament_retraction_length" };
     // An unused preset sorting before everything else: an unconstrained pick would take it.
     PresetBundle bundle;
-    Preset &mine     = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &mine     = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     mine.config.opt_string("filament_type", 0u) = "PLA";
     Preset &arbitrary = add_inmemory_preset(bundle.filaments, "Aaa PLA");
     arbitrary.config.opt_string("filament_type", 0u) = "PLA";
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     SECTION("an exact filament_id outranks the first unused preset") {
         Preset &authored = add_inmemory_preset(bundle.filaments, "Zzz PLA");
@@ -4338,14 +4410,15 @@ TEST_CASE("Published 3MF re-points an aliased grown slot by published identity o
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
-        CHECK(bundle.filament_presets[1] == "My PLA");
+        CHECK(bundle.filament_presets[1] == "Co Print PLA");
         CHECK(bundle.filament_presets[2] == "Zzz PLA");
         // The exact-id preset outranks the type-only "Aaa PLA"; the re-point is reported.
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 2: My PLA -> Zzz PLA");
+        CHECK(pub.material_replacements[0] == "slot 2: Co Print PLA -> Zzz PLA");
     }
 
     SECTION("a family-only entry picks an unused preset of that family") {
@@ -4358,6 +4431,7 @@ TEST_CASE("Published 3MF re-points an aliased grown slot by published identity o
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
@@ -4365,7 +4439,7 @@ TEST_CASE("Published 3MF re-points an aliased grown slot by published identity o
         // material lose), and the re-point is reported.
         CHECK(bundle.filament_presets[2] == "Bbb PETG");
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 2: My PLA -> Bbb PETG");
+        CHECK(pub.material_replacements[0] == "slot 2: Co Print PLA -> Bbb PETG");
     }
 }
 
@@ -4400,29 +4474,31 @@ TEST_CASE("Published 3MF refreshes the edited preset so the applied material val
 
     SECTION("the edited preset carries the applied colour and keys") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
         // Mirror the GUI: the displayed preset is the collection's edited preset.
-        REQUIRE(bundle.filaments.select_preset_by_name("My PLA", false));
+        REQUIRE(bundle.filaments.select_preset_by_name("Co Print PLA", false));
 
         PublishedConfig pub;
         pub.published     = true;
         pub.material_keys = { make_entry() };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         const Preset &edited = bundle.filaments.get_edited_preset();
         // The slot references the edited preset, so the overlay lands on the edited layer:
         // visible as a modification while the stored preset stays untouched.
-        CHECK(edited.name == "My PLA");
+        CHECK(edited.name == "Co Print PLA");
         CHECK(edited.config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
         check_double_vector(edited.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
-        CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#123456" });
-        check_double_vector(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
+        CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#123456" });
+        check_double_vector(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
         // The overlay is a visible, revertible modification of the edited preset.
         CHECK(bundle.filaments.current_is_dirty());
         CHECK(pub.skipped_keys.empty());
@@ -4430,15 +4506,16 @@ TEST_CASE("Published 3MF refreshes the edited preset so the applied material val
 
     SECTION("a slot replacement is reflected in the edited preset") {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
         pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
         Preset &abs = add_inmemory_preset(bundle.filaments, "My ABS");
         abs.config.opt_string("filament_type", 0u) = "ABS";
         abs.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.3 };
-        bundle.filament_presets = { "My PLA" };
-        REQUIRE(bundle.filaments.select_preset_by_name("My PLA", false));
+        bundle.filament_presets = { "Co Print PLA" };
+        REQUIRE(bundle.filaments.select_preset_by_name("Co Print PLA", false));
 
         PublishedMaterialEntry entry = make_entry();
         entry.publish_type_value     = "ABS"; // mismatch: replaced by the library's ABS
@@ -4447,6 +4524,7 @@ TEST_CASE("Published 3MF refreshes the edited preset so the applied material val
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets[0] == "My ABS");
@@ -4464,13 +4542,14 @@ TEST_CASE("Published 3MF refreshes the edited preset so the applied material val
 TEST_CASE("Published 3MF preserves unsaved edits on the edited filament preset", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
     pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
     pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
     pla.config.opt<ConfigOptionFloatsNullable>("filament_z_hop", true)->values = { 0.1 };
-    bundle.filament_presets = { "My PLA" };
-    REQUIRE(bundle.filaments.select_preset_by_name("My PLA", false));
+    bundle.filament_presets = { "Co Print PLA" };
+    REQUIRE(bundle.filaments.select_preset_by_name("Co Print PLA", false));
 
     // The user has unsaved in-memory edits on the preset being shown.
     bundle.filaments.get_edited_preset().config.opt<ConfigOptionFloatsNullable>("filament_z_hop")->values = { 0.7 };
@@ -4488,17 +4567,18 @@ TEST_CASE("Published 3MF preserves unsaved edits on the edited filament preset",
     pub.material_keys = { entry };
     DynamicPrintConfig config = published_pla_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // Published values land on the edited layer...
     const Preset &edited = bundle.filaments.get_edited_preset();
-    CHECK(edited.name == "My PLA");
+    CHECK(edited.name == "Co Print PLA");
     CHECK(edited.config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
     check_double_vector(edited.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
     // ...the user's unsaved edit on a non-published key survives...
     check_double_vector(edited.config.opt<ConfigOptionFloatsNullable>("filament_z_hop")->values, { 0.7 });
     // ...and the stored preset is untouched.
-    Preset *stored = bundle.filaments.find_preset("My PLA", false, true);
+    Preset *stored = bundle.filaments.find_preset("Co Print PLA", false, true);
     REQUIRE(stored != nullptr);
     CHECK(stored->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#123456" });
     check_double_vector(stored->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.5 });
@@ -4523,13 +4603,15 @@ TEST_CASE("Published 3MF rejects out-of-range vector variants and variant-suffix
     Preset::normalize(config);
 
     PresetBundle bundle;
+        install_coprint_receiver(bundle);
     bundle.prints.get_edited_preset().config.opt<ConfigOptionFloats>("wiping_volumes_extruders")->values = { 10., 20. };
     bundle.prints.get_edited_preset().config.opt_float("layer_height") = 0.1;
 
     PublishedConfig pub;
     pub.published      = true;
     pub.published_keys = { "wiping_volumes_extruders#5", "wiping_volumes_extruders#1", "wiping_volumes_extruders#abc", "layer_height#0" };
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // In-range variant applied element-wise; the out-of-range one did not resize the vector.
     check_double_vector(bundle.prints.get_edited_preset().config.opt<ConfigOptionFloats>("wiping_volumes_extruders")->values, { 10., 150. });
@@ -4558,6 +4640,7 @@ TEST_CASE("Published 3MF reports type-mismatched keys as skipped instead of abor
     config.opt_float("layer_height") = 0.28;
 
     PresetBundle bundle;
+        install_coprint_receiver(bundle);
     // ...while the receiver's edited print preset holds the float variant of the same key:
     // without the type guard, ConfigOptionVector::set() throws ConfigurationError out of
     // load_config_model.
@@ -4567,7 +4650,8 @@ TEST_CASE("Published 3MF reports type-mismatched keys as skipped instead of abor
     PublishedConfig pub;
     pub.published      = true;
     pub.published_keys = { "wiping_volumes_extruders", "layer_height" };
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The load completes; the type-mismatched key is reported as skipped and the receiver's
     // value is untouched; the matching scalar key still applies.
@@ -4594,13 +4678,14 @@ TEST_CASE("Published 3MF survives a receiver preset missing its material identit
     Preset::normalize(config);
 
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     // Malformed receiver preset: the identity options are missing entirely.
     pla.config.erase("filament_type");
     pla.config.erase("filament_vendor");
     pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
     pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.filament_type        = "PLA";
@@ -4619,13 +4704,14 @@ TEST_CASE("Published 3MF survives a receiver preset missing its material identit
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { entry };
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The gate reads the missing identity as a type mismatch; no same-type replacement exists,
     // so the keys are skipped while the colour applies to the slot's preset in place. No crash.
     CHECK(contains_key(pub.skipped_keys, "material:GFL99 (filament_retraction_length)"));
-    CHECK(bundle.filament_presets[0] == "My PLA");
-    Preset *mine_preset = bundle.filaments.find_preset("My PLA", false, true);
+    CHECK(bundle.filament_presets[0] == "Co Print PLA");
+    Preset *mine_preset = bundle.filaments.find_preset("Co Print PLA", false, true);
     REQUIRE(mine_preset != nullptr);
     CHECK(mine_preset->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
 }
@@ -4686,11 +4772,12 @@ TEST_CASE("Published 3MF reloading does not compound values on the receiver's pr
     };
 
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
     pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
     pla.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     auto load = [&] {
         PublishedConfig pub;
@@ -4698,15 +4785,16 @@ TEST_CASE("Published 3MF reloading does not compound values on the receiver's pr
         pub.material_keys = { make_entry() };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
     };
     load();
     // First load: the receiver's preset carries the published values (mutated in place).
-    CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
+    CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
     load();
     // Each load re-applies the same values onto the (already mutated) preset: no accumulation.
-    CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
-    check_double_vector(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
+    CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values == std::vector<std::string>{ "#ABCDEF" });
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
 }
 
 // A receiver with several slots aliasing the same preset (multi-extruder profile with one
@@ -4736,7 +4824,8 @@ TEST_CASE("Published 3MF gives each published slot its own preset on an aliased 
     // A 4-extruder receiver with a single filament preset: the slots alias [A, A, A, A] before
     // the published pass.
     PresetBundle bundle;
-    Preset &mine = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &mine = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     mine.config.opt_string("filament_type", 0u) = "PLA";
     mine.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
     // Spare library presets for the re-pointing to fall back on.
@@ -4745,19 +4834,20 @@ TEST_CASE("Published 3MF gives each published slot its own preset on an aliased 
         extra.config.opt_string("filament_type", 0u) = "PLA";
         extra.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
     }
-    bundle.filament_presets = { "My PLA", "My PLA", "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA" };
 
     PublishedConfig pub;
     pub.published     = true;
     pub.material_keys = { make_key_entry(0), make_key_entry(1), make_key_entry(2), make_key_entry(3) };
     DynamicPrintConfig config = make_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     REQUIRE(bundle.filament_presets.size() == 4);
     // Every published slot references its own distinct preset: slot 0 keeps the receiver's
     // material, slots 1-3 are re-pointed at the spare library presets.
-    CHECK(bundle.filament_presets[0] == "My PLA");
+    CHECK(bundle.filament_presets[0] == "Co Print PLA");
     CHECK(bundle.filament_presets[1] != bundle.filament_presets[0]);
     CHECK(bundle.filament_presets[2] != bundle.filament_presets[0]);
     CHECK(bundle.filament_presets[2] != bundle.filament_presets[1]);
@@ -4790,7 +4880,8 @@ TEST_CASE("Published 3MF de-aliases an aliased slot by published identity withou
     config.option<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6, 0.9 };
 
     PresetBundle bundle;
-    Preset &mine = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &mine = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     mine.config.opt_string("filament_type", 0u) = "PLA";
     mine.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
     // A spare sorting before the exact match: an unconstrained pick would take it.
@@ -4801,7 +4892,7 @@ TEST_CASE("Published 3MF de-aliases an aliased slot by published identity withou
     match.config.opt_string("filament_type", 0u) = "PLA";
     match.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
     match.filament_id = "GFA00";
-    bundle.filament_presets = { "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA" };
 
     PublishedMaterialEntry entry;
     entry.slot            = 1;
@@ -4813,17 +4904,18 @@ TEST_CASE("Published 3MF de-aliases an aliased slot by published identity withou
     pub.published     = true;
     pub.material_keys = { entry };
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     REQUIRE(bundle.filament_presets.size() == 2);
-    CHECK(bundle.filament_presets[0] == "My PLA");
+    CHECK(bundle.filament_presets[0] == "Co Print PLA");
     CHECK(bundle.filament_presets[1] == "Zzz PLA");
     // The published key was written onto the re-pointed slot's own preset.
     Preset *target = bundle.filaments.find_preset("Zzz PLA", false, true);
     REQUIRE(target != nullptr);
     check_double_vector(target->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values, { 0.9 });
     REQUIRE(pub.material_replacements.size() == 1);
-    CHECK(pub.material_replacements[0] == "slot 1: My PLA -> Zzz PLA");
+    CHECK(pub.material_replacements[0] == "slot 1: Co Print PLA -> Zzz PLA");
     CHECK(pub.skipped_keys.empty());
 }
 
@@ -4844,11 +4936,13 @@ TEST_CASE("Published 3MF applies per-extruder printer keys across extruder-count
     // Receiver with a single extruder: only "#0" is in range; "#1..#3" are skipped.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.8 };
         PublishedConfig pub;
         pub.published      = true;
         pub.published_keys = { "retraction_length#0", "retraction_length#1", "retraction_length#2", "retraction_length#3" };
         DynamicPrintConfig config = make_file_config();
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         check_double_vector(bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values, { 0.6 });
@@ -4862,6 +4956,7 @@ TEST_CASE("Published 3MF applies per-extruder printer keys across extruder-count
     // receiver's other extruders keep their own values.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.8, 0.8, 0.8, 0.8 };
         PublishedConfig pub;
         pub.published      = true;
@@ -4869,6 +4964,7 @@ TEST_CASE("Published 3MF applies per-extruder printer keys across extruder-count
         DynamicPrintConfig config = make_file_config();
         // The author's file carries a single-extruder value.
         config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.7 };
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         check_double_vector(bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values, { 0.7, 0.8, 0.8, 0.8 });
@@ -4911,11 +5007,12 @@ TEST_CASE("Published 3MF applies a mixed filament definition onto the receiver's
     // like-for-like override of the virtual slot and applies in place without relocation.
     {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
         petg.config.opt_string("filament_type", 0u) = "PETG";
-        bundle.filament_presets = { "My PLA", "My PETG", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PETG", "Co Print PLA" };
 
         // Grow the receiver's project arrays to 3 slots first, as set_num_filaments would,
         // then mark the third slot as the receiver's own mixed filament.
@@ -4941,6 +5038,7 @@ TEST_CASE("Published 3MF applies a mixed filament definition onto the receiver's
         pub.material_keys = { mix };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The definition landed in project_config's parallel arrays at the author slot.
@@ -4977,9 +5075,10 @@ TEST_CASE("Published 3MF applies a mixed filament definition onto the receiver's
     // A receiver with fewer slots: the slot is grown and seeded before the definition applies.
     {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         PublishedMaterialEntry mix;
         mix.slot = 2;
@@ -4990,6 +5089,7 @@ TEST_CASE("Published 3MF applies a mixed filament definition onto the receiver's
         pub.material_keys = { mix };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
@@ -5008,9 +5108,10 @@ TEST_CASE("Published 3MF applies a mixed filament definition onto the receiver's
 TEST_CASE("Published 3MF reports an unappliable mixed filament definition as skipped", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     // Two author slots (so slot 1 is in range) but the payload omits the mixed arrays: the
     // entry lists them, the file config does not.
@@ -5028,7 +5129,8 @@ TEST_CASE("Published 3MF reports an unappliable mixed filament definition as ski
     pub.published     = true;
     pub.material_keys = { mix };
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The receiver grows to two slots; the missing payload keys are reported as skipped rather
     // than dropped silently (material_label is empty for this entry).
@@ -5084,9 +5186,10 @@ TEST_CASE("Published 3MF relocates a mixed filament instead of overwriting a phy
     // untouched and the mix lands as a newly appended virtual slot 6.
     {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets = { "My PLA", "My PLA", "My PLA", "My PLA", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA" };
         bundle.set_num_filaments(5, "#123456");
         const std::vector<std::string> receiver_colours =
             bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values;
@@ -5107,6 +5210,7 @@ TEST_CASE("Published 3MF relocates a mixed filament instead of overwriting a phy
         pub.material_keys = { mix };
         DynamicPrintConfig config = make_file_config(5);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The receiver grew by exactly one extra virtual slot.
@@ -5122,8 +5226,8 @@ TEST_CASE("Published 3MF relocates a mixed filament instead of overwriting a phy
         CHECK(is_mixed[5]);
         CHECK(std::equal(receiver_colours.begin(), receiver_colours.end(),
                          bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values.begin()));
-        CHECK(bundle.filament_presets[0] == "My PLA");
-        CHECK(bundle.filament_presets[4] == "My PLA");
+        CHECK(bundle.filament_presets[0] == "Co Print PLA");
+        CHECK(bundle.filament_presets[4] == "Co Print PLA");
         // The definition itself is readable at the new index.
         const auto &components = bundle.project_config.opt<ConfigOptionStrings>("filament_mixed_components")->values;
         REQUIRE(components.size() == 6);
@@ -5149,9 +5253,10 @@ TEST_CASE("Published 3MF relocates a mixed filament instead of overwriting a phy
     // nothing grows, nothing is reported as moved.
     {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets = { "My PLA", "My PLA", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA" };
         bundle.set_num_filaments(3);
         bundle.project_config.opt<ConfigOptionBools>("filament_is_mixed")->values[2]                = 1;
         bundle.project_config.opt<ConfigOptionStrings>("filament_mixed_components")->values[2]      = "1,1";
@@ -5169,6 +5274,7 @@ TEST_CASE("Published 3MF relocates a mixed filament instead of overwriting a phy
         pub.material_keys = { mix };
         DynamicPrintConfig config = make_file_config(3);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         CHECK(bundle.filament_presets.size() == 3);
@@ -5193,9 +5299,10 @@ TEST_CASE("Published 3MF relocates a mixed filament instead of overwriting a phy
     // converted into a virtual mix.
     {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets = { "My PLA", "My PLA", "My PLA", "My PLA", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA" };
         bundle.set_num_filaments(5, "#123456");
         const std::vector<std::string> receiver_colours =
             bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values;
@@ -5216,6 +5323,7 @@ TEST_CASE("Published 3MF relocates a mixed filament instead of overwriting a phy
         pub.material_keys = { mix_a, mix_b };
         DynamicPrintConfig config = make_file_config(6, 2);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // Two fresh virtual slots were appended.
@@ -5271,9 +5379,9 @@ TEST_CASE("Published 3MF relocates the receiver's mixed filament past the incomi
     // non-SEMM tool-changer would top the preset list up to the nozzle count and shift the
     // expected sizes (the rebalance logic under test is the same either way).
     auto make_receiver = [](PresetBundle &bundle, const std::string &components, const std::string &ratios) {
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets = { "My PLA", "My PLA", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA" };
         bundle.set_num_filaments(3, "#123456");
         bundle.printers.get_edited_preset().config.opt<ConfigOptionBool>("single_extruder_multi_material", true)->value = true;
         bundle.project_config.opt<ConfigOptionBools>("filament_is_mixed")->values[2]          = 1;
@@ -5310,6 +5418,7 @@ TEST_CASE("Published 3MF relocates the receiver's mixed filament past the incomi
     // [R, R, M] + four colour-only physical slots at authored 0..3 -> [R, R, R, R, M].
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, "1,2", "0.5,0.5");
 
         PublishedConfig pub;
@@ -5318,6 +5427,7 @@ TEST_CASE("Published 3MF relocates the receiver's mixed filament past the incomi
                               make_real_entry(2, "#FFFFFF"), make_real_entry(3, "#FFFF00") };
         DynamicPrintConfig config = make_config_4_real();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The receiver grows by one extra virtual slot; the mix lands at the tail.
@@ -5350,6 +5460,7 @@ TEST_CASE("Published 3MF relocates the receiver's mixed filament past the incomi
     // ahead of the appended payload mix (slot 4), preserving physical-first tail ordering.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, "1,2", "0.5,0.5");
 
         DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -5385,6 +5496,7 @@ TEST_CASE("Published 3MF relocates the receiver's mixed filament past the incomi
         pub.material_keys = { make_real_entry(0, "#FF0000"), make_real_entry(1, "#000000"),
                               make_real_entry(2, "#0000FF"), mix };
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 5);
@@ -5411,9 +5523,10 @@ TEST_CASE("Published 3MF relocates the receiver's mixed filament past the incomi
 TEST_CASE("Published 3MF rebalances several receiver mixed slots past the physical region", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
-    bundle.filament_presets = { "My PLA", "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA" };
     bundle.set_num_filaments(3, "#123456");
     bundle.printers.get_edited_preset().config.opt<ConfigOptionBool>("single_extruder_multi_material", true)->value = true;
     // Receiver: slot 1 and slot 2 are mixed.
@@ -5449,7 +5562,8 @@ TEST_CASE("Published 3MF rebalances several receiver mixed slots past the physic
     pub.published     = true;
     pub.material_keys = { make_real_entry(0, "#FF0000"), make_real_entry(1, "#00AA00"), make_real_entry(2, "#0000FF") };
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     REQUIRE(bundle.filament_presets.size() == 5);
     const auto &is_mixed = bundle.project_config.opt<ConfigOptionBools>("filament_is_mixed")->values;
@@ -5496,9 +5610,9 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     };
     // A non-SEMM receiver with <nozzles> nozzles running <slots> copies of one preset.
     auto make_receiver = [](PresetBundle &bundle, size_t nozzles, size_t slots) {
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets.assign(slots, "My PLA");
+        bundle.filament_presets.assign(slots, "Co Print PLA");
         bundle.set_num_filaments(slots, "#123456");
         auto &printer_config                                    = bundle.printers.get_edited_preset().config;
         printer_config.opt<ConfigOptionBool>("single_extruder_multi_material", true)->value = false;
@@ -5519,6 +5633,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // material lands as an empty mixed placeholder at the tail.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, 4, 4);
         const std::vector<std::string> receiver_colours =
             bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values;
@@ -5528,6 +5643,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         pub.material_keys = { make_physical_entry(4, "#ABCDEF") };
         DynamicPrintConfig config = make_file_config(5);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The receiver grew by exactly one virtual slot, not a fifth physical one.
@@ -5545,8 +5661,8 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         // The four physical slots kept their meaning and colours.
         CHECK(std::equal(receiver_colours.begin(), receiver_colours.end(),
                          bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values.begin()));
-        CHECK(bundle.filament_presets[0] == "My PLA");
-        CHECK(bundle.filament_presets[3] == "My PLA");
+        CHECK(bundle.filament_presets[0] == "Co Print PLA");
+        CHECK(bundle.filament_presets[3] == "Co Print PLA");
         // The published colour seeds the placeholder's swatch.
         CHECK(bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values[4] == "#ABCDEF");
         // The conversion is surfaced through the post-import notice.
@@ -5562,6 +5678,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // Two surplus slots (5 and 6) become two consecutive empty placeholders.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, 4, 4);
 
         PublishedConfig pub;
@@ -5569,6 +5686,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         pub.material_keys = { make_physical_entry(4, "#ABCDEF"), make_physical_entry(5, "#F0F0F0") };
         DynamicPrintConfig config = make_file_config(6);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 6);
@@ -5595,6 +5713,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // the capacity), and the relocation is recorded for the model-reference remapping.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, 2, 2);
 
         PublishedConfig pub;
@@ -5602,6 +5721,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         pub.material_keys = { make_physical_entry(3, "#ABCDEF") };
         DynamicPrintConfig config = make_file_config(4);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
@@ -5628,6 +5748,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // detached copy is created for a material that got no physical slot.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, 4, 4);
 
         PublishedMaterialEntry entry = make_physical_entry(4, "#ABCDEF");
@@ -5641,6 +5762,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config(5);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 5);
@@ -5657,9 +5779,10 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // slot past the nozzle count still grows physically, as before the capacity gate.
     {
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets = { "My PLA", "My PLA", "My PLA", "My PLA" };
+        bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA" };
         bundle.set_num_filaments(4, "#123456");
 
         PublishedConfig pub;
@@ -5667,6 +5790,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         pub.material_keys = { make_physical_entry(4, "#ABCDEF") };
         DynamicPrintConfig config = make_file_config(5);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 5);
@@ -5682,6 +5806,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // of its slots is applied positionally even though the list exceeds the nozzle count.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, 4, 5);
 
         PublishedConfig pub;
@@ -5689,6 +5814,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         pub.material_keys = { make_physical_entry(4, "#ABCDEF") };
         DynamicPrintConfig config = make_file_config(5);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 5);
@@ -5697,7 +5823,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         for (size_t i = 0; i < 5; ++i)
             CHECK_FALSE(is_mixed[i]);
         // The published colour reached the addressed slot's (shared) preset in place.
-        CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
+        CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
               std::vector<std::string>{ "#ABCDEF" });
         CHECK(bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values[4] == "#ABCDEF");
         CHECK(pub.skipped_keys.empty());
@@ -5708,6 +5834,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // reported instead of becoming an unfixable placeholder.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, 1, 1);
 
         PublishedConfig pub;
@@ -5715,6 +5842,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         pub.material_keys = { make_physical_entry(1, "#ABCDEF") };
         DynamicPrintConfig config = make_file_config(2);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         CHECK(bundle.filament_presets.size() == 1);
@@ -5729,6 +5857,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
     // that consume no nozzle, so a published mix past the nozzle count still lands.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         make_receiver(bundle, 4, 4);
 
         PublishedMaterialEntry mix;
@@ -5748,6 +5877,7 @@ TEST_CASE("Published 3MF turns a surplus slot past the printer's filament capaci
         config.opt<ConfigOptionStrings>("filament_mixed_components")->values[4]      = "1,2";
         config.opt<ConfigOptionStrings>("filament_mixed_sublayer_ratios")->values[4] = "0.6,0.4";
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 5);
@@ -5783,12 +5913,14 @@ TEST_CASE("Published 3MF collapses a multi-extruder publish onto a single-extrud
     // single slot; the second variant (#1) is reported as skipped.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.8 };
         bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_speed")->values  = { 25.0 };
         PublishedConfig pub;
         pub.published      = true;
         pub.published_keys = { "retraction_length#0", "retraction_length#1", "retraction_speed#0", "retraction_speed#1" };
         DynamicPrintConfig config = make_file_config();
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         check_double_vector(bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values, { 0.6 });
@@ -5803,11 +5935,13 @@ TEST_CASE("Published 3MF collapses a multi-extruder publish onto a single-extrud
     // author's "right" is the only serialized slot) and reports nothing skipped.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.8 };
         PublishedConfig pub;
         pub.published      = true;
         pub.published_keys = { "retraction_length#1" };
         DynamicPrintConfig config = make_file_config();
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         check_double_vector(bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values, { 0.9 });
@@ -5832,11 +5966,13 @@ TEST_CASE("Published 3MF overrides each extruder slot on a similar multi-extrude
     // Receiver with two extruders: both published slots override element-wise.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.8, 0.8 };
         PublishedConfig pub;
         pub.published      = true;
         pub.published_keys = { "retraction_length#0", "retraction_length#1" };
         DynamicPrintConfig config = make_file_config();
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         check_double_vector(bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values, { 0.6, 0.9 });
@@ -5846,11 +5982,13 @@ TEST_CASE("Published 3MF overrides each extruder slot on a similar multi-extrude
     // Receiver with three extruders: slots 0 and 1 override, slot 2 keeps its own value.
     {
         PresetBundle bundle;
+        install_coprint_receiver(bundle);
         bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values = { 0.8, 0.8, 0.7 };
         PublishedConfig pub;
         pub.published      = true;
         pub.published_keys = { "retraction_length#0", "retraction_length#1" };
         DynamicPrintConfig config = make_file_config();
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         check_double_vector(bundle.printers.get_edited_preset().config.opt<ConfigOptionFloats>("retraction_length")->values, { 0.6, 0.9, 0.7 });
@@ -6359,9 +6497,10 @@ TEST_CASE("remap_model_filament_slots repoints extruder configs and color painti
 TEST_CASE("Published 3MF drops a mixed filament that does not fit the slot limit and reports it", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
     // A receiver already at the format's slot ceiling.
     bundle.set_num_filaments(unsigned(EnforcerBlockerType::ExtruderMax), "#123456");
     const std::vector<std::string> receiver_colours =
@@ -6384,7 +6523,8 @@ TEST_CASE("Published 3MF drops a mixed filament that does not fit the slot limit
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.opt<ConfigOptionStrings>("filament_colour")->values = { "#FF0000" };
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // Nothing grew and no slot became a virtual mix.
     REQUIRE(bundle.filament_presets.size() == size_t(EnforcerBlockerType::ExtruderMax));
@@ -6435,10 +6575,11 @@ TEST_CASE("Published 3MF rejects a mixed filament definition with impossible com
         // slot itself (1-based), "1" is not enough components to blend.
         INFO("components = " << components);
         PresetBundle bundle;
-        Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         pla.config.opt_string("filament_type", 0u) = "PLA";
         pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         mix.keys = { "filament_is_mixed", "filament_mixed_components", "filament_mixed_sublayer_ratios" };
         PublishedConfig pub;
@@ -6446,6 +6587,7 @@ TEST_CASE("Published 3MF rejects a mixed filament definition with impossible com
         pub.material_keys = { mix };
         DynamicPrintConfig config = make_file_config(components);
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         // The definition was rejected, not applied: the grown slot is finalized as an empty
@@ -6464,7 +6606,7 @@ TEST_CASE("Published 3MF rejects a mixed filament definition with impossible com
         REQUIRE(pub.material_replacements.size() == 1);
         CHECK(pub.material_replacements[0].find("slot 2: mixed filament definition could not be imported") != std::string::npos);
         // The blended colour was not written into the (shared) slot preset either.
-        CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
+        CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
               std::vector<std::string>{ "#123456" });
     }
 }
@@ -6501,9 +6643,10 @@ TEST_CASE("Published 3MF finalizes a mixed filament rejected over a placeholder 
     };
     // A non-SEMM receiver with four nozzles and four slots (tool-changer style).
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
-    bundle.filament_presets.assign(4, "My PLA");
+    bundle.filament_presets.assign(4, "Co Print PLA");
     bundle.set_num_filaments(4, "#123456");
     auto &printer_config = bundle.printers.get_edited_preset().config;
     printer_config.opt<ConfigOptionBool>("single_extruder_multi_material", true)->value = false;
@@ -6539,7 +6682,8 @@ TEST_CASE("Published 3MF finalizes a mixed filament rejected over a placeholder 
                           make_mix_entry(6, "#800080"), make_mix_entry(7, "#804000") };
     DynamicPrintConfig config = make_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The receiver grew to the author's slot count, all virtual territory at the tail.
     REQUIRE(bundle.filament_presets.size() == 8);
@@ -6582,9 +6726,10 @@ TEST_CASE("Published 3MF finalizes a mixed filament rejected over a placeholder 
 TEST_CASE("Published 3MF turns an unpublished gap slot past the printer's capacity into an empty mixed placeholder", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
-    bundle.filament_presets.assign(4, "My PLA");
+    bundle.filament_presets.assign(4, "Co Print PLA");
     bundle.set_num_filaments(4, "#123456");
     auto &printer_config                                    = bundle.printers.get_edited_preset().config;
     printer_config.opt<ConfigOptionBool>("single_extruder_multi_material", true)->value = false;
@@ -6634,7 +6779,8 @@ TEST_CASE("Published 3MF turns an unpublished gap slot past the printer's capaci
     pub.material_keys = { make_full_entry(0), make_full_entry(1), make_full_entry(2), make_full_entry(3),
                           make_full_entry(4), make_full_entry(5), make_mix_entry(7, "#804000") };
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     REQUIRE(bundle.filament_presets.size() == 8);
     const auto &is_mixed = bundle.project_config.opt<ConfigOptionBools>("filament_is_mixed")->values;
@@ -6676,9 +6822,10 @@ TEST_CASE("Published 3MF turns an unpublished gap slot past the printer's capaci
 TEST_CASE("Published 3MF reports a relocated mixed filament whose payload cells are missing", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
-    bundle.filament_presets = { "My PLA", "My PLA", "My PLA", "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA", "Co Print PLA" };
     bundle.set_num_filaments(5, "#123456");
     const std::vector<std::string> receiver_colours =
         bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values;
@@ -6711,7 +6858,8 @@ TEST_CASE("Published 3MF reports a relocated mixed filament whose payload cells 
     config.opt<ConfigOptionStrings>("filament_mixed_components")->values = { "" };
     config.opt<ConfigOptionStrings>("filament_mixed_sublayer_ratios")->values = { "" };
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The mix was relocated past the physical territory...
     REQUIRE(pub.mixed_slot_relocations.size() == 1);
@@ -6760,13 +6908,14 @@ TEST_CASE("Published 3MF re-points an aliased grown slot's material by identity 
     SECTION("an exact preset name outranks the bare-name form")
     {
         PresetBundle bundle;
-        Preset &mine  = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &mine  = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         mine.config.opt_string("filament_type", 0u) = "PLA";
         Preset &bare  = add_inmemory_preset(bundle.filaments, "Authored PLA");
         bare.config.opt_string("filament_type", 0u) = "PLA";
         Preset &exact = add_inmemory_preset(bundle.filaments, "Authored PLA @Vendor");
         exact.config.opt_string("filament_type", 0u) = "PLA";
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         entry.preset_name = "Authored PLA @Vendor";
         entry.keys        = { "filament_retraction_length" };
@@ -6775,28 +6924,30 @@ TEST_CASE("Published 3MF re-points an aliased grown slot's material by identity 
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
-        CHECK(bundle.filament_presets[1] == "My PLA");
+        CHECK(bundle.filament_presets[1] == "Co Print PLA");
         // The aliased grown slot is re-pointed at the exact-name preset; the bare-name and the
         // receiver's own preset lose.
         CHECK(bundle.filament_presets[2] == "Authored PLA @Vendor");
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 2: My PLA -> Authored PLA @Vendor");
+        CHECK(pub.material_replacements[0] == "slot 2: Co Print PLA -> Authored PLA @Vendor");
     }
 
     SECTION("a bare name outranks an exact setting_id")
     {
         PresetBundle bundle;
-        Preset &mine = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &mine = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         mine.config.opt_string("filament_type", 0u) = "PLA";
         Preset &bare = add_inmemory_preset(bundle.filaments, "Authored PLA");
         bare.config.opt_string("filament_type", 0u) = "PLA";
         Preset &sid  = add_inmemory_preset(bundle.filaments, "Bbb PLA");
         sid.config.opt_string("filament_type", 0u) = "PLA";
         sid.setting_id = "SID123";
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         entry.preset_name = "Authored PLA @Vendor"; // no library preset carries this name
         entry.setting_id  = "SID123";
@@ -6806,19 +6957,21 @@ TEST_CASE("Published 3MF re-points an aliased grown slot's material by identity 
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
-        CHECK(bundle.filament_presets[1] == "My PLA");
+        CHECK(bundle.filament_presets[1] == "Co Print PLA");
         CHECK(bundle.filament_presets[2] == "Authored PLA");
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 2: My PLA -> Authored PLA");
+        CHECK(pub.material_replacements[0] == "slot 2: Co Print PLA -> Authored PLA");
     }
 
     SECTION("an exact setting_id outranks an exact filament_id")
     {
         PresetBundle bundle;
-        Preset &mine = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+        Preset &mine = add_inmemory_preset(bundle.filaments, "Co Print PLA");
         mine.config.opt_string("filament_type", 0u) = "PLA";
         Preset &sid  = add_inmemory_preset(bundle.filaments, "Bbb PLA");
         sid.config.opt_string("filament_type", 0u) = "PLA";
@@ -6826,7 +6979,7 @@ TEST_CASE("Published 3MF re-points an aliased grown slot's material by identity 
         Preset &fid  = add_inmemory_preset(bundle.filaments, "Ccc PLA");
         fid.config.opt_string("filament_type", 0u) = "PLA";
         fid.filament_id = "GFA00";
-        bundle.filament_presets = { "My PLA" };
+        bundle.filament_presets = { "Co Print PLA" };
 
         entry.preset_name = "Authored PLA @Vendor"; // no library preset carries this name
         entry.setting_id  = "SID123";
@@ -6837,19 +6990,21 @@ TEST_CASE("Published 3MF re-points an aliased grown slot's material by identity 
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
-        CHECK(bundle.filament_presets[1] == "My PLA");
+        CHECK(bundle.filament_presets[1] == "Co Print PLA");
         CHECK(bundle.filament_presets[2] == "Bbb PLA");
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 2: My PLA -> Bbb PLA");
+        CHECK(pub.material_replacements[0] == "slot 2: Co Print PLA -> Bbb PLA");
     }
 
     SECTION("a vendor+type match is reported as a substitute")
     {
         PresetBundle bundle;
-        Preset &mine  = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+        Preset &mine  = add_inmemory_preset(bundle.filaments, "Co Print PETG");
         mine.config.opt_string("filament_type", 0u) = "PETG";
         Preset &exact_vendor = add_inmemory_preset(bundle.filaments, "Aaa PLA");
         exact_vendor.config.opt_string("filament_type", 0u) = "PLA";
@@ -6857,25 +7012,26 @@ TEST_CASE("Published 3MF re-points an aliased grown slot's material by identity 
         Preset &other_vendor = add_inmemory_preset(bundle.filaments, "Zzz PLA");
         other_vendor.config.opt_string("filament_type", 0u) = "PLA";
         other_vendor.config.opt_string("filament_vendor", 0u) = "Other";
-        bundle.filament_presets = { "My PETG" };
+        bundle.filament_presets = { "Co Print PETG" };
 
         entry.filament_vendor = "Generic"; // no name or id identity: the family tiers decide
         entry.publish_type    = true;
-        entry.publish_type_value = "PLA"; // the grown slot seeds "My PETG" -> the gate reads a mismatch
+        entry.publish_type_value = "PLA"; // the grown slot seeds "Co Print PETG" -> the gate reads a mismatch
         PublishedConfig pub;
         pub.published     = true;
         pub.material_keys = { entry };
         DynamicPrintConfig config = make_file_config();
         Preset::normalize(config);
+        mark_coprint_file_config(config);
         bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
         REQUIRE(bundle.filament_presets.size() == 3);
-        CHECK(bundle.filament_presets[1] == "My PETG");
+        CHECK(bundle.filament_presets[1] == "Co Print PETG");
         // The same-vendor PLA outranks the type-only candidate...
         CHECK(bundle.filament_presets[2] == "Aaa PLA");
         // ...and since it is not an exact material match, the load says so.
         REQUIRE(pub.material_replacements.size() == 1);
-        CHECK(pub.material_replacements[0] == "slot 2: My PETG -> Aaa PLA (substitute)");
+        CHECK(pub.material_replacements[0] == "slot 2: Co Print PETG -> Aaa PLA (substitute)");
     }
 }
 
@@ -6890,6 +7046,7 @@ TEST_CASE("Published 3MF silently ignores structural keys in published_keys", "[
     Preset::normalize(config);
 
     PresetBundle bundle;
+        install_coprint_receiver(bundle);
     bundle.prints.get_edited_preset().config.opt_float("layer_height") = 0.1;
     const std::vector<std::string> ids_before =
         bundle.filaments.get_edited_preset().config.opt<ConfigOptionStrings>("filament_settings_id")->values;
@@ -6897,7 +7054,8 @@ TEST_CASE("Published 3MF silently ignores structural keys in published_keys", "[
     PublishedConfig pub;
     pub.published      = true;
     pub.published_keys = { "filament_ids", "inherits", "printer_settings_id", "layer_height", "not_a_setting" };
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The real setting applied...
     CHECK_THAT(bundle.prints.get_edited_preset().config.opt_float("layer_height"), Catch::Matchers::WithinAbs(0.28, 1e-6));
@@ -6924,6 +7082,7 @@ TEST_CASE("Published 3MF skips a whole-vector key whose size does not match the 
     Preset::normalize(config);
 
     PresetBundle bundle;
+        install_coprint_receiver(bundle);
     // Receiver sized for two extruders.
     bundle.prints.get_edited_preset().config.set_key_value("wiping_volumes_extruders", new ConfigOptionFloats({ 40., 50. }));
     bundle.prints.get_edited_preset().config.opt_float("layer_height") = 0.1;
@@ -6931,7 +7090,8 @@ TEST_CASE("Published 3MF skips a whole-vector key whose size does not match the 
     PublishedConfig pub;
     pub.published      = true;
     pub.published_keys = { "wiping_volumes_extruders", "layer_height" };
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     check_double_vector(bundle.prints.get_edited_preset().config.opt<ConfigOptionFloats>("wiping_volumes_extruders")->values,
                         { 40., 50. });
@@ -6946,7 +7106,8 @@ TEST_CASE("Published 3MF skips a whole-vector key whose size does not match the 
 TEST_CASE("Published 3MF uniquifies a second imported full material as (Published 2)", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+        install_coprint_receiver(bundle);
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.config.opt_string("filament_type", 0u) = "PETG";
     petg.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.6 };
     Preset &bare = add_inmemory_preset(bundle.filaments, "Generic PLA");
@@ -6955,7 +7116,7 @@ TEST_CASE("Published 3MF uniquifies a second imported full material as (Publishe
     Preset &pub1 = add_inmemory_preset(bundle.filaments, "Generic PLA (Published)");
     pub1.config.opt_string("filament_type", 0u) = "PLA";
     pub1.config.opt<ConfigOptionFloatsNullable>("filament_retraction_length", true)->values = { 0.5 };
-    bundle.filament_presets = { "My PETG" };
+    bundle.filament_presets = { "Co Print PETG" };
 
     PublishedMaterialEntry entry;
     entry.slot               = 0;
@@ -6970,7 +7131,8 @@ TEST_CASE("Published 3MF uniquifies a second imported full material as (Publishe
     pub.material_keys = { entry };
     DynamicPrintConfig config = published_pla_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     CHECK(bundle.filament_presets[0] == "Generic PLA (Published 2)");
     check_double_vector(bundle.filaments.find_preset("Generic PLA (Published 2)", false, true)
@@ -6983,7 +7145,7 @@ TEST_CASE("Published 3MF uniquifies a second imported full material as (Publishe
                             ->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
                         { 0.5 });
     REQUIRE(pub.material_replacements.size() == 1);
-    CHECK(pub.material_replacements[0] == "slot 0: My PETG -> Generic PLA (Published 2)");
+    CHECK(pub.material_replacements[0] == "slot 0: Co Print PETG -> Generic PLA (Published 2)");
     CHECK(pub.skipped_keys.empty());
 }
 
@@ -6993,12 +7155,13 @@ TEST_CASE("Published 3MF uniquifies a second imported full material as (Publishe
 TEST_CASE("Published 3MF never writes a mixed filament's blended colour into the slot's preset", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
     pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#123456" };
-    Preset &petg = add_inmemory_preset(bundle.filaments, "My PETG");
+    Preset &petg = add_inmemory_preset(bundle.filaments, "Co Print PETG");
     petg.config.opt_string("filament_type", 0u) = "PETG";
-    bundle.filament_presets = { "My PLA", "My PLA", "My PLA" };
+    bundle.filament_presets = { "Co Print PLA", "Co Print PLA", "Co Print PLA" };
     bundle.set_num_filaments(3);
     bundle.project_config.opt<ConfigOptionBools>("filament_is_mixed")->values[2]                = 1;
     bundle.project_config.opt<ConfigOptionStrings>("filament_mixed_components")->values[2]      = "1,1";
@@ -7036,7 +7199,8 @@ TEST_CASE("Published 3MF never writes a mixed filament's blended colour into the
     config.opt<ConfigOptionStrings>("filament_mixed_gradient_curve")->values = { "", "", "0,0.1|1,0.9" };
     config.opt<ConfigOptionBools>("filament_mixed_gradient_per_part")->values = { 0, 0, 1 };
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The definition applied like-for-like onto the virtual slot...
     CHECK(bundle.filament_presets.size() == 3);
@@ -7045,10 +7209,10 @@ TEST_CASE("Published 3MF never writes a mixed filament's blended colour into the
     // ...the blend colour landed in the project strip only...
     CHECK(bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values[2] == "#800080");
     // ...and the shared preset kept its own colour: slots 0 and 1 render unchanged.
-    CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
+    CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
           std::vector<std::string>{ "#123456" });
-    CHECK(bundle.filament_presets[0] == "My PLA");
-    CHECK(bundle.filament_presets[1] == "My PLA");
+    CHECK(bundle.filament_presets[0] == "Co Print PLA");
+    CHECK(bundle.filament_presets[1] == "Co Print PLA");
     CHECK(pub.skipped_keys.empty());
     CHECK(pub.material_replacements.empty());
 }
@@ -7059,10 +7223,11 @@ TEST_CASE("Published 3MF never writes a mixed filament's blended colour into the
 TEST_CASE("Published 3MF applies duplicate entries for one slot last-wins", "[Preset][Bundle][Published]")
 {
     PresetBundle bundle;
-    Preset &pla = add_inmemory_preset(bundle.filaments, "My PLA");
+        install_coprint_receiver(bundle);
+    Preset &pla = add_inmemory_preset(bundle.filaments, "Co Print PLA");
     pla.config.opt_string("filament_type", 0u) = "PLA";
     pla.config.opt<ConfigOptionStrings>("filament_colour", true)->values = { "#000000" };
-    bundle.filament_presets = { "My PLA" };
+    bundle.filament_presets = { "Co Print PLA" };
 
     auto make_entry = [](const char *color) {
         PublishedMaterialEntry entry;
@@ -7078,13 +7243,14 @@ TEST_CASE("Published 3MF applies duplicate entries for one slot last-wins", "[Pr
     pub.material_keys = { make_entry("#AA0000"), make_entry("#BB0000") };
     DynamicPrintConfig config = published_pla_file_config();
     Preset::normalize(config);
-    bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
+    mark_coprint_file_config(config);
+        bundle.load_config_model("test.3mf", std::move(config), Semver(), &pub);
 
     // The second entry won both the project strip and the slot's preset.
     CHECK(bundle.project_config.opt<ConfigOptionStrings>("filament_colour")->values[0] == "#BB0000");
-    CHECK(bundle.filaments.find_preset("My PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
+    CHECK(bundle.filaments.find_preset("Co Print PLA", false, true)->config.opt<ConfigOptionStrings>("filament_colour")->values ==
           std::vector<std::string>{ "#BB0000" });
-    check_double_vector(bundle.filaments.find_preset("My PLA", false, true)
+    check_double_vector(bundle.filaments.find_preset("Co Print PLA", false, true)
                             ->config.opt<ConfigOptionFloatsNullable>("filament_retraction_length")->values,
                         { 0.9 });
     CHECK(pub.skipped_keys.empty());
@@ -7184,6 +7350,26 @@ void write_acme_printer_vendor(const fs::path &root, double dist_to_rod)
     std::ofstream((machine_dir / "nested" / "printer.json").string())
         << R"({"type":"machine","name":"Acme Printer","from":"system","instantiation":"true","inherits":"fdm_acme_common",)"
         << R"("printer_model":"Acme One","printer_variant":"0.4"})";
+}
+
+// Same layout as the Acme helper, with the Co Print vendor and printer that load_presets installs.
+void write_coprint_printer_vendor(const fs::path &root, double dist_to_rod)
+{
+    const fs::path machine_dir = root / "Co Print" / "machine";
+    fs::create_directories(machine_dir / "nested");
+    std::ofstream((root / "Co Print.json").string())
+        << R"({"version":"1.0.0","name":"Co Print",)"
+        << R"("machine_model_list":[{"name":"Co Print Quadro","sub_path":"machine/model.json"}],"machine_list":[)"
+        << R"({"name":"fdm_coprint_common","sub_path":"machine/base.json"},)"
+        << R"({"name":"Co Print Quadro 0.4 nozzle","sub_path":"machine/nested/printer.json"}]})";
+    std::ofstream((machine_dir / "model.json").string())
+        << R"({"type":"machine_model","name":"Co Print Quadro","nozzle_diameter":"0.4"})";
+    std::ofstream((machine_dir / "base.json").string())
+        << R"({"type":"machine","name":"fdm_coprint_common","from":"system","instantiation":"false",)"
+        << R"("extruder_clearance_dist_to_rod":")" << dist_to_rod << R"("})";
+    std::ofstream((machine_dir / "nested" / "printer.json").string())
+        << R"({"type":"machine","name":"Co Print Quadro 0.4 nozzle","from":"system","instantiation":"true","inherits":"fdm_coprint_common",)"
+        << R"("printer_model":"Co Print Quadro","printer_variant":"0.4"})";
 }
 
 std::string read_file(const fs::path &file)
@@ -8294,12 +8480,12 @@ TEST_CASE("A read-only load resolves a user preset against vendors installed as 
     const fs::path     system = data / PRESET_SYSTEM_DIR;
     ScopedDataDir      scoped_data(data);
     ScopedResourcesDir scoped_resources(temp_dir.path() / "resources");
-    write_acme_printer_vendor(system, 33.);
-    reduce_vendors_to_caches(system, {"Acme"});
+    write_coprint_printer_vendor(system, 33.);
+    reduce_vendors_to_caches(system, {"Co Print"});
 
     fs::create_directories(data / PRESET_USER_DIR / DEFAULT_USER_FOLDER_NAME / PRESET_PRINTER_NAME);
-    std::ofstream((data / PRESET_USER_DIR / DEFAULT_USER_FOLDER_NAME / PRESET_PRINTER_NAME / "My Acme.json").string())
-        << R"({"type":"machine","name":"My Acme","from":"User","version":"2.3.0.0","inherits":"Acme Printer","printable_height":"123"})";
+    std::ofstream((data / PRESET_USER_DIR / DEFAULT_USER_FOLDER_NAME / PRESET_PRINTER_NAME / "My Co Print.json").string())
+        << R"({"type":"machine","name":"My Co Print","from":"User","version":"2.3.0.0","inherits":"Co Print Quadro 0.4 nozzle","printable_height":"123"})";
 
     AppConfig    app_config;
     PresetBundle bundle;
@@ -8307,7 +8493,7 @@ TEST_CASE("A read-only load resolves a user preset against vendors installed as 
     bundle.load_presets(app_config, ForwardCompatibilitySubstitutionRule::EnableSilent, PresetBundle::PresetPreferences(),
                         &errors, true);
     CHECK(errors.empty());
-    const Preset *preset = bundle.printers.find_preset("My Acme");
+    const Preset *preset = bundle.printers.find_preset("My Co Print");
     REQUIRE(preset != nullptr);
     CHECK_THAT(preset->config.opt_float("printable_height"), Catch::Matchers::WithinAbs(123., 1e-6));
     CHECK_THAT(preset->config.opt_float("extruder_clearance_dist_to_rod"), Catch::Matchers::WithinAbs(33., 1e-6));
@@ -8319,7 +8505,7 @@ TEST_CASE("A read-only load writes no preset cache", "[Preset][Bundle][Regressio
     const fs::path     system = temp_dir.path() / "data" / PRESET_SYSTEM_DIR;
     ScopedDataDir      scoped_data(temp_dir.path() / "data");
     ScopedResourcesDir scoped_resources(temp_dir.path() / "resources");
-    write_acme_printer_vendor(system, 33.);
+    write_coprint_printer_vendor(system, 33.);
 
     AppConfig    app_config;
     PresetBundle bundle;
@@ -8327,8 +8513,8 @@ TEST_CASE("A read-only load writes no preset cache", "[Preset][Bundle][Regressio
     bundle.load_presets(app_config, ForwardCompatibilitySubstitutionRule::EnableSilent, PresetBundle::PresetPreferences(),
                         &errors, true);
     CHECK(errors.empty());
-    CHECK(bundle.printers.find_preset("Acme Printer") != nullptr);
-    CHECK_FALSE(fs::exists(system / "Acme.opc"));
+    CHECK(bundle.printers.find_preset("Co Print Quadro 0.4 nozzle") != nullptr);
+    CHECK_FALSE(fs::exists(system / "Co Print.opc"));
 }
 
 TEST_CASE("A vendor updated over the air resolves against the library installed as its cache alone", "[Preset][Bundle][Regression]")
@@ -9167,7 +9353,7 @@ TEST_CASE("An empty choice list in a G-code's settings keeps the value it had be
     ScopedTemporaryFile      file(".gcode");
     {
         std::ofstream os(file.string());
-        os << "; generated by OrcaSlicer\n; CONFIG_BLOCK_START\n";
+        os << "; generated by CoPrintSlicer\n; CONFIG_BLOCK_START\n";
         for (const std::string &key : block.keys())
             if (key != "nozzle_volume_type" && key != "filament_multi_colour")
                 os << "; " << key << " = " << block.opt_serialize(key) << '\n';

@@ -832,34 +832,34 @@ TEST_CASE("a key misplaced into a vendor preset is reported and removed", "[Vend
 TEST_CASE("each vendor loads from the directory it is listed with", "[VendorCache]")
 {
     InstallDirs dirs;
-    write_vendor_tree(dirs.system, "Acme", "1.0.0");
-    write_vendor_tree(dirs.profiles, "Zeta", "2.0.0");
+    write_vendor_tree(dirs.system, "Co Print", "1.0.0");
+    write_vendor_tree(dirs.profiles, "Custom", "2.0.0");
     PresetBundle bundle;
-    bundle.load_vendors({ { "Acme", dirs.system }, { "Zeta", dirs.profiles } },
+    bundle.load_vendors({ { "Co Print", dirs.system }, { "Custom", dirs.profiles } },
                         ForwardCompatibilitySubstitutionRule::EnableSilent, /*allow_cache=*/false);
 
-    CHECK(bundle.vendors.count("Acme") == 1);
-    CHECK(bundle.vendors.count("Zeta") == 1);
-    CHECK(bundle.prints.find_preset("0.20mm Standard @Acme", false) != nullptr);
-    CHECK(bundle.prints.find_preset("0.20mm Standard @Zeta", false) != nullptr);
+    CHECK(bundle.vendors.count("Co Print") == 1);
+    CHECK(bundle.vendors.count("Custom") == 1);
+    CHECK(bundle.prints.find_preset("0.20mm Standard @Co Print", false) != nullptr);
+    CHECK(bundle.prints.find_preset("0.20mm Standard @Custom", false) != nullptr);
 }
 
 TEST_CASE("a vendor that fails to load is left out, reported, and the others still load", "[VendorCache]")
 {
     InstallDirs dirs;
-    write_vendor_tree(dirs.system, "Acme", "1.0.0");
-    write_process_vendor(dirs.system, "Broken", { { "Broken A", "{not-json" } });
+    write_vendor_tree(dirs.system, "Co Print", "1.0.0");
+    write_process_vendor(dirs.system, "Custom", { { "Custom A", "{not-json" } });
     PresetBundle             bundle;
     std::vector<std::string> failed;
-    const std::string errors = bundle.load_vendors({ { "Acme", dirs.system }, { "Broken", dirs.system } },
+    const std::string errors = bundle.load_vendors({ { "Co Print", dirs.system }, { "Custom", dirs.system } },
                                                    ForwardCompatibilitySubstitutionRule::EnableSilent,
                                                    /*allow_cache=*/false, nullptr, &failed).second;
 
-    CHECK(bundle.vendors.count("Acme") == 1);
-    CHECK(bundle.vendors.count("Broken") == 0);
-    CHECK(bundle.prints.find_preset("0.20mm Standard @Acme", false) != nullptr);
-    CHECK(errors.find("Broken") != std::string::npos);
-    CHECK(failed == std::vector<std::string>{ "Broken" });
+    CHECK(bundle.vendors.count("Co Print") == 1);
+    CHECK(bundle.vendors.count("Custom") == 0);
+    CHECK(bundle.prints.find_preset("0.20mm Standard @Co Print", false) != nullptr);
+    CHECK(errors.find("Custom") != std::string::npos);
+    CHECK(failed == std::vector<std::string>{ "Custom" });
 }
 
 TEST_CASE("a filament library that fails partway is reported, and vendors inheriting from it are left out", "[VendorCache]")
@@ -872,75 +872,75 @@ TEST_CASE("a filament library that fails partway is reported, and vendors inheri
         << R"({"name":"Generic PLA","sub_path":"filament/generic_pla.json"},)"
         << R"({"name":"Generic PETG","sub_path":"filament/generic_petg.json"}]})";
     std::ofstream((dirs.system / lib / "filament" / "generic_petg.json").string()) << "{not-json";
-    write_vendor_with_lib_filament(dirs.system, "Acme", "1.0.0");
-    write_vendor_tree(dirs.system, "Zeta", "1.0.0");
+    write_vendor_with_lib_filament(dirs.system, "Co Print", "1.0.0");
+    write_vendor_tree(dirs.system, "Custom", "1.0.0");
 
     PresetBundle             bundle;
     std::vector<std::string> failed;
-    const std::string errors = bundle.load_vendors({ { "Acme", dirs.system }, { lib, dirs.system }, { "Zeta", dirs.system } },
+    const std::string errors = bundle.load_vendors({ { "Co Print", dirs.system }, { lib, dirs.system }, { "Custom", dirs.system } },
                                                    ForwardCompatibilitySubstitutionRule::EnableSilent,
                                                    /*allow_cache=*/false, nullptr, &failed).second;
 
-    CHECK(failed == std::vector<std::string>{ lib, "Acme" });
+    CHECK(failed == std::vector<std::string>{ lib, "Co Print" });
     CHECK(errors.find("generic_petg.json") != std::string::npos);
     CHECK(bundle.vendors.count(lib) == 1);
-    CHECK(bundle.vendors.count("Acme") == 0);
-    CHECK(bundle.filaments.find_preset("Acme PLA @0.4", false) == nullptr);
-    CHECK(bundle.vendors.count("Zeta") == 1);
-    CHECK(bundle.prints.find_preset("0.20mm Standard @Zeta", false) != nullptr);
+    CHECK(bundle.vendors.count("Co Print") == 0);
+    CHECK(bundle.filaments.find_preset("Co Print PLA @0.4", false) == nullptr);
+    CHECK(bundle.vendors.count("Custom") == 1);
+    CHECK(bundle.prints.find_preset("0.20mm Standard @Custom", false) != nullptr);
 }
 
 TEST_CASE("a vendor whose profile cannot be read is left out, reported, and the others still load", "[VendorCache]")
 {
     InstallDirs dirs;
-    write_vendor_tree(dirs.system, "Acme", "1.0.0");
-    std::ofstream((dirs.system / "Broken.json").string()) << "{not-json";
+    write_vendor_tree(dirs.system, "Co Print", "1.0.0");
+    std::ofstream((dirs.system / "Custom.json").string()) << "{not-json";
     PresetBundle bundle;
-    const std::string errors = bundle.load_vendors({ { "Acme", dirs.system }, { "Broken", dirs.system } },
+    const std::string errors = bundle.load_vendors({ { "Co Print", dirs.system }, { "Custom", dirs.system } },
                                                    ForwardCompatibilitySubstitutionRule::EnableSilent,
                                                    /*allow_cache=*/false).second;
 
-    CHECK(bundle.vendors.count("Acme") == 1);
-    CHECK(bundle.vendors.count("Broken") == 0);
-    CHECK(bundle.prints.find_preset("0.20mm Standard @Acme", false) != nullptr);
-    CHECK(errors.find("Broken.json") != std::string::npos);
+    CHECK(bundle.vendors.count("Co Print") == 1);
+    CHECK(bundle.vendors.count("Custom") == 0);
+    CHECK(bundle.prints.find_preset("0.20mm Standard @Co Print", false) != nullptr);
+    CHECK(errors.find("Custom.json") != std::string::npos);
 }
 
 TEST_CASE("a canceled vendor load starts no vendor", "[VendorCache]")
 {
     InstallDirs dirs;
-    write_vendor_tree(dirs.system, "Acme", "1.0.0");
-    write_vendor_tree(dirs.system, "Zeta", "1.0.0");
+    write_vendor_tree(dirs.system, "Co Print", "1.0.0");
+    write_vendor_tree(dirs.system, "Custom", "1.0.0");
     const std::atomic<bool> cancel { true };
     PresetBundle bundle;
-    bundle.load_vendors({ { "Acme", dirs.system }, { "Zeta", dirs.system } },
+    bundle.load_vendors({ { "Co Print", dirs.system }, { "Custom", dirs.system } },
                         ForwardCompatibilitySubstitutionRule::EnableSilent, /*allow_cache=*/false, &cancel);
 
     CHECK(bundle.vendors.empty());
-    CHECK(bundle.prints.find_preset("0.20mm Standard @Acme", false) == nullptr);
+    CHECK(bundle.prints.find_preset("0.20mm Standard @Co Print", false) == nullptr);
 }
 
 TEST_CASE("a preset two vendors both define is kept from the first listed and reported under the others", "[VendorCache]")
 {
     InstallDirs dirs;
-    for (const std::string vendor : { "Acme", "Mira", "Zeta" })
+    // load_vendors installs only Co Print and Custom, so the first-listed winner is Custom.
+    for (const std::string vendor : { "Co Print", "Custom" })
         write_process_vendor(dirs.system, vendor, {
             { "Shared", process_json("Shared", R"("instantiation":"true",)") },
             { "Own @" + vendor, process_json("Own @" + vendor, R"("instantiation":"true",)") } });
     PresetBundle bundle;
-    const std::string errors = bundle.load_vendors({ { "Mira", dirs.system }, { "Acme", dirs.system }, { "Zeta", dirs.system } },
+    const std::string errors = bundle.load_vendors({ { "Custom", dirs.system }, { "Co Print", dirs.system } },
                                                    ForwardCompatibilitySubstitutionRule::EnableSilent,
                                                    /*allow_cache=*/false).second;
 
     const Preset* shared = bundle.prints.find_preset("Shared", false);
     REQUIRE(shared != nullptr);
     REQUIRE(shared->vendor != nullptr);
-    CHECK(shared->vendor->id == "Mira");
-    CHECK(errors.find("vendor Mira") == std::string::npos);
-    CHECK(errors.find("Found duplicated settings in vendor Acme's json file lists: Shared") != std::string::npos);
-    CHECK(errors.find("Found duplicated settings in vendor Zeta's json file lists: Shared") != std::string::npos);
-    CHECK(bundle.error_count() == 2);
-    for (const std::string vendor : { "Acme", "Mira", "Zeta" }) {
+    CHECK(shared->vendor->id == "Custom");
+    CHECK(errors.find("vendor Custom") == std::string::npos);
+    CHECK(errors.find("Found duplicated settings in vendor Co Print's json file lists: Shared") != std::string::npos);
+    CHECK(bundle.error_count() == 1);
+    for (const std::string vendor : { "Co Print", "Custom" }) {
         const Preset* own = bundle.prints.find_preset("Own @" + vendor, false);
         REQUIRE(own != nullptr);
         CHECK(own->vendor == &bundle.vendors.at(vendor));
@@ -963,17 +963,17 @@ TEST_CASE("filaments merged from several vendors come out generic first, then by
         }
         index << "]}";
     };
-    write_filaments("Zeta", { "Zeta PLA @0.4", "Generic PETG @Zeta" });
-    write_filaments("Acme", { "Acme PLA @0.4", "Generic PLA @Acme" });
+    write_filaments("Custom", { "Custom PLA @0.4", "Generic PETG @Custom" });
+    write_filaments("Co Print", { "Co Print PLA @0.4", "Generic PLA @Co Print" });
     PresetBundle bundle;
-    bundle.load_vendors({ { "Zeta", dirs.system }, { "Acme", dirs.system } },
+    bundle.load_vendors({ { "Custom", dirs.system }, { "Co Print", dirs.system } },
                         ForwardCompatibilitySubstitutionRule::EnableSilent, /*allow_cache=*/false);
 
     std::vector<std::string> names;
     for (const Preset& preset : bundle.filaments.get_presets())
         if (! preset.is_default)
             names.push_back(preset.name);
-    CHECK(names == std::vector<std::string>{ "Generic PETG @Zeta", "Generic PLA @Acme", "Acme PLA @0.4", "Zeta PLA @0.4" });
+    CHECK(names == std::vector<std::string>{ "Generic PETG @Custom", "Generic PLA @Co Print", "Co Print PLA @0.4", "Custom PLA @0.4" });
     for (const std::string& name : names)
         CHECK(bundle.filaments.find_preset(name, false) != nullptr);
 }
@@ -983,22 +983,22 @@ TEST_CASE("a vendor read while the filament library loads resolves against it, f
     InstallDirs dirs;
     const std::string lib(PresetBundle::ORCA_FILAMENT_LIBRARY);
     write_lib_tree(dirs.system, "1.0.0", "20");
-    write_vendor_with_lib_filament(dirs.system, "Acme", "1.0.0");
+    write_vendor_with_lib_filament(dirs.system, "Co Print", "1.0.0");
     auto load = [&] {
         auto bundle = std::make_unique<PresetBundle>();
         bundle->set_generate_vendor_caches(true);
-        bundle->load_vendors({ { "Acme", dirs.system }, { lib, dirs.system } },
+        bundle->load_vendors({ { "Co Print", dirs.system }, { lib, dirs.system } },
                              ForwardCompatibilitySubstitutionRule::EnableSilent, /*allow_cache=*/true);
         return bundle;
     };
 
     const auto from_json = load();
-    REQUIRE(fs::exists(dirs.system / "Acme.opc"));
-    fs::remove_all(dirs.system / "Acme");
+    REQUIRE(fs::exists(dirs.system / "Co Print.opc"));
+    fs::remove_all(dirs.system / "Co Print");
     const auto from_cache = load();
 
     for (const PresetBundle* bundle : { from_json.get(), from_cache.get() }) {
-        const Preset* pla = bundle->filaments.find_preset("Acme PLA @0.4", false);
+        const Preset* pla = bundle->filaments.find_preset("Co Print PLA @0.4", false);
         REQUIRE(pla != nullptr);
         CHECK(pla->filament_id == "GFL99");
         CHECK_THAT(pla->config.option<ConfigOptionFloats>("filament_cost")->values.front(), WithinAbs(20., 1e-9));
@@ -1306,32 +1306,32 @@ TEST_CASE("a cache entry whose parent is missing falls back to the vendor's JSON
     const fs::path user = tmp.path / "data" / PRESET_SYSTEM_DIR;
     fs::create_directories(rsrc);
     fs::create_directories(user);
-    write_vendor_tree(user, "Acme", "1.0.0");
+    write_vendor_tree(user, "Co Print", "1.0.0");
 
     // A cache claiming the installed version, but whose entry inherits a preset
     // no loaded library provides.
-    REQUIRE(save_one_vendor((user / "Acme.opc").string(), one_vendor("Acme", "Cached Acme"), "Acme", "1.0.0",
-                            {filament_entry("Acme PLA @0.4", "GFA00", "No Such Base")}));
+    REQUIRE(save_one_vendor((user / "Co Print.opc").string(), one_vendor("Co Print", "Cached Co Print"), "Co Print", "1.0.0",
+                            {filament_entry("Co Print PLA @0.4", "GFA00", "No Such Base")}));
 
     ScopedDirs dirs(tmp.path / "data", tmp.path / "resources");
 
     // Directly: the load fails and leaves the bundle clean.
     PresetBundle direct;
-    REQUIRE(!direct.load_vendor_cache((user / "Acme.opc").string(), "Acme", Semver("1.0.0")));
+    REQUIRE(!direct.load_vendor_cache((user / "Co Print.opc").string(), "Co Print", Semver("1.0.0")));
     CHECK(direct.vendors.empty());
 
     // Through the vendor load: the JSONs answer instead, as if no cache existed.
     PresetBundle out;
     auto [substitutions, presets_loaded] = out.load_vendor_configs_from_json(
-        user.string(), "Acme", PresetBundle::LoadSystem, ForwardCompatibilitySubstitutionRule::EnableSilent);
+        user.string(), "Co Print", PresetBundle::LoadSystem, ForwardCompatibilitySubstitutionRule::EnableSilent);
     CHECK(presets_loaded == 1);
-    CHECK(out.vendors.at("Acme").name == "Acme");   // the profile's name, not the cache's
+    CHECK(out.vendors.at("Co Print").name == "Co Print");   // the profile's name, not the cache's
 
     // Through load_vendors, which reads the cache before installing it.
     PresetBundle several;
-    several.load_vendors({ { "Acme", user } }, ForwardCompatibilitySubstitutionRule::EnableSilent, /*allow_cache=*/true);
-    CHECK(several.vendors.at("Acme").name == "Acme");
-    CHECK(several.prints.find_preset("0.20mm Standard @Acme", false) != nullptr);
+    several.load_vendors({ { "Co Print", user } }, ForwardCompatibilitySubstitutionRule::EnableSilent, /*allow_cache=*/true);
+    CHECK(several.vendors.at("Co Print").name == "Co Print");
+    CHECK(several.prints.find_preset("0.20mm Standard @Co Print", false) != nullptr);
 }
 
 TEST_CASE("a profile with no usable version is never served from cache", "[VendorCache]")

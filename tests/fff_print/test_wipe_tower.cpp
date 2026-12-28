@@ -295,6 +295,8 @@ TEST_CASE("The wipe tower's toolchange planner flush follows the gcode flavor", 
         DynamicPrintConfig config = wipe_tower_toolchange_config("klipper");
         config.set_deserialize_strict({ { "wipe_tower_type", "type2" },
                                         { "printer_model", "Co Print Quadro" },
+                                        { "single_extruder_multi_material", "0" },
+                                        { "enable_filament_ramming", "0" },
                                         { "change_filament_gcode", toolchange_mark } });
         const std::string tower = sliced_wipe_tower(config);
         CHECK_THAT(tower, Catch::Matchers::ContainsSubstring("; TOOLCHANGE_MARK"));

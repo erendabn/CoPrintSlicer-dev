@@ -1179,8 +1179,12 @@ bool is_coprint_filament_preset(const Preset *preset)
         boost::algorithm::icontains(preset->name, "CoPrint Generic") ||
         boost::algorithm::icontains(preset->name, "Co Print"))
         return true;
-    const std::string vendor = preset->config.opt_string("filament_vendor", 0u);
-    return boost::algorithm::iequals(vendor, "Co Print") || boost::algorithm::iequals(vendor, "CoPrint");
+    if (const auto *opt = preset->config.option<ConfigOptionStrings>("filament_vendor");
+        opt != nullptr && !opt->values.empty()) {
+        const std::string &vendor = opt->values.front();
+        return boost::algorithm::iequals(vendor, "Co Print") || boost::algorithm::iequals(vendor, "CoPrint");
+    }
+    return false;
 }
 
 bool is_foreign_printer_preset(const Preset &preset)
@@ -1521,6 +1525,7 @@ void PresetBundle::enforce_coprint_identity(const std::string &preferred_printer
     // 2) Filaments MUST be Co Print *; never keep Bambu/other vendor filaments.
     //    Slot count and project colours stay as loaded from the 3MF.
     const bool is_quadro = boost::algorithm::icontains(this->printers.get_edited_preset().name, "Quadro");
+    bool filament_remapped = false;
     for (size_t i = 0; i < this->filament_presets.size(); ++i) {
         const Preset *current = this->filaments.find_preset(this->filament_presets[i], false);
         if (is_coprint_filament_preset(current))
@@ -1529,9 +1534,14 @@ void PresetBundle::enforce_coprint_identity(const std::string &preferred_printer
         // Missing slot used to default to PLA, which replaced TPU/custom on
         // filament 1 after 3MF load. Infer the type from the stored name
         // ("... TPU ...") so remap lands on the matching Co Print generic.
-        const std::string filament_type = current
-            ? current->config.opt_string("filament_type", 0u)
-            : this->filament_presets[i];
+        std::string filament_type = this->filament_presets[i];
+        if (current != nullptr) {
+            if (const auto *opt = current->config.option<ConfigOptionStrings>("filament_type");
+                opt != nullptr && !opt->values.empty())
+                filament_type = opt->values.front();
+            else
+                filament_type = current->name;
+        }
         const std::string target_name   = map_filament_type_to_coprint_generic(filament_type, is_quadro);
         Preset *target                  = this->filaments.find_preset(target_name, false);
         if (target == nullptr) {
@@ -1553,12 +1563,16 @@ void PresetBundle::enforce_coprint_identity(const std::string &preferred_printer
                                    << this->filament_presets[i] << "' (" << filament_type << ") -> '" << target->name << "'";
         this->filament_presets[i] = target->name;
         changed                   = true;
+        filament_remapped         = true;
     }
 
-    if (!this->filament_presets.empty()) {
+    // Selecting the first slot reloads the stored preset. Do that only after a
+    // remap, so a published Co Print load keeps the receiver's edited filament.
+    if (filament_remapped && !this->filament_presets.empty()) {
         if (Preset *first = this->filaments.find_preset(this->filament_presets.front(), false)) {
             first->is_visible = true;
-            this->filaments.select_preset_by_name(first->name, true);
+            if (this->filaments.get_selected_preset_name() != first->name)
+                this->filaments.select_preset_by_name(first->name, true);
         }
     }
 
@@ -9443,6 +9457,16 @@ void PresetBundle::normalize_compatible_presets()
     normalize(this->sla_materials, &this->sla_prints);
 }
 
+static std::string preset_filament_type_or(const Preset *preset, const std::string &fallback)
+{
+    if (preset == nullptr)
+        return fallback;
+    if (const auto *opt = preset->config.option<ConfigOptionStrings>("filament_type");
+        opt != nullptr && !opt->values.empty())
+        return opt->values.front();
+    return fallback;
+}
+
 void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_print_if_incompatible, PresetSelectCompatibleType select_other_filament_if_incompatible)
 {
     const Preset					&printer_preset					    = this->printers.get_edited_preset();
@@ -9505,7 +9529,7 @@ void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_pri
     public:
         PreferedFilamentProfileMatch(const Preset *preset, const std::string &prefered_name) :
             PreferedProfileMatch(preset ? preset->alias : std::string(), prefered_name),
-            m_prefered_filament_type(preset ? preset->config.opt_string("filament_type", 0) : std::string()) {}
+            m_prefered_filament_type(preset_filament_type_or(preset, std::string())) {}
 
         int operator()(const Preset &preset) const
         {
@@ -9517,7 +9541,7 @@ void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_pri
                 match_quality += 1;
                 if(preset.is_visible)
                     match_quality += 1;
-                if (! m_prefered_filament_type.empty() && m_prefered_filament_type == preset.config.opt_string("filament_type", 0))
+                if (! m_prefered_filament_type.empty() && m_prefered_filament_type == preset_filament_type_or(&preset, std::string()))
                     match_quality *= 10;
             }
             return match_quality;
@@ -9533,7 +9557,7 @@ void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_pri
     public:
         PreferedFilamentsProfileMatch(const Preset *preset, const std::vector<std::string> &prefered_names) :
             m_prefered_alias(preset ? preset->alias : std::string()),
-            m_prefered_filament_type(preset ? preset->config.opt_string("filament_type", 0) : std::string("PLA")), // BBS: default choose PLA
+            m_prefered_filament_type(preset_filament_type_or(preset, std::string("PLA"))), // BBS: default choose PLA
             m_prefered_names(prefered_names)
             {}
 
@@ -9546,7 +9570,7 @@ void PresetBundle::update_compatible(PresetSelectCompatibleType select_other_pri
                 // Matching an alias, always take this preset with priority.
                 return std::numeric_limits<int>::max();
             int match_quality = (std::find(m_prefered_names.begin(), m_prefered_names.end(), preset.name) != m_prefered_names.end()) + 1;
-            if (! m_prefered_filament_type.empty() && m_prefered_filament_type == preset.config.opt_string("filament_type", 0))
+            if (! m_prefered_filament_type.empty() && m_prefered_filament_type == preset_filament_type_or(&preset, std::string()))
                 match_quality *= 10;
             return match_quality;
         }

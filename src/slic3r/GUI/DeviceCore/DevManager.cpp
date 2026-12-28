@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 #include <set>
+#include <wx/app.h>
 #include <wx/object.h>
 #include <wx/timer.h>
 #include "CloudProvider.hpp"
@@ -145,9 +146,16 @@ namespace Slic3r
 
         constexpr const char* kLastSelectedMachineKey = "coprint_last_selected_machine";
 
+        AppConfig* gui_app_config_or_null()
+        {
+            if (wxTheApp == nullptr)
+                return nullptr;
+            return GUI::wxGetApp().app_config;
+        }
+
         void persist_last_selected_machine(const std::string& dev_id)
         {
-            AppConfig* config = GUI::wxGetApp().app_config;
+            AppConfig* config = gui_app_config_or_null();
             if (config == nullptr)
                 return;
             const std::string current = config->get(kLastSelectedMachineKey);
@@ -207,7 +215,9 @@ namespace Slic3r
 
     AppConfig* DeviceManager::get_app_config() const
     {
-        return m_app_config ? m_app_config : GUI::wxGetApp().app_config;
+        if (m_app_config)
+            return m_app_config;
+        return gui_app_config_or_null();
     }
 
     void DeviceManager::load_local_machines_from_config()
@@ -705,7 +715,7 @@ namespace Slic3r
         if (machine_to_add.dev_id.empty())
             machine_to_add.dev_id = machine_to_add.dev_ip;
 
-        if (AppConfig* config = GUI::wxGetApp().app_config) {
+        if (AppConfig* config = get_app_config()) {
             const std::string host = normalize_lan_host(!machine_to_add.dev_ip.empty() ? machine_to_add.dev_ip : machine_to_add.dev_id);
             if (!host.empty() && is_forgotten_lan_machine(config, machine_to_add.dev_id, machine_to_add.dev_ip)) {
                 if (!allow_forgotten) {
@@ -781,7 +791,7 @@ namespace Slic3r
 
     void DeviceManager::update_local_machine(const MachineObject& m)
     {
-        update_local_machine(m, GUI::wxGetApp().app_config);
+        update_local_machine(m, gui_app_config_or_null());
     }
 
     int DeviceManager::query_bind_status(std::string& msg, const std::string& provider)
