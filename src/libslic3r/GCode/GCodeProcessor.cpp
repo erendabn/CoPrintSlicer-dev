@@ -3142,6 +3142,15 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
     return valid;
 }
 
+// filament_map is 1-based in config and 0-based in m_filament_maps. A short map
+// is padded with the master extruder so a later T command cannot index past it.
+static void pad_filament_maps_to_count(std::vector<int>& maps, size_t filament_count, int master_extruder_id)
+{
+    const int fallback = master_extruder_id > 0 ? master_extruder_id - 1 : 0;
+    if (maps.size() < filament_count)
+        maps.resize(filament_count, fallback);
+}
+
 void GCodeProcessor::apply_config(const PrintConfig& config)
 {
     m_parser.apply_config(config);
@@ -3294,6 +3303,8 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
         m_filament_maps = filament_maps->values;
         std::transform(m_filament_maps.begin(), m_filament_maps.end(), m_filament_maps.begin(), [](int value) {return value - 1; });
     }
+    if (filament_maps != nullptr)
+        pad_filament_maps_to_count(m_filament_maps, filament_count, config.master_extruder_id.value);
 
     const ConfigOptionBool* spiral_vase = config.option<ConfigOptionBool>("spiral_mode");
     if (spiral_vase != nullptr) {
@@ -3517,6 +3528,13 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     if (filament_maps != nullptr) {
         m_filament_maps = filament_maps->values;
         std::transform(m_filament_maps.begin(), m_filament_maps.end(), m_filament_maps.begin(), [](int value) {return value - 1; });
+    }
+    {
+        int master_extruder_id = 1;
+        if (const ConfigOptionInt* master = config.option<ConfigOptionInt>("master_extruder_id"))
+            master_extruder_id = master->value;
+        if (filament_maps != nullptr)
+            pad_filament_maps_to_count(m_filament_maps, m_result.filaments_count, master_extruder_id);
     }
 
     //BBS
@@ -7379,8 +7397,14 @@ void GCodeProcessor::process_filament_change(int id, int nozzle_id)
     if (prev_filament_id == id && nozzle_id == -1)
         return;
 
-    if (prev_extruder_id != -1)
+    if (prev_extruder_id != -1) {
+        if (static_cast<size_t>(prev_extruder_id) >= m_last_filament_id.size()) {
+            BOOST_LOG_TRIVIAL(error) << "GCodeProcessor: skip filament change, previous extruder " << prev_extruder_id
+                                     << " is outside last-filament map size " << m_last_filament_id.size();
+            return;
+        }
         m_last_filament_id[prev_extruder_id] = static_cast<unsigned char>(prev_filament_id);
+    }
 
     // Resolve the destination nozzle: by explicit H<nozzle> id first, else the filament's first nozzle.
     std::optional<MultiNozzleUtils::NozzleInfo> target_nozzle_info = resolve_target_nozzle(*m_result.nozzle_group_result, id, nozzle_id);
@@ -7394,6 +7418,18 @@ void GCodeProcessor::process_filament_change(int id, int nozzle_id)
     const int new_filament_id          = id;
     const int old_filament_in_nozzle   = m_nozzle_status_recorder.get_filament_in_nozzle(new_nozzle_id_in_extruder);
     const int old_filament_in_extruder = m_nozzle_status_recorder.get_filament_in_nozzle(old_nozzle_id_in_extruder);
+
+    if (new_filament_id < 0 || static_cast<size_t>(new_filament_id) >= m_extruder_colors.size()) {
+        BOOST_LOG_TRIVIAL(error) << "GCodeProcessor: skip filament change, filament " << new_filament_id
+                                 << " is outside color map size " << m_extruder_colors.size();
+        return;
+    }
+    if (new_extruder_id != -1
+        && (new_extruder_id < 0 || static_cast<size_t>(new_extruder_id) >= m_filament_id.size())) {
+        BOOST_LOG_TRIVIAL(error) << "GCodeProcessor: skip filament change, extruder " << new_extruder_id
+                                 << " is outside filament-id map size " << m_filament_id.size();
+        return;
+    }
 
     const bool extruder_change          = new_extruder_id != old_extruder_id;
     const bool nozzle_in_extruder_change = new_nozzle_id_in_extruder != old_nozzle_id_in_extruder;
@@ -7468,10 +7504,23 @@ void GCodeProcessor::process_filament_change(int id, int nozzle_id)
 void GCodeProcessor::process_filament_change(int id)
 {
     assert(id < m_result.filaments_count);
+    if (id < 0 || static_cast<size_t>(id) >= m_filament_maps.size()) {
+        BOOST_LOG_TRIVIAL(error) << "GCodeProcessor: skip filament change, id " << id
+                                 << " is outside filament map size " << m_filament_maps.size();
+        return;
+    }
     int prev_extruder_id = get_extruder_id(false);
     int prev_filament_id = get_filament_id(false);
     int next_extruder_id = m_filament_maps[id];
     int next_filament_id = id;
+    if (next_extruder_id < 0
+        || static_cast<size_t>(next_extruder_id) >= m_filament_id.size()
+        || static_cast<size_t>(next_extruder_id) >= m_last_filament_id.size()
+        || static_cast<size_t>(next_filament_id) >= m_extruder_colors.size()) {
+        BOOST_LOG_TRIVIAL(error) << "GCodeProcessor: skip filament change, extruder " << next_extruder_id
+                                 << " or filament " << next_filament_id << " is out of range";
+        return;
+    }
     float extra_time = 0;
     unsigned int filament_changes_delta = 0;
     unsigned int extruder_changes_delta = 0;
@@ -7482,8 +7531,14 @@ void GCodeProcessor::process_filament_change(int id)
     if (prev_filament_id == next_filament_id)
         return;
 
-    if (prev_extruder_id != -1)
+    if (prev_extruder_id != -1) {
+        if (static_cast<size_t>(prev_extruder_id) >= m_last_filament_id.size()) {
+            BOOST_LOG_TRIVIAL(error) << "GCodeProcessor: skip filament change, previous extruder " << prev_extruder_id
+                                     << " is outside last-filament map size " << m_last_filament_id.size();
+            return;
+        }
         m_last_filament_id[prev_extruder_id] = prev_filament_id;
+    }
 
     if (prev_extruder_id == next_extruder_id) {
         // don't need extruder change

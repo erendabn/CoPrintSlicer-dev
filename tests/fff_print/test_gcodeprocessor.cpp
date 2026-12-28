@@ -18,6 +18,7 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/Utils.hpp"
 
 #include "test_helpers.hpp"
@@ -915,4 +916,64 @@ TEST_CASE("A cube on the 64th nozzle of a 64-nozzle printer slices, and fails th
     CHECK(result.gcode_check_result.print_area_error_infos.count(nozzles - 1) == size_t(expected));
     REQUIRE(result.limit_filament_maps.size() == 1);
     CHECK(result.limit_filament_maps[0] == uint64_t(expected) << (nozzles - 1));
+}
+
+TEST_CASE("A short filament map still records each tool change on its own filament", "[GCodeProcessor]")
+{
+    FullPrintConfig config;
+    config.filament_diameter.values = {1.75, 1.75, 1.75, 1.75};
+    config.nozzle_diameter.values = {0.4, 0.4, 0.4, 0.4};
+    config.filament_map.values = {1};
+
+    GCodeProcessor processor;
+    processor.reset();
+    processor.initialize("short_filament_map.gcode");
+    processor.initialize_result_moves();
+    processor.apply_config(config);
+    REQUIRE_NOTHROW(processor.process_buffer(
+        "G90\nM83\nT0\nG1 X10 Y10 E1 F3000\nT1\nG1 X20 Y10 E1 F3000\nT3\n"
+        "G1 X30 Y10 E1 F3000\nT7\n"));
+    processor.finalize(false);
+
+    const GCodeProcessorResult& result = processor.get_result();
+    const double expected = M_PI * 0.875 * 0.875;
+    for (size_t filament : {size_t(0), size_t(1), size_t(3)}) {
+        const auto found = result.print_statistics.model_volumes_per_extruder.find(filament);
+        REQUIRE(found != result.print_statistics.model_volumes_per_extruder.end());
+        CHECK_THAT(found->second, Catch::Matchers::WithinRel(expected, 0.02));
+    }
+    CHECK(result.print_statistics.model_volumes_per_extruder.find(size_t(2)) ==
+          result.print_statistics.model_volumes_per_extruder.end());
+    CHECK(result.print_statistics.model_volumes_per_extruder.find(size_t(7)) ==
+          result.print_statistics.model_volumes_per_extruder.end());
+}
+
+TEST_CASE("Imported G-code without a config block keeps the import filament map default", "[GCodeProcessor]")
+{
+    ScopedTemporaryFile temp(".gcode");
+    {
+        std::ofstream out(temp.string());
+        REQUIRE(out.is_open());
+        out << "G90\nM83\nT0\nG1 X10 Y10 E1 F3000\nT1\nG1 X20 Y10 E1 F3000\n";
+        REQUIRE(out.good());
+    }
+
+    GCodeProcessor processor;
+    processor.init_filament_maps_and_nozzle_type_when_import_only_gcode();
+    // A file with no producer/config block leaves filaments_count at 0, so T0/T1
+    // would be rejected before the import map default is used.
+    processor.result().filaments_count = 2;
+    REQUIRE_NOTHROW(processor.process_file(temp.string()));
+
+    const GCodeProcessorResult& result = processor.get_result();
+    CHECK(result.nozzle_type.size() == size_t(EnforcerBlockerType::ExtruderMax));
+    CHECK(result.print_statistics.total_extruder_changes == 0);
+    CHECK(result.print_statistics.total_filament_changes == 1);
+
+    const double expected = M_PI * 0.875 * 0.875;
+    for (size_t filament : {size_t(0), size_t(1)}) {
+        const auto found = result.print_statistics.model_volumes_per_extruder.find(filament);
+        REQUIRE(found != result.print_statistics.model_volumes_per_extruder.end());
+        CHECK_THAT(found->second, Catch::Matchers::WithinRel(expected, 0.02));
+    }
 }

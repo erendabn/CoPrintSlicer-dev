@@ -27,13 +27,10 @@
 #include "libslic3r/TriangleSelector.hpp"
 
 #include <boost/filesystem.hpp>
-#include <boost/nowide/fstream.hpp>
 
 #include <miniz.h>
 
 #include <algorithm>
-#include <array>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -566,24 +563,9 @@ TEST_CASE("Farm Mode keeps printer pressure advance when the slice sets none", "
 TEST_CASE("Farm Mode preview stats come from the Farm G-code", "[QuadroFarm]")
 {
     const std::string dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
-    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm_flat";
-    std::map<std::string, std::string> files;
-    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
-    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
-    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
-    REQUIRE(profile.ok);
-
-    std::string gcode, error;
-    REQUIRE(quadro_farm_generate_gcode(dir + "/cube_input.gcode", profile, 4, gcode, error, nullptr));
-    REQUIRE(error.empty());
+    const std::string path = dir + "/flat_count4_f3.gcode";
+    const std::string gcode = read_all(path);
     REQUIRE(gcode.find("===== COPY MODE") != std::string::npos);
-
-    const boost::filesystem::path farm_path = boost::filesystem::temp_directory_path() / "quadro_farm_preview_stats.gcode";
-    {
-        std::ofstream out(farm_path.string(), std::ios::binary | std::ios::trunc);
-        out << gcode;
-    }
-    const std::string path = farm_path.string();
 
     double written_e = 0;
     bool relative_e = true;
@@ -610,6 +592,13 @@ TEST_CASE("Farm Mode preview stats come from the Farm G-code", "[QuadroFarm]")
     }
     REQUIRE(written_e > 0);
 
+    std::map<std::string, std::string> files;
+    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm_flat";
+    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
+
     FullPrintConfig config;
     config.filament_diameter.values = {1.75, 1.75, 1.75, 1.75};
     config.nozzle_diameter.values = {0.4, 0.4, 0.4, 0.4};
@@ -631,340 +620,6 @@ TEST_CASE("Farm Mode preview stats come from the Farm G-code", "[QuadroFarm]")
     // larger than the single stream written in the file.
     REQUIRE(total_mm > written_e);
     REQUIRE(result.print_statistics.modes[0].time > 0.f);
-    boost::filesystem::remove(farm_path);
-}
-
-// TEMPORARY - remove after Windows SIGSEGV is located
-static void diag_mark(const char* text)
-{
-    std::fprintf(stderr, "%s\n", text);
-    std::fflush(stderr);
-}
-
-static void diag_step(const char* name, const char* when)
-{
-    std::fprintf(stderr, "DIAG step %s %s\n", name, when);
-    std::fflush(stderr);
-}
-
-static bool diag_farm_word_value(const std::string& line, char key, double& value)
-{
-    for (size_t i = 0; i < line.size(); ++i) {
-        if (line[i] != key && line[i] != char(key + 32))
-            continue;
-        if (i > 0 && line[i - 1] != ' ' && line[i - 1] != '\t')
-            continue;
-        value = std::atof(line.c_str() + i + 1);
-        return true;
-    }
-    return false;
-}
-
-static int diag_farm_extruder_tool(const std::string& line)
-{
-    const size_t at = line.find("EXTRUDER=");
-    if (at == std::string::npos)
-        return -1;
-    const std::string name = line.substr(at + 9);
-    if (name == "extruder" || name.rfind("extruder ", 0) == 0)
-        return 0;
-    if (name.rfind("extruder", 0) != 0 || name.size() < 9)
-        return -1;
-    const int tool = std::atoi(name.c_str() + 8);
-    return (tool >= 0 && tool <= 3) ? tool : -1;
-}
-
-static std::vector<int> diag_farm_part_tools(const std::string& line)
-{
-    std::vector<int> tools;
-    const size_t at = line.find("tools=");
-    if (at == std::string::npos)
-        return tools;
-    size_t i = at + 6;
-    while (i < line.size() && (std::isdigit(static_cast<unsigned char>(line[i])) || line[i] == ',')) {
-        if (std::isdigit(static_cast<unsigned char>(line[i]))) {
-            const int tool = line[i] - '0';
-            if (tool >= 0 && tool <= 3)
-                tools.push_back(tool);
-        }
-        ++i;
-    }
-    return tools;
-}
-
-static double diag_farm_named_number(const std::string& line, const std::string& key, double fallback)
-{
-    const size_t at = line.find(key);
-    if (at == std::string::npos)
-        return fallback;
-    return std::atof(line.c_str() + at + key.size());
-}
-
-static void diag_process_buffer_lines(GCodeProcessor& processor, const std::string& buffer)
-{
-    std::istringstream lines(buffer);
-    std::string line;
-    size_t index = 0;
-    while (std::getline(lines, line)) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        std::fprintf(stderr, "DIAG line %zu: %.80s\n", index, line.c_str());
-        std::fflush(stderr);
-        processor.process_buffer(line + "\n");
-        ++index;
-    }
-}
-
-// TEMPORARY - remove after Windows SIGSEGV is located
-TEST_CASE("DIAG Farm preview steps (temporary)", "[QuadroFarm]")
-{
-    diag_mark("DIAG step profile begin");
-    const std::string dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
-    const std::string path = dir + "/flat_count4_f3.gcode";
-    const std::string profile_dir = std::string(TEST_DATA_DIR) + "/quadro_farm_flat";
-    std::map<std::string, std::string> files;
-    files["printer.cfg"] = read_all(profile_dir + "/printer.cfg");
-    files["bed_pin_offsets.json"] = read_all(profile_dir + "/bed_pin_offsets.json");
-    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
-    REQUIRE(profile.ok);
-    diag_mark("DIAG step profile end");
-
-    diag_mark("DIAG step FullPrintConfig begin");
-    FullPrintConfig config;
-    config.filament_diameter.values = {1.75, 1.75, 1.75, 1.75};
-    config.nozzle_diameter.values = {0.4, 0.4, 0.4, 0.4};
-    diag_mark("DIAG step FullPrintConfig end");
-
-    diag_mark("DIAG step GCodeProcessorResult begin");
-    GCodeProcessorResult result;
-    result.filament_diameters = {1.75f, 1.75f, 1.75f, 1.75f};
-    result.filament_densities = {1.24f, 1.24f, 1.24f, 1.24f};
-    diag_mark("DIAG step GCodeProcessorResult end");
-
-    diag_step("open_file", "begin");
-    boost::nowide::ifstream in(path);
-    REQUIRE(static_cast<bool>(in));
-    diag_step("open_file", "end");
-
-    diag_step("init_heads", "begin");
-    std::array<double, 4> filament_mm{};
-    std::array<double, 4> head_x{};
-    std::array<char, 4> head_known{};
-    for (int t = 0; t < 4; ++t) {
-        head_x[t] = profile.carriages[t].position_endstop;
-        head_known[t] = 1;
-    }
-    bool relative_e = false;
-    int tool = 0;
-    std::vector<int> active_tools{0};
-    double e_position = 0;
-    double parallel_time = 0;
-    int tool_changes = 0;
-    int last_tool = -1;
-    std::string timed;
-    timed += "G90\nM83\nT0\n";
-    diag_step("init_heads", "end");
-
-    diag_step("read_loop", "begin");
-    std::string line;
-    int line_no = 0;
-    while (std::getline(in, line)) {
-        ++line_no;
-        if (line_no % 2000 == 0) {
-            std::fprintf(stderr, "DIAG read line %d\n", line_no);
-            std::fflush(stderr);
-        }
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        if (line.rfind("M83", 0) == 0) {
-            relative_e = true;
-            timed += "M83\n";
-            continue;
-        }
-        if (line.rfind("M82", 0) == 0) {
-            relative_e = false;
-            timed += "M82\n";
-            continue;
-        }
-        if (line.rfind("G90", 0) == 0 || line.rfind("G91", 0) == 0 || line.rfind("M400", 0) == 0 ||
-            line.rfind("SET_VELOCITY_LIMIT", 0) == 0) {
-            timed += line;
-            timed += '\n';
-            continue;
-        }
-        if (line.rfind("ACTIVATE_EXTRUDER", 0) == 0) {
-            const int next = diag_farm_extruder_tool(line);
-            if (next >= 0) {
-                if (last_tool >= 0 && next != last_tool)
-                    ++tool_changes;
-                last_tool = next;
-                tool = next;
-                active_tools = {next};
-                timed += "T" + std::to_string(next) + "\n";
-            }
-            continue;
-        }
-        if (line.rfind("; FARM_PART ", 0) == 0) {
-            std::vector<int> tools = diag_farm_part_tools(line);
-            if (!tools.empty()) {
-                active_tools = tools;
-                tool = tools.front();
-                timed += "T" + std::to_string(tool) + "\n";
-            }
-            continue;
-        }
-        if (line.rfind("QUADRO_PARALLEL_MOVE", 0) == 0) {
-            const double speed = diag_farm_named_number(line, "SPEED=", 0);
-            double dist = 0;
-            for (int t = 0; t < 4; ++t) {
-                const std::string key = "T" + std::to_string(t) + "=";
-                const double target = diag_farm_named_number(line, key, head_x[t]);
-                if (head_known[t])
-                    dist = std::max(dist, std::abs(target - head_x[t]));
-                head_x[t] = target;
-                head_known[t] = 1;
-            }
-            if (speed > 0 && dist > 0)
-                parallel_time += dist / speed;
-            continue;
-        }
-        if (line.empty() || line[0] == ';')
-            continue;
-        if (line.rfind("G0", 0) != 0 && line.rfind("G1", 0) != 0)
-            continue;
-
-        timed += line;
-        timed += '\n';
-
-        double x = 0;
-        if (diag_farm_word_value(line, 'X', x)) {
-            if (active_tools.size() > 1) {
-                const double dx = x - head_x[tool];
-                for (int head : active_tools)
-                    head_x[head] += dx;
-            } else {
-                head_x[tool] = x;
-            }
-            head_known[tool] = 1;
-        }
-
-        double e = 0;
-        if (!diag_farm_word_value(line, 'E', e))
-            continue;
-        const double delta = relative_e ? e : e - e_position;
-        e_position = relative_e ? e_position + e : e;
-        const bool moves_xy = line.find('X') != std::string::npos || line.find('Y') != std::string::npos ||
-                              line.find('x') != std::string::npos || line.find('y') != std::string::npos;
-        if (delta <= 0 || !moves_xy)
-            continue;
-        if (active_tools.size() > 1) {
-            for (int head : active_tools)
-                filament_mm[head] += delta;
-        } else {
-            filament_mm[tool] += delta;
-        }
-    }
-    diag_step("read_loop", "end");
-
-    diag_step("processor_construct", "begin");
-    GCodeProcessor processor;
-    diag_step("processor_construct", "end");
-
-    diag_step("processor_reset", "begin");
-    processor.reset();
-    diag_step("processor_reset", "end");
-
-    diag_step("processor_initialize", "begin");
-    processor.initialize(path);
-    diag_step("processor_initialize", "end");
-
-    diag_step("processor_initialize_result_moves", "begin");
-    processor.initialize_result_moves();
-    diag_step("processor_initialize_result_moves", "end");
-
-    diag_step("processor_apply_config", "begin");
-    processor.apply_config(config);
-    diag_step("processor_apply_config", "end");
-
-    diag_step("processor_process_buffer", "begin");
-    diag_process_buffer_lines(processor, timed);
-    diag_step("processor_process_buffer", "end");
-
-    diag_step("processor_finalize", "begin");
-    processor.finalize(false);
-    diag_step("processor_finalize", "end");
-
-    diag_step("get_result", "begin");
-    const GCodeProcessorResult& timed_result = processor.get_result();
-    diag_step("get_result", "end");
-
-    diag_step("copy_modes", "begin");
-    result.print_statistics.modes = timed_result.print_statistics.modes;
-    diag_step("copy_modes", "end");
-
-    diag_step("add_parallel_time", "begin");
-    for (PrintEstimatedStatistics::Mode& mode : result.print_statistics.modes) {
-        if (mode.time > 0.0)
-            mode.time += float(parallel_time);
-    }
-    diag_step("add_parallel_time", "end");
-
-    diag_step("copy_tool_changes", "begin");
-    result.print_statistics.total_extruder_changes = tool_changes;
-    result.print_statistics.total_filament_changes = tool_changes;
-    diag_step("copy_tool_changes", "end");
-
-    diag_step("pad", "begin");
-    auto pad = [](std::vector<float>& values, float fallback) {
-        if (values.empty())
-            values.push_back(fallback);
-        while (values.size() < 4)
-            values.push_back(values.front());
-    };
-    pad(result.filament_diameters, 1.75f);
-    pad(result.filament_densities, 1.24f);
-    pad(result.filament_costs, 0.f);
-    if (result.filaments_count < 4)
-        result.filaments_count = 4;
-    diag_step("pad", "end");
-
-    diag_step("volume_maps", "begin");
-    result.print_statistics.model_volumes_per_extruder.clear();
-    result.print_statistics.total_volumes_per_extruder.clear();
-    result.print_statistics.support_volumes_per_extruder.clear();
-    result.print_statistics.wipe_tower_volumes_per_extruder.clear();
-    result.print_statistics.flush_per_filament.clear();
-    for (int t = 0; t < 4; ++t) {
-        const double radius = 0.5 * result.filament_diameters[t];
-        const double volume = filament_mm[t] * M_PI * radius * radius;
-        result.print_statistics.model_volumes_per_extruder[size_t(t)] = volume;
-        result.print_statistics.total_volumes_per_extruder[size_t(t)] = volume;
-    }
-    REQUIRE(result.print_statistics.modes[0].time > 0.f);
-    diag_step("volume_maps", "end");
-
-    diag_mark("DIAG step GCodeProcessorResult_real begin");
-    GCodeProcessorResult real_result;
-    real_result.filament_diameters = {1.75f, 1.75f, 1.75f, 1.75f};
-    real_result.filament_densities = {1.24f, 1.24f, 1.24f, 1.24f};
-    diag_mark("DIAG step GCodeProcessorResult_real end");
-
-    diag_step("apply_gcode_estimate", "begin");
-    REQUIRE(quadro_farm_apply_gcode_estimate(path, config, profile, real_result));
-    diag_step("apply_gcode_estimate", "end");
-
-    diag_step("small_buffer", "begin");
-    GCodeProcessor small_processor;
-    small_processor.reset();
-    small_processor.initialize(path);
-    small_processor.initialize_result_moves();
-    small_processor.apply_config(config);
-    const std::string small_buffer =
-        "G90\nM83\nT0\nSET_VELOCITY_LIMIT ACCEL=5000 ACCEL_TO_DECEL=2500\n"
-        "G1 X10 Y10 F6000\nG1 X20 Y10 E1 F3000\n";
-    diag_process_buffer_lines(small_processor, small_buffer);
-    small_processor.finalize(false);
-    diag_step("small_buffer", "end");
 }
 
 TEST_CASE("Farm Mode rejects a slice that labels two objects", "[QuadroFarm]")
