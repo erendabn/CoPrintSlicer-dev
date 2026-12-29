@@ -526,7 +526,7 @@ double cfg_first(const std::map<std::string, std::string>& cfg, const std::strin
     return std::strtod(it->second.c_str(), nullptr);
 }
 
-bool load_slice(const std::string& path, SliceModel& model, Diags& diags)
+bool load_slice(const std::string& path, SliceModel& model, Diags& diags, const std::string& title = "Farm Mode")
 {
     boost::nowide::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -659,17 +659,17 @@ bool load_slice(const std::string& path, SliceModel& model, Diags& diags)
         {"M221", "flow factor inside the print would change E of every copy; not replicated"},
         {"SET_FAN_SPEED", "direct fan control would address one named fan, not the printing heads; use M106"},
         {"M900", "linear advance (Marlin) is not Klipper pressure advance"},
-        {"SET_GCODE_OFFSET", "G-code offsets are owned by Farm Mode (tool offsets are applied in coordinates)"},
+        {"SET_GCODE_OFFSET", "G-code offsets are owned by " + title + " (tool offsets are applied in coordinates)"},
         {"BED_MESH_CALIBRATE", "probing during the print is not allowed"},
         {"BED_MESH_PROFILE", "runtime mesh would be stacked on the embedded compensation"},
         {"G28", "homing inside the print would move all carriages"},
         {"G29", "probing during the print is not allowed"},
         {"G4", "dwell not supported in phase 1 (timing differs between heads)"},
         {"M400", "wait-for-moves inside model blocks is not supported in phase 1"},
-        {"SET_DUAL_CARRIAGE", "carriage modes are owned by Farm Mode"},
-        {"ACTIVATE_EXTRUDER", "extruder selection is owned by Farm Mode"},
-        {"SYNC_EXTRUDER_MOTION", "extruder synchronisation is owned by Farm Mode"},
-        {"QUADRO_PARALLEL_MOVE", "carriage parking is owned by Farm Mode"},
+        {"SET_DUAL_CARRIAGE", "carriage modes are owned by " + title},
+        {"ACTIVATE_EXTRUDER", "extruder selection is owned by " + title},
+        {"SYNC_EXTRUDER_MOTION", "extruder synchronisation is owned by " + title},
+        {"QUADRO_PARALLEL_MOVE", "carriage parking is owned by " + title},
         {"TIMELAPSE_RENDER", "timelapse is not supported"},
     };
 
@@ -1041,7 +1041,7 @@ bool load_slice(const std::string& path, SliceModel& model, Diags& diags)
             else if (head.rfind("SET_PRESSURE_ADVANCE", 0) == 0)
                 lim = "pressure advance must only set ADVANCE once for the single print extruder";
             else
-                lim = "macro or command with unknown semantics; Farm Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
+                lim = "macro or command with unknown semantics; " + title + " cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
             err("SLICE_UNSUPPORTED_GCODE", "unsupported command " + head + ": " + lim);
         }
     }
@@ -1444,7 +1444,16 @@ bool layout_slots(const SliceModel& model, const QuadroMachineProfile& prof, int
     return apply_mirror_layout(model, prof, plan, diags);
 }
 
-double sample_head_delta(const FarmPlan& plan, const double bbox[4])
+// Bed height under the XY that cmd_xy prints for head t.
+double sample_cmd_z(const FarmPlan& plan, int t, const ESlot& slot, double x, double y)
+{
+    const auto cmd = plan.cmd_xy(t, slot, x - slot.dx, y - slot.dy, false);
+    const auto& o = plan.offsets[t];
+    return plan.mesh->z(cmd.first, cmd.second - o[1]) + o[2];
+}
+
+// Farm samples S(). Copy and Mirror pass printed_xy to sample the cmd_xy position.
+double sample_head_delta(const FarmPlan& plan, const double bbox[4], bool printed_xy = false)
 {
     double worst = 0;
     const double step = 2.0;
@@ -1459,7 +1468,7 @@ double sample_head_delta(const FarmPlan& plan, const double bbox[4])
                 const double y = y0 + (y1 - y0) * iy / ny;
                 double lo = 1e300, hi = -1e300;
                 for (int t : plan.o.heads) {
-                    const double v = plan.S(t, x, y);
+                    const double v = printed_xy ? sample_cmd_z(plan, t, slot, x, y) : plan.S(t, x, y);
                     lo = std::min(lo, v);
                     hi = std::max(hi, v);
                 }
@@ -2361,7 +2370,8 @@ struct FarmGenerator
 
 } // namespace
 
-int quadro_farm_foundation_layers(double head_delta, double layer_height, double nozzle, int layer_count, std::string& error)
+static int foundation_layers_for(double head_delta, double layer_height, double nozzle, int layer_count, std::string& error,
+                                 const std::string& mode)
 {
     error.clear();
     const double hmin = 0.2 * nozzle;
@@ -2370,7 +2380,7 @@ int quadro_farm_foundation_layers(double head_delta, double layer_height, double
     // 0.75 * 0.4 is not exact in binary, so a layer equal to hmax can leave a
     // pay a few ulps above zero. Treat that as no remaining margin.
     if (pay <= 1e-9) {
-        error = "This layer height is not suitable for Farm Mode.";
+        error = "This layer height is not suitable for " + mode + ".";
         return 0;
     }
     const double steps = (head_delta / 2.0) / pay;
@@ -2394,6 +2404,11 @@ int quadro_farm_foundation_layers(double head_delta, double layer_height, double
         return foundation;
     }
     return foundation;
+}
+
+int quadro_farm_foundation_layers(double head_delta, double layer_height, double nozzle, int layer_count, std::string& error)
+{
+    return foundation_layers_for(head_delta, layer_height, nozzle, layer_count, error, "Farm Mode");
 }
 
 namespace {
@@ -2437,32 +2452,49 @@ void publish_plan(QuadroFarmPlan& out, const FarmPlan& plan, const SliceModel& m
     }
 }
 
+// Chooses the foundation count for Farm, Copy and Mirror.
+// opt selects the Copy/Mirror layout and samples the printed cmd_xy positions.
+// forced > 0 keeps that count. Otherwise F comes from the sampled head difference
+// and rises while only the foundation thickness check fails.
+// preview_layers >= 0 is the preview path: it has no sliced layers, so it returns
+// the layout and skips the thickness check.
 bool plan_count(const SliceModel& model, const QuadroMachineProfile& profile, int count, double layer_height, double nozzle,
-                FarmPlan& plan, Diags& diags, double& head_delta, int& foundation)
+                FarmPlan& plan, Diags& diags, double& head_delta, int& foundation, const PlanOpt* opt = nullptr, int forced = 0,
+                int preview_layers = -1)
 {
     FarmPlan layout;
     Diags layout_diags;
-    if (!layout_slots(model, profile, count, layout, layout_diags)) {
+    if (!layout_slots(model, profile, count, layout, layout_diags, opt)) {
         diags = layout_diags;
         return false;
     }
-    head_delta = sample_head_delta(layout, model.bbox_extrude);
-    std::string foundation_error;
-    foundation = quadro_farm_foundation_layers(head_delta, layer_height, nozzle, model.layer_count(), foundation_error);
-    if (!foundation_error.empty()) {
-        const char* code = foundation_error.find("layer height") != std::string::npos ? "PLAN_LAYER_HEIGHT"
-            : (foundation_error.find("foundation needs") != std::string::npos ? "PLAN_FOUNDATION" : "PLAN_FOUNDATION_RANGE");
-        diags.error(code, foundation_error);
-        return false;
+    const bool preview = preview_layers >= 0;
+    const int layer_count = preview ? preview_layers : model.layer_count();
+    if (preview)
+        plan = layout;
+    head_delta = sample_head_delta(layout, model.bbox_extrude, opt != nullptr);
+    if (forced > 0) {
+        foundation = forced;
+    } else {
+        std::string foundation_error;
+        foundation = foundation_layers_for(head_delta, layer_height, nozzle, layer_count, foundation_error, layout.o.title);
+        if (!foundation_error.empty()) {
+            const char* code = foundation_error.find("layer height") != std::string::npos ? "PLAN_LAYER_HEIGHT"
+                : (foundation_error.find("foundation needs") != std::string::npos ? "PLAN_FOUNDATION" : "PLAN_FOUNDATION_RANGE");
+            diags.error(code, foundation_error);
+            return false;
+        }
     }
+    if (preview)
+        return true;
     for (;;) {
         Diags trial;
         FarmPlan candidate;
-        if (make_plan(model, profile, count, foundation, candidate, trial)) {
+        if (make_plan(model, profile, count, foundation, candidate, trial, opt)) {
             plan = candidate;
             return true;
         }
-        if (!trial.only_errors("PLAN_FOUNDATION_THICKNESS") || foundation >= k_quadro_farm_foundation_max) {
+        if (forced > 0 || !trial.only_errors("PLAN_FOUNDATION_THICKNESS") || foundation >= k_quadro_farm_foundation_max) {
             diags = trial;
             return false;
         }
@@ -2635,7 +2667,7 @@ bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMac
 {
     Diags diags;
     SliceModel model;
-    if (!load_slice(slice_path, model, diags)) {
+    if (!load_slice(slice_path, model, diags, call.title)) {
         error = diags.all_errors().empty() ? "The sliced G-code could not be read." : diags.all_errors();
         if (call.mirror && (error.find("arc") != std::string::npos || error.find("G2") != std::string::npos || error.find("G3") != std::string::npos))
             error = "Mirror Mode does not support arc moves (G2/G3).";
@@ -2656,8 +2688,12 @@ bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMac
     o.omit_pa_when_unset = call.omit_pa_when_unset;
     o.mirror = call.mirror;
     o.title = call.title;
+    const double layer_height = model.config.at("layer_height");
+    const double nozzle = model.config.at("nozzle_diameter");
     FarmPlan plan;
-    if (!make_plan(model, profile, call.count, call.foundation_layers, plan, diags, &o)) {
+    int foundation = 0;
+    double head_delta = 0;
+    if (!plan_count(model, profile, call.count, layer_height, nozzle, plan, diags, head_delta, foundation, &o, call.foundation_layers)) {
         error = diags.all_errors().empty() ? "The copies do not fit." : diags.all_errors();
         return false;
     }
@@ -2670,11 +2706,8 @@ bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMac
         error = ex.what();
         return false;
     }
-    if (plan_out) {
-        const double layer_height = model.config.at("layer_height");
-        const double nozzle = model.config.at("nozzle_diameter");
-        publish_plan(*plan_out, plan, model, call.count, call.foundation_layers, 0, layer_height, nozzle, profile.fingerprint);
-    }
+    if (plan_out)
+        publish_plan(*plan_out, plan, model, call.count, foundation, head_delta, layer_height, nozzle, profile.fingerprint);
     return true;
 }
 
@@ -2713,10 +2746,6 @@ QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, c
     int layer_count = 0;
     if (model_height > 0 && layer > 0)
         layer_count = std::max(1, (int)std::ceil(model_height / layer - 1e-9));
-    if (layer_count > 0 && layer_count < call.foundation_layers + 1) {
-        out.errors.push_back({"PLAN_FOUNDATION", call.mirror ? "The model is shorter than the Mirror foundation." : "The model is shorter than the Copy foundation."});
-        return out;
-    }
 
     PlanOpt o;
     o.heads = call.heads;
@@ -2729,12 +2758,21 @@ QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, c
     o.title = call.title;
     FarmPlan layout;
     Diags diags;
-    if (!layout_slots(model, profile, call.count, layout, diags, &o)) {
+    double head_delta = 0;
+    int foundation = 0;
+    const bool planned = plan_count(model, profile, call.count, layer, used_nozzle, layout, diags, head_delta, foundation, &o,
+                                    call.foundation_layers, layer_count);
+    if (layout.slots.empty()) {
         out.errors.push_back({"PLAN_DOES_NOT_FIT", diags.all_errors().empty() ? "The copies do not fit the measured bed area." : diags.all_errors()});
         return out;
     }
-    publish_plan(out, layout, model, call.count, call.foundation_layers, 0, layer, used_nozzle, profile.fingerprint);
+    publish_plan(out, layout, model, call.count, foundation, head_delta, layer, used_nozzle, profile.fingerprint);
     out.from_engine = false;
+    if (!planned) {
+        for (const Diag& d : diags.items)
+            if (d.severity == "error")
+                out.errors.push_back({d.code, d.message});
+    }
     return out;
 }
 

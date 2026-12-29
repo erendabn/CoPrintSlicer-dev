@@ -14,7 +14,7 @@ static QuadroEngineCall copy_call(bool mirror = false)
     QuadroEngineCall call;
     call.heads = quadro_copy_heads();
     call.count = k_quadro_copy_count;
-    call.foundation_layers = k_quadro_copy_foundation;
+    call.foundation_layers = 0;
     call.standby_temp = 140;
     call.timed_preheat = true;
     call.omit_pa_when_unset = false;

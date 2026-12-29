@@ -2,7 +2,9 @@
 
 #include "libslic3r/QuadroCopy.hpp"
 #include "libslic3r/QuadroFarm.hpp"
+#include "test_utils.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -104,7 +106,7 @@ static bool commands_match(const std::string& ours, const std::string& qps, std:
     return true;
 }
 
-TEST_CASE("Copy Mode matches QPS on the Orca cube", "[QuadroCopy]")
+TEST_CASE("Copy Mode matches the Orca cube golden", "[QuadroCopy]")
 {
     const QuadroMachineProfile profile = copy_profile();
     REQUIRE(profile.ok);
@@ -113,7 +115,10 @@ TEST_CASE("Copy Mode matches QPS on the Orca cube", "[QuadroCopy]")
     QuadroFarmPlan plan;
     REQUIRE(quadro_copy_generate_gcode(dir + "/orca_cube.gcode", profile, gcode, error, &plan));
     REQUIRE(plan.count == 2);
-    REQUIRE(plan.foundation_layers == 5);
+    REQUIRE(plan.foundation_layers >= k_quadro_farm_foundation_min);
+    REQUIRE(plan.foundation_layers <= k_quadro_farm_foundation_max);
+    REQUIRE(gcode.find("foundation_layers=" + std::to_string(plan.foundation_layers)) != std::string::npos);
+    REQUIRE(gcode.find("COPY MODE: layers " + std::to_string(plan.foundation_layers + 1) + "..") != std::string::npos);
     REQUIRE(plan.slots.size() == 2);
     REQUIRE(plan.slots[0].tool == k_quadro_copy_primary_head);
     REQUIRE(plan.slots[1].tool == k_quadro_copy_follow_head);
@@ -129,7 +134,7 @@ TEST_CASE("Copy Mode matches QPS on the Orca cube", "[QuadroCopy]")
     REQUIRE(gcode.find("M104 T3 S0") != std::string::npos);
 }
 
-TEST_CASE("Copy Mode matches QPS on the shark", "[QuadroCopy]")
+TEST_CASE("Copy Mode matches the shark golden", "[QuadroCopy]")
 {
     const QuadroMachineProfile profile = copy_profile();
     REQUIRE(profile.ok);
@@ -159,4 +164,153 @@ TEST_CASE("Copy Mode refuses a model that does not fit", "[QuadroCopy]")
 TEST_CASE("Copy Mode prints with heads T0 and T1", "[QuadroCopy]")
 {
     REQUIRE(quadro_copy_heads() == std::vector<int>{0, 1});
+}
+
+static QuadroEngineCall copy_override_call(int foundation)
+{
+    QuadroEngineCall call;
+    call.heads = quadro_copy_heads();
+    call.count = k_quadro_copy_count;
+    call.foundation_layers = foundation;
+    call.standby_temp = 140;
+    call.timed_preheat = true;
+    call.omit_pa_when_unset = false;
+    call.title = "Copy Mode";
+    return call;
+}
+
+static QuadroMachineProfile flat_copy_profile(double t1_z = 0)
+{
+    QuadroMachineProfile profile = copy_profile();
+    REQUIRE(profile.ok);
+    profile.offsets = {};
+    profile.offsets[1].z = t1_z;
+    std::fill(profile.mesh.points.begin(), profile.mesh.points.end(), 0.0);
+    std::string error;
+    REQUIRE(profile.mesh.build(error));
+    return profile;
+}
+
+TEST_CASE("Copy Mode keeps a forced foundation of 5", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = copy_profile();
+    REQUIRE(profile.ok);
+    const std::string dir = std::string(TEST_DATA_DIR) + "/quadro_copy";
+    const QuadroEngineCall call = copy_override_call(5);
+    for (const char* input : {"orca_cube.gcode", "sharks_single.gcode"}) {
+        std::string gcode, error;
+        QuadroFarmPlan plan;
+        REQUIRE(quadro_engine_generate_gcode(dir + "/" + input, profile, call, gcode, error, &plan));
+        REQUIRE(plan.foundation_layers == 5);
+        REQUIRE(gcode.find("foundation_layers=5") != std::string::npos);
+        REQUIRE(gcode.find("COPY MODE: layers 6..") != std::string::npos);
+    }
+}
+
+TEST_CASE("Copy Mode uses three foundation layers on a flat bed with no offsets", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = flat_copy_profile();
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan plan;
+    REQUIRE(quadro_copy_generate_gcode(path, profile, gcode, error, &plan));
+    REQUIRE(plan.foundation_layers == k_quadro_farm_foundation_min);
+    REQUIRE(std::abs(plan.head_delta) < 1e-9);
+    REQUIRE(gcode.find("foundation_layers=3") != std::string::npos);
+    REQUIRE(gcode.find("COPY MODE: layers 4..") != std::string::npos);
+    REQUIRE(gcode.find("CURRENT_LAYER=4") != std::string::npos);
+}
+
+TEST_CASE("Copy Mode raises the foundation when the head difference is large", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = flat_copy_profile(0.70);
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan plan;
+    REQUIRE(quadro_copy_generate_gcode(path, profile, gcode, error, &plan));
+    REQUIRE(std::abs(plan.head_delta - 0.70) < 1e-9);
+    REQUIRE(plan.foundation_layers > k_quadro_farm_foundation_min);
+    REQUIRE(plan.foundation_layers <= k_quadro_farm_foundation_max);
+    const std::string transition = std::to_string(plan.foundation_layers + 1);
+    REQUIRE(gcode.find("COPY MODE: layers " + transition + "..") != std::string::npos);
+    REQUIRE(gcode.find("CURRENT_LAYER=" + transition) != std::string::npos);
+    REQUIRE(gcode.find("CURRENT_LAYER=" + std::to_string(plan.foundation_layers)) == std::string::npos);
+}
+
+TEST_CASE("Copy Mode rejects a head difference that needs more than 8 foundation layers", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = flat_copy_profile(2.0);
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    REQUIRE_FALSE(quadro_copy_generate_gcode(path, profile, gcode, error, nullptr));
+    REQUIRE(error.find("Head difference") != std::string::npos);
+    REQUIRE(error.find("foundation layers can absorb") != std::string::npos);
+}
+
+TEST_CASE("Copy Mode preview and generate choose the same foundation", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = flat_copy_profile(0.70);
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan generated;
+    REQUIRE(quadro_copy_generate_gcode(path, profile, gcode, error, &generated));
+    REQUIRE(generated.foundation_layers > k_quadro_farm_foundation_min);
+    const QuadroFarmSlot& slot = generated.slots.front();
+    const QuadroModelFootprint footprint{slot.x0, slot.y0, slot.x1, slot.y1};
+    const QuadroFarmPlan preview = quadro_copy_preview_plan(profile, footprint, 0.2, 0.2, 0.4, 1.4, "0x0,300x0,300x300,0x300");
+    REQUIRE(preview.errors.empty());
+    REQUIRE(preview.foundation_layers == generated.foundation_layers);
+    REQUIRE(std::abs(preview.head_delta - generated.head_delta) < 1e-6);
+}
+
+TEST_CASE("Copy Mode preview reports a model shorter than the foundation", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = flat_copy_profile();
+    const QuadroModelFootprint footprint{100, 100, 140, 140};
+    const QuadroFarmPlan preview = quadro_copy_preview_plan(profile, footprint, 0.2, 0.2, 0.4, 0.6, "0x0,300x0,300x300,0x300");
+    REQUIRE(preview.errors.size() == 1);
+    REQUIRE(preview.errors.front().code == "PLAN_FOUNDATION");
+    REQUIRE(preview.errors.front().message == "The model has 3 layers; a 3-layer foundation needs at least 4 layers.");
+}
+
+TEST_CASE("Copy Mode names itself when the layer height is unsuitable", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = flat_copy_profile();
+    std::string slice = read_all(std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode");
+    const std::string key = "; layer_height = 0.2\n";
+    const auto at = slice.find(key);
+    REQUIRE(at != std::string::npos);
+    slice.replace(at, key.size(), "; layer_height = 0.30\n");
+    ScopedTemporaryFile file(".gcode");
+    std::ofstream(file.string(), std::ios::binary) << slice;
+    std::string gcode, error;
+    REQUIRE_FALSE(quadro_copy_generate_gcode(file.string(), profile, gcode, error, nullptr));
+    REQUIRE(error.find("not suitable for Copy Mode") != std::string::npos);
+    REQUIRE(error.find("Farm") == std::string::npos);
+
+    const QuadroModelFootprint footprint{100, 100, 140, 140};
+    const QuadroFarmPlan preview = quadro_copy_preview_plan(profile, footprint, 0.2, 0.30, 0.4, 3.0, "0x0,300x0,300x300,0x300");
+    REQUIRE(preview.errors.size() == 1);
+    REQUIRE(preview.errors.front().code == "PLAN_LAYER_HEIGHT");
+    REQUIRE(preview.errors.front().message.find("not suitable for Copy Mode") != std::string::npos);
+    REQUIRE(preview.errors.front().message.find("Farm") == std::string::npos);
+}
+
+TEST_CASE("Copy Mode names itself when a slice command is unsupported", "[QuadroCopy]")
+{
+    const QuadroMachineProfile profile = copy_profile();
+    REQUIRE(profile.ok);
+    std::string slice = read_all(std::string(TEST_DATA_DIR) + "/quadro_farm/cube_input.gcode");
+    const auto at = slice.find("end_print");
+    REQUIRE(at != std::string::npos);
+    slice.insert(at, "SET_DUAL_CARRIAGE CARRIAGE=carriage_t1 MODE=COPY\nUNKNOWN_MACRO\n");
+    ScopedTemporaryFile file(".gcode");
+    std::ofstream(file.string(), std::ios::binary) << slice;
+    std::string gcode, error;
+    REQUIRE_FALSE(quadro_copy_generate_gcode(file.string(), profile, gcode, error, nullptr));
+    const std::string expected =
+        "unsupported command SET_DUAL_CARRIAGE: carriage modes are owned by Copy Mode\n"
+        "unsupported command UNKNOWN_MACRO: macro or command with unknown semantics; Copy Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
+    REQUIRE(error == expected);
+    REQUIRE(error.find("Farm") == std::string::npos);
 }

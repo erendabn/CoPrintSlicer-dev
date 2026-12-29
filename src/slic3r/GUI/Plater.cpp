@@ -14271,6 +14271,11 @@ std::string Plater::priv::refresh_quadro_farm()
                 append_error(job.block_reason, from_u8(item.message));
                 continue;
             }
+            if (item.code == "PLAN_LAYER_HEIGHT") {
+                // TRN %s is the production mode name, such as Copy Mode or Mirror Mode.
+                append_error(job.block_reason, format(_L("This layer height is not suitable for %s."), pair_name));
+                continue;
+            }
             append_error(job.block_reason, quadro_farm_error_label(item.code, item.message));
         }
         if (empty_plate && job.block_reason.empty())

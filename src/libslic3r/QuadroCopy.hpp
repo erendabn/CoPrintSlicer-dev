@@ -13,7 +13,6 @@ namespace Slic3r {
 constexpr int k_quadro_copy_primary_head = 0;
 constexpr int k_quadro_copy_follow_head  = 1;
 constexpr int k_quadro_copy_count        = 2;
-constexpr int k_quadro_copy_foundation   = 5;
 
 inline std::vector<int> quadro_copy_heads()
 {

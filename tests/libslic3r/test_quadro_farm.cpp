@@ -25,6 +25,7 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TriangleSelector.hpp"
+#include "test_utils.hpp"
 
 #include <boost/filesystem.hpp>
 
@@ -387,6 +388,28 @@ TEST_CASE("Farm Mode rejects a layer height the foundation cannot print", "[Quad
     std::remove(path.c_str());
     REQUIRE(gcode.empty());
     REQUIRE(error.find("not suitable") != std::string::npos);
+}
+
+TEST_CASE("Farm Mode keeps its name when a slice command is unsupported", "[QuadroFarm]")
+{
+    const std::string dir = std::string(TEST_DATA_DIR) + "/quadro_farm";
+    std::map<std::string, std::string> files;
+    files["printer.cfg"] = read_all(dir + "/printer.cfg");
+    files["bed_pin_offsets.json"] = read_all(dir + "/bed_pin_offsets.json");
+    const QuadroMachineProfile profile = quadro_parse_config_files(files, "");
+    REQUIRE(profile.ok);
+    std::string slice = read_all(std::string(TEST_DATA_DIR) + "/quadro_farm/cube_input.gcode");
+    const auto at = slice.find("end_print");
+    REQUIRE(at != std::string::npos);
+    slice.insert(at, "SET_DUAL_CARRIAGE CARRIAGE=carriage_t1 MODE=COPY\nUNKNOWN_MACRO\n");
+    ScopedTemporaryFile file(".gcode");
+    std::ofstream(file.string(), std::ios::binary) << slice;
+    std::string gcode, error;
+    REQUIRE_FALSE(quadro_farm_generate_gcode(file.string(), profile, 4, gcode, error, nullptr));
+    const std::string expected =
+        "unsupported command SET_DUAL_CARRIAGE: carriage modes are owned by Farm Mode\n"
+        "unsupported command UNKNOWN_MACRO: macro or command with unknown semantics; Farm Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
+    REQUIRE(error == expected);
 }
 
 TEST_CASE("Farm Mode does not raise the foundation when the copies do not fit", "[QuadroFarm]")

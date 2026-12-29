@@ -283,6 +283,8 @@ struct QuadroEngineCall
 {
     std::vector<int> heads{0, 1, 2, 3};
     int              count = 0;
+    // 0 chooses the foundation from the measured head difference. A positive
+    // value keeps that count, for tests and overrides.
     int              foundation_layers = 0;
     double           standby_temp = 140;
     bool             timed_preheat = false;

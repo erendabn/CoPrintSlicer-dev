@@ -2,7 +2,9 @@
 
 #include "libslic3r/QuadroCopy.hpp"
 #include "libslic3r/QuadroFarm.hpp"
+#include "test_utils.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -112,14 +114,16 @@ static void check_mirror_output(double t1_offset_x)
     INFO(error);
     REQUIRE(plan.mirror);
     REQUIRE(plan.count == 2);
-    REQUIRE(plan.foundation_layers == 5);
+    REQUIRE(plan.foundation_layers >= k_quadro_farm_foundation_min);
+    REQUIRE(plan.foundation_layers <= k_quadro_farm_foundation_max);
     REQUIRE(plan.heads == quadro_copy_heads());
 
     const std::vector<std::string> lines = split_lines(gcode);
     int mirror_line = -1;
     int inactive_line = -1;
-    int layer6_line = -1;
+    int transition_line = -1;
     int copy_before_mirror = 0;
+    const std::string transition = "CURRENT_LAYER=" + std::to_string(plan.foundation_layers + 1);
     for (int i = 0; i < (int)lines.size(); ++i) {
         if (lines[i].find("MODE=COPY") != std::string::npos && (mirror_line < 0 || i < mirror_line))
             ++copy_before_mirror;
@@ -127,13 +131,14 @@ static void check_mirror_output(double t1_offset_x)
             mirror_line = i;
         if (mirror_line >= 0 && inactive_line < 0 && lines[i].find("CARRIAGE=carriage_t1 MODE=INACTIVE") != std::string::npos)
             inactive_line = i;
-        if (lines[i].find("CURRENT_LAYER=6") != std::string::npos && layer6_line < 0)
-            layer6_line = i;
+        if (lines[i].find(transition) != std::string::npos && transition_line < 0)
+            transition_line = i;
     }
     REQUIRE(mirror_line >= 0);
     REQUIRE(copy_before_mirror == 0);
-    REQUIRE(layer6_line >= 0);
-    REQUIRE(mirror_line < layer6_line);
+    REQUIRE(transition_line >= 0);
+    REQUIRE(mirror_line < transition_line);
+    REQUIRE(gcode.find("MIRROR MODE: layers " + std::to_string(plan.foundation_layers + 1) + "..") != std::string::npos);
     REQUIRE(gcode.find("M117 Mirror Mode complete") != std::string::npos);
     REQUIRE(gcode.find("M104 T2 S0") != std::string::npos);
     REQUIRE(gcode.find("M104 T3 S0") != std::string::npos);
@@ -142,8 +147,8 @@ static void check_mirror_output(double t1_offset_x)
     REQUIRE(gcode.find("CARRIAGE=carriage_t2 MODE=MIRROR") == std::string::npos);
     REQUIRE(gcode.find("CARRIAGE=carriage_t3 MODE=MIRROR") == std::string::npos);
 
-    const std::vector<Xy> t0 = foundation_extrudes(lines, 0, 5);
-    const std::vector<Xy> t1 = foundation_extrudes(lines, 1, 5);
+    const std::vector<Xy> t0 = foundation_extrudes(lines, 0, plan.foundation_layers);
+    const std::vector<Xy> t1 = foundation_extrudes(lines, 1, plan.foundation_layers);
     REQUIRE_FALSE(t0.empty());
     REQUIRE(t0.size() == t1.size());
     for (size_t i = 0; i < t0.size(); ++i) {
@@ -237,7 +242,7 @@ static void check_mirror_output(double t1_offset_x)
     REQUIRE_FALSE(t3_e);
 }
 
-TEST_CASE("Mirror Mode starts at layer 6 and mirrors the foundation", "[QuadroMirror]")
+TEST_CASE("Mirror Mode starts after the foundation and mirrors those layers", "[QuadroMirror]")
 {
     check_mirror_output(0.0625);
     check_mirror_output(-1.5);
@@ -262,4 +267,172 @@ TEST_CASE("Mirror Mode file name uses the mirror_x2 stem", "[QuadroMirror]")
 {
     const std::string tag = std::string("mirror") + "_x" + std::to_string(k_quadro_copy_count);
     REQUIRE(tag == "mirror_x2");
+}
+
+static QuadroEngineCall mirror_override_call(int foundation)
+{
+    QuadroEngineCall call;
+    call.heads = quadro_copy_heads();
+    call.count = k_quadro_copy_count;
+    call.foundation_layers = foundation;
+    call.standby_temp = 140;
+    call.timed_preheat = true;
+    call.omit_pa_when_unset = false;
+    call.mirror = true;
+    call.title = "Mirror Mode";
+    return call;
+}
+
+// Bed that rises by slope per probe column, centered on the middle column.
+static QuadroMachineProfile sloped_mirror_profile(double slope = 0, double t1_z = 0)
+{
+    QuadroMachineProfile profile = mirror_profile();
+    REQUIRE(profile.ok);
+    profile.offsets = {};
+    profile.offsets[1].z = t1_z;
+    QuadroBedMesh& mesh = profile.mesh;
+    for (int row = 0; row < mesh.y_count; ++row)
+        for (int col = 0; col < mesh.x_count; ++col)
+            mesh.points[row * mesh.x_count + col] = (col - mesh.x_count / 2) * slope;
+    std::string error;
+    REQUIRE(mesh.build(error));
+    return profile;
+}
+
+TEST_CASE("Mirror Mode keeps a forced foundation of 5", "[QuadroMirror]")
+{
+    const QuadroMachineProfile profile = mirror_profile();
+    REQUIRE(profile.ok);
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan plan;
+    REQUIRE(quadro_engine_generate_gcode(path, profile, mirror_override_call(5), gcode, error, &plan));
+    REQUIRE(plan.foundation_layers == 5);
+    REQUIRE(gcode.find("foundation_layers=5") != std::string::npos);
+    REQUIRE(gcode.find("MIRROR MODE: layers 6..") != std::string::npos);
+}
+
+TEST_CASE("Mirror Mode uses three foundation layers on a flat bed with no offsets", "[QuadroMirror]")
+{
+    const QuadroMachineProfile profile = sloped_mirror_profile();
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan plan;
+    REQUIRE(quadro_mirror_generate_gcode(path, profile, gcode, error, &plan));
+    REQUIRE(plan.foundation_layers == k_quadro_farm_foundation_min);
+    REQUIRE(std::abs(plan.head_delta) < 1e-9);
+    REQUIRE(gcode.find("MIRROR MODE: layers 4..") != std::string::npos);
+    REQUIRE(gcode.find("CURRENT_LAYER=4") != std::string::npos);
+}
+
+TEST_CASE("Mirror Mode raises the foundation when the head difference is large", "[QuadroMirror]")
+{
+    const QuadroMachineProfile profile = sloped_mirror_profile(0, 0.70);
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan plan;
+    REQUIRE(quadro_mirror_generate_gcode(path, profile, gcode, error, &plan));
+    REQUIRE(std::abs(plan.head_delta - 0.70) < 1e-9);
+    REQUIRE(plan.foundation_layers > k_quadro_farm_foundation_min);
+    REQUIRE(plan.foundation_layers <= k_quadro_farm_foundation_max);
+    const std::string transition = std::to_string(plan.foundation_layers + 1);
+    REQUIRE(gcode.find("MIRROR MODE: layers " + transition + "..") != std::string::npos);
+    REQUIRE(gcode.find("CURRENT_LAYER=" + transition) != std::string::npos);
+    REQUIRE(gcode.find("CURRENT_LAYER=" + std::to_string(plan.foundation_layers)) == std::string::npos);
+}
+
+TEST_CASE("Mirror Mode rejects a head difference that needs more than 8 foundation layers", "[QuadroMirror]")
+{
+    const QuadroMachineProfile profile = sloped_mirror_profile(0, 2.0);
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    REQUIRE_FALSE(quadro_mirror_generate_gcode(path, profile, gcode, error, nullptr));
+    REQUIRE(error.find("Head difference") != std::string::npos);
+    REQUIRE(error.find("foundation layers can absorb") != std::string::npos);
+}
+
+TEST_CASE("Mirror Mode samples T1 on the mirrored X", "[QuadroMirror]")
+{
+    // On an X slope, mirroring pairs the low left edge of T0 with the high right
+    // edge of T1. A shifted, unmirrored T1 would see a smaller difference.
+    QuadroMachineProfile profile = sloped_mirror_profile(0.12);
+    profile.offsets[1].x = 0.5;
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan plan;
+    REQUIRE(quadro_mirror_generate_gcode(path, profile, gcode, error, &plan));
+    REQUIRE(plan.slots.size() == 2);
+    const QuadroFarmSlot& t0 = plan.slots[0];
+    const double shift = plan.slots[1].x0 - t0.x0;
+    const double ox1 = profile.offsets[1].x;
+    double mirrored = 0, shifted = 0;
+    for (int i = 0; i <= 100; ++i) {
+        const double x = t0.x0 + (t0.x1 - t0.x0) * i / 100.0;
+        const double z0 = profile.mesh.z(x, t0.y0);
+        mirrored = std::max(mirrored, std::abs(profile.mesh.z(2.0 * plan.mirror_axis - x + ox1, t0.y0) - z0));
+        shifted = std::max(shifted, std::abs(profile.mesh.z(x + shift + ox1, t0.y0) - z0));
+    }
+    REQUIRE(std::abs(plan.head_delta - mirrored) < 1e-6);
+    std::string foundation_error;
+    const int shifted_foundation = quadro_farm_foundation_layers(shifted, 0.2, 0.4, 7, foundation_error);
+    REQUIRE(foundation_error.empty());
+    REQUIRE(plan.foundation_layers > shifted_foundation);
+}
+
+TEST_CASE("Mirror Mode preview and generate choose the same foundation", "[QuadroMirror]")
+{
+    const QuadroMachineProfile profile = sloped_mirror_profile(0.12);
+    const std::string path = std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode";
+    std::string gcode, error;
+    QuadroFarmPlan generated;
+    REQUIRE(quadro_mirror_generate_gcode(path, profile, gcode, error, &generated));
+    REQUIRE(generated.foundation_layers > k_quadro_farm_foundation_min);
+    const QuadroFarmSlot& slot = generated.slots.front();
+    const QuadroModelFootprint footprint{slot.x0, slot.y0, slot.x1, slot.y1};
+    const QuadroFarmPlan preview = quadro_mirror_preview_plan(profile, footprint, 0.2, 0.2, 0.4, 1.4, "0x0,300x0,300x300,0x300");
+    REQUIRE(preview.errors.empty());
+    REQUIRE(preview.foundation_layers == generated.foundation_layers);
+    REQUIRE(std::abs(preview.head_delta - generated.head_delta) < 1e-6);
+}
+
+TEST_CASE("Mirror Mode names itself when the layer height is unsuitable", "[QuadroMirror]")
+{
+    const QuadroMachineProfile profile = sloped_mirror_profile();
+    std::string slice = read_all(std::string(TEST_DATA_DIR) + "/quadro_copy/orca_cube.gcode");
+    const std::string key = "; layer_height = 0.2\n";
+    const auto at = slice.find(key);
+    REQUIRE(at != std::string::npos);
+    slice.replace(at, key.size(), "; layer_height = 0.30\n");
+    ScopedTemporaryFile file(".gcode");
+    std::ofstream(file.string(), std::ios::binary) << slice;
+    std::string gcode, error;
+    REQUIRE_FALSE(quadro_mirror_generate_gcode(file.string(), profile, gcode, error, nullptr));
+    REQUIRE(error.find("not suitable for Mirror Mode") != std::string::npos);
+    REQUIRE(error.find("Farm") == std::string::npos);
+
+    const QuadroModelFootprint footprint{100, 100, 140, 140};
+    const QuadroFarmPlan preview = quadro_mirror_preview_plan(profile, footprint, 0.2, 0.30, 0.4, 3.0, "0x0,300x0,300x300,0x300");
+    REQUIRE(preview.errors.size() == 1);
+    REQUIRE(preview.errors.front().code == "PLAN_LAYER_HEIGHT");
+    REQUIRE(preview.errors.front().message.find("not suitable for Mirror Mode") != std::string::npos);
+    REQUIRE(preview.errors.front().message.find("Farm") == std::string::npos);
+}
+
+TEST_CASE("Mirror Mode names itself when a slice command is unsupported", "[QuadroMirror]")
+{
+    const QuadroMachineProfile profile = mirror_profile();
+    REQUIRE(profile.ok);
+    std::string slice = read_all(std::string(TEST_DATA_DIR) + "/quadro_farm/cube_input.gcode");
+    const auto at = slice.find("end_print");
+    REQUIRE(at != std::string::npos);
+    slice.insert(at, "SET_DUAL_CARRIAGE CARRIAGE=carriage_t1 MODE=COPY\nUNKNOWN_MACRO\n");
+    ScopedTemporaryFile file(".gcode");
+    std::ofstream(file.string(), std::ios::binary) << slice;
+    std::string gcode, error;
+    REQUIRE_FALSE(quadro_mirror_generate_gcode(file.string(), profile, gcode, error, nullptr));
+    const std::string expected =
+        "unsupported command SET_DUAL_CARRIAGE: carriage modes are owned by Mirror Mode\n"
+        "unsupported command UNKNOWN_MACRO: macro or command with unknown semantics; Mirror Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
+    REQUIRE(error == expected);
+    REQUIRE(error.find("Farm") == std::string::npos);
 }
