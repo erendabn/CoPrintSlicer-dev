@@ -8,6 +8,7 @@
 #include "slic3r/Utils/Http.hpp"
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
+#include "slic3r/GUI/DeviceDashboard/LinkHealth.hpp"
 
 #include "GUI_App.hpp"
 #include "DeviceErrorDialog.hpp"
@@ -2867,7 +2868,13 @@ int MachineObject::connect()
                 use_ssl,
                 ca_file
             };
-            return m_agent->connect_printer(params);
+            const int result = m_agent->connect_printer(params);
+            if (GUI::LinkHealthHub::uses_link_health(this)) {
+                GUI::LinkHealthHub &hub = GUI::LinkHealthHub::instance();
+                hub.for_dev(get_dev_id()).connect_started(GUI::LinkHealthHub::now_ms());
+                hub.apply(this);
+            }
+            return result;
         } catch (...) {
             ;
         }
@@ -2879,8 +2886,15 @@ int MachineObject::disconnect()
 {
     if (m_agent) {
         const int result = m_agent->disconnect_printer();
-        if (result == 0)
-            set_online_state(false);
+        if (result == 0) {
+            if (GUI::LinkHealthHub::uses_link_health(this)) {
+                GUI::LinkHealthHub &hub = GUI::LinkHealthHub::instance();
+                hub.for_dev(get_dev_id()).force_offline(GUI::LinkHealthHub::now_ms());
+                hub.apply(this);
+            } else {
+                set_online_state(false);
+            }
+        }
         return result;
     }
     return -1;
@@ -3082,7 +3096,16 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 
     // A disconnect notification is a transport message too, but it must not first mark an
     // already-offline device as online through the generic message-received path.
-    set_online_state(!client_disconnected);
+    if (GUI::LinkHealthHub::uses_link_health(this)) {
+        GUI::LinkHealthHub &hub = GUI::LinkHealthHub::instance();
+        if (client_disconnected)
+            hub.for_dev(get_dev_id()).ws_disconnected(GUI::LinkHealthHub::now_ms());
+        else
+            hub.for_dev(get_dev_id()).ws_message(GUI::LinkHealthHub::now_ms());
+        hub.apply(this);
+    } else {
+        set_online_state(!client_disconnected);
+    }
 
     std::chrono::system_clock::time_point curr_time = std::chrono::system_clock::now();
     auto diff1 = std::chrono::duration_cast<std::chrono::microseconds>(curr_time - last_update_time);

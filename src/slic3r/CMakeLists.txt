@@ -490,6 +490,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/DeviceDashboard/PrinterOfflineOverlay.hpp
     GUI/DeviceDashboard/MoonrakerDeviceController.cpp
     GUI/DeviceDashboard/MoonrakerDeviceController.hpp
+    GUI/DeviceDashboard/LinkHealth.cpp
+    GUI/DeviceDashboard/LinkHealth.hpp
     GUI/CoPrintPrinterPicker.cpp
     GUI/CoPrintPrinterPicker.hpp
     GUI/DeviceDashboard/DeviceDashboardState.hpp

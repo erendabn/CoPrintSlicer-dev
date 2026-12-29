@@ -7,6 +7,7 @@
 #include <wx/gdicmn.h>
 #include <wx/log.h>
 #include <wx/utils.h>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #ifdef __linux__
@@ -32,6 +33,8 @@
 #include "slic3r/GUI/DeviceDashboard/DeviceUiStyle.hpp"
 #include "slic3r/GUI/DeviceDashboard/DeviceDashboardPage.hpp"
 #include "slic3r/GUI/DeviceDashboard/PrinterOfflineOverlay.hpp"
+#include "slic3r/GUI/DeviceDashboard/LinkHealth.hpp"
+#include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
 #include "slic3r/GUI/DeviceDashboard/panels/CameraPanel.hpp"
 #include "slic3r/GUI/DeviceDashboard/FilamentSelectDialog.hpp"
 #include "slic3r/GUI/DeviceDashboard/panels/FilamentPanel.hpp"
@@ -992,6 +995,60 @@ static bool klippy_is_faulted(const std::string &state)
 static bool dashboard_commands_allowed(MachineObject *obj, const std::string &klippy_state)
 {
     return obj != nullptr && obj->is_online() && klippy_is_ready(klippy_state);
+}
+
+static LinkHealth *link_health_for(MachineObject *obj)
+{
+    if (obj == nullptr || !LinkHealthHub::uses_link_health(obj))
+        return nullptr;
+    return &LinkHealthHub::instance().for_dev(obj->get_dev_id());
+}
+
+static void sample_selected_websocket(MachineObject *obj)
+{
+    if (obj == nullptr || !LinkHealthHub::uses_link_health(obj))
+        return;
+    bool connected = false;
+    if (NetworkAgent *network_agent = wxGetApp().getAgent()) {
+        if (auto printer_agent = network_agent->get_printer_agent()) {
+            if (auto *moonraker_agent = dynamic_cast<MoonrakerPrinterAgent *>(printer_agent.get()))
+                connected = moonraker_agent->is_websocket_connected();
+        }
+    }
+    LinkHealthHub &hub = LinkHealthHub::instance();
+    const int64_t now_ms = LinkHealthHub::now_ms();
+    hub.note_ws_sample(obj->get_dev_id(), connected, now_ms);
+    hub.for_dev(obj->get_dev_id()).tick(now_ms);
+    hub.apply(obj);
+}
+
+static void sync_klippy_from_link_health(MachineObject *obj, std::string &klippy_state, bool &has_active_connection)
+{
+    LinkHealth *health = link_health_for(obj);
+    if (health == nullptr)
+        return;
+    switch (health->state()) {
+    case LinkHealthState::Offline:
+        klippy_state = "offline";
+        has_active_connection = false;
+        break;
+    case LinkHealthState::Online:
+        if (!health->klippy_state().empty())
+            klippy_state = health->klippy_state();
+        has_active_connection = klippy_is_ready(klippy_state);
+        break;
+    case LinkHealthState::KlipperFault:
+        klippy_state = health->klippy_state();
+        has_active_connection = false;
+        break;
+    case LinkHealthState::Connecting:
+        if (health->klippy_state() == "startup")
+            klippy_state = "startup";
+        else if (klippy_state == "offline")
+            klippy_state.clear();
+        has_active_connection = false;
+        break;
+    }
 }
 
 static bool print_blocks_manual_controls(const DeviceDashboard::PrintJobState &job)
@@ -2949,7 +3006,10 @@ void PrinterWebView::retry_selected_printer_connection()
     MachineObject *obj = dev_manager != nullptr ? dev_manager->get_selected_machine() : nullptr;
     if (obj != nullptr && !obj->is_online()) {
         begin_sidebar_connect_attempt(obj->get_dev_id());
+        if (LinkHealth *health = link_health_for(obj))
+            health->user_retry(LinkHealthHub::now_ms());
         obj->connect();
+        LinkHealthHub::instance().apply(obj);
     }
     invalidate_device_cache_and_refresh();
 }
@@ -3587,7 +3647,6 @@ void PrinterWebView::forget_local_printer(MachineObject *machine)
     if (selected_machine == machine ||
         (selected_machine != nullptr && same_target(selected_machine->get_dev_id(), selected_machine->get_dev_id(), selected_machine->get_dev_ip()))) {
         selected_machine->disconnect();
-        selected_machine->set_online_state(false);
         m_has_active_printer_connection = false;
         if (dev_manager != nullptr)
             dev_manager->set_selected_machine("");
@@ -4772,6 +4831,8 @@ void PrinterWebView::begin_sidebar_connect_attempt(const std::string &dev_id)
 void PrinterWebView::mark_printer_connecting(const std::string &dev_id)
 {
     begin_sidebar_connect_attempt(dev_id);
+    if (!dev_id.empty())
+        LinkHealthHub::instance().for_dev(dev_id).connect_started(LinkHealthHub::now_ms());
     m_klippy_state.clear();
     m_has_moonraker_status = false;
     m_has_moonraker_print_status = false;
@@ -4826,9 +4887,20 @@ void PrinterWebView::update_sidebar_connect_attempt_state()
         return;
     }
 
+    if (LinkHealth *health = link_health_for(machine)) {
+        health->tick(LinkHealthHub::now_ms());
+        if (health->state() == LinkHealthState::Offline &&
+            m_sidebar_connect_phase == SidebarConnectPhase::Connecting) {
+            m_sidebar_connect_phase = SidebarConnectPhase::Failed;
+            m_sidebar_printer_list_signature.clear();
+            rebuild_sidebar_printer_list();
+        }
+        return;
+    }
+
     if (m_sidebar_connect_phase == SidebarConnectPhase::Connecting &&
         !klippy_is_ready(m_klippy_state) &&
-        (wxGetUTCTimeMillis() - m_sidebar_connect_started_ms) >= 15000) {
+        (wxGetUTCTimeMillis() - m_sidebar_connect_started_ms) >= 20000) {
         m_sidebar_connect_phase = SidebarConnectPhase::Failed;
         m_sidebar_printer_list_signature.clear();
         rebuild_sidebar_printer_list();
@@ -6761,23 +6833,26 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
             }
 
             const bool moonraker_reachable = !server_info_body.empty();
+            LinkHealthHub &hub = LinkHealthHub::instance();
+            const int64_t now_ms = LinkHealthHub::now_ms();
             if (!moonraker_reachable) {
-                m_klippy_state = "offline";
+                if (LinkHealth *health = link_health_for(obj))
+                    health->http_fail(now_ms);
             } else {
                 const std::string parsed_klippy = parse_klippy_state(server_info_body);
+                if (LinkHealth *health = link_health_for(obj))
+                    health->http_ok(parsed_klippy, now_ms);
                 if (!parsed_klippy.empty() || !server_info_body.empty())
                     m_klippy_state = parsed_klippy;
             }
+            hub.apply(obj);
+            sync_klippy_from_link_health(obj, m_klippy_state, m_has_active_printer_connection);
 
             if (!moonraker_reachable) {
                 m_has_moonraker_status = false;
                 m_has_moonraker_print_status = false;
-                m_has_active_printer_connection = false;
                 m_moonraker_print_job = DeviceDashboard::PrintJobState();
-                if (obj->is_online())
-                    obj->set_online_state(false);
             } else if (klippy_is_ready(m_klippy_state)) {
-                obj->set_online_state(true);
                 m_has_active_printer_connection = true;
             } else {
                 // Host is reachable; Klippy error/shutdown/disconnect is a warning,
@@ -6786,8 +6861,6 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                 m_has_moonraker_print_status = false;
                 m_has_active_printer_connection = false;
                 m_moonraker_print_job = DeviceDashboard::PrintJobState();
-                if (klippy_is_faulted(m_klippy_state) && !obj->is_online())
-                    obj->set_online_state(true);
             }
 
             if (!moonraker_reachable || !klippy_is_ready(m_klippy_state)) {
@@ -9216,10 +9289,17 @@ void PrinterWebView::apply_klippy_connection_ui(MachineObject *obj)
 
 void PrinterWebView::update_dashboard_connecting_overlay(MachineObject *obj)
 {
+    if (LinkHealth *health = link_health_for(obj)) {
+        health->tick(LinkHealthHub::now_ms());
+        LinkHealthHub::instance().apply(obj);
+        sync_klippy_from_link_health(obj, m_klippy_state, m_has_active_printer_connection);
+    }
     const bool klippy_faulted = obj != nullptr && klippy_is_faulted(m_klippy_state);
     const bool printer_ready = obj != nullptr && klippy_is_ready(m_klippy_state);
     bool snapshot_ready = is_dashboard_snapshot_ready();
     bool waiting_link = obj != nullptr && !klippy_faulted && !printer_ready && m_klippy_state != "offline";
+    if (LinkHealth *health = link_health_for(obj))
+        waiting_link = health->state() == LinkHealthState::Connecting;
     bool waiting_data = printer_ready && !snapshot_ready;
     if (waiting_link || waiting_data) {
         if (m_dashboard_connect_started_ms == 0)
@@ -9241,15 +9321,19 @@ void PrinterWebView::update_dashboard_connecting_overlay(MachineObject *obj)
     }
 
     const bool waiting = waiting_link || waiting_data;
-    const bool timed_out = waiting_link && elapsed >= 20000;
-    if (timed_out && !klippy_faulted)
+    bool timed_out = waiting_link && elapsed >= 20000;
+    if (LinkHealth *health = link_health_for(obj))
+        timed_out = health->state() == LinkHealthState::Offline;
+    else if (timed_out && !klippy_faulted)
         m_klippy_state = "offline";
 
     if (printer_ready && snapshot_ready)
         m_device_warn_ack = DeviceWarnAck::None;
 
-    const bool host_unreachable = obj != nullptr &&
+    bool host_unreachable = obj != nullptr &&
         (m_klippy_state == "offline" || timed_out);
+    if (LinkHealth *health = link_health_for(obj))
+        host_unreachable = health->state() == LinkHealthState::Offline;
     const bool show_klippy_warning = klippy_faulted &&
         m_device_warn_ack != DeviceWarnAck::KlippyFault;
     const bool show_unreachable = host_unreachable &&
@@ -9265,10 +9349,10 @@ void PrinterWebView::update_dashboard_connecting_overlay(MachineObject *obj)
     if (host_unreachable && obj != nullptr) {
         m_has_active_printer_connection = false;
         bool sidebar_dirty = false;
-        if (obj->is_online()) {
-            obj->set_online_state(false);
+        const bool was_online = obj->is_online();
+        LinkHealthHub::instance().apply(obj);
+        if (was_online != obj->is_online())
             sidebar_dirty = true;
-        }
         if (m_sidebar_connect_phase == SidebarConnectPhase::Connecting &&
             obj->get_dev_id() == m_sidebar_connect_dev_id) {
             m_sidebar_connect_phase = SidebarConnectPhase::Failed;
@@ -9281,10 +9365,10 @@ void PrinterWebView::update_dashboard_connecting_overlay(MachineObject *obj)
     } else if (klippy_faulted && obj != nullptr) {
         m_has_active_printer_connection = false;
         bool sidebar_dirty = false;
-        if (!obj->is_online()) {
-            obj->set_online_state(true);
+        const bool was_online = obj->is_online();
+        LinkHealthHub::instance().apply(obj);
+        if (was_online != obj->is_online())
             sidebar_dirty = true;
-        }
         if (m_sidebar_connect_phase != SidebarConnectPhase::None &&
             obj->get_dev_id() == m_sidebar_connect_dev_id) {
             clear_sidebar_connect_attempt();
@@ -9553,6 +9637,11 @@ void PrinterWebView::refresh_layer_info_from_selected_machine()
     const bool machine_changed = machine_id != m_last_refresh_machine_id;
     m_last_refresh_machine_id = machine_id;
     if (machine_changed) {
+        if (LinkHealth *health = link_health_for(obj)) {
+            if (health->state() != LinkHealthState::Online &&
+                health->state() != LinkHealthState::KlipperFault)
+                health->connect_started(LinkHealthHub::now_ms());
+        }
         m_has_moonraker_status = false;
         m_has_moonraker_print_status = false;
         m_klippy_state.clear();
@@ -9578,6 +9667,8 @@ void PrinterWebView::refresh_layer_info_from_selected_machine()
     const bool periodic_heavy_refresh = (++m_refresh_tick_counter % 5) == 0;
     const bool has_active_job = session_ready && m_dashboard_state_store.state().print_job.has_active_job;
 
+    sample_selected_websocket(obj);
+    sync_klippy_from_link_health(obj, m_klippy_state, m_has_active_printer_connection);
     update_sidebar_connect_attempt_state();
     refresh_moonraker_status_from_selected_machine();
     refresh_dashboard_panels(obj);

@@ -27,6 +27,7 @@
 #include "slic3r/GUI/Plater.hpp"
 #include "slic3r/plugin/PluginManager.hpp"
 #include "slic3r/Utils/NetworkAgentFactory.hpp"
+#include "slic3r/GUI/DeviceDashboard/LinkHealth.hpp"
 
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/Time.hpp"
@@ -629,7 +630,9 @@ namespace Slic3r
 
                 obj->last_alive = Slic3r::Utils::get_current_time_utc();
                 // Route through set_online_state() so the DeviceOnline lifecycle event fires.
-                obj->set_online_state(true);
+                if (!GUI::LinkHealthHub::uses_link_health(obj) ||
+                    GUI::LinkHealthHub::instance().find(obj->get_dev_id()) == nullptr)
+                    obj->set_online_state(true);
                 if (!dev_ip.empty() && obj->get_dev_ip().empty())
                     obj->set_dev_ip(dev_ip);
                 if (!dev_name.empty()) {

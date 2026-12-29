@@ -11,6 +11,7 @@
 #include "DeviceCore/DevConfigUtil.h"
 #include "BindDialog.hpp"
 #include "DeviceManager.hpp"
+#include "DeviceDashboard/LinkHealth.hpp"
 #include "HMS.hpp"
 #include "PresetBundleDialog.hpp"
 #include "WebUserLoginDialog.hpp"
@@ -2418,7 +2419,10 @@ void GUI_App::init_networking_callbacks()
                     if (m_agent)
                         m_agent->install_device_cert(obj->get_dev_id(), obj->is_lan_mode_printer());
 
-                    obj->set_online_state(true);
+                    if (GUI::LinkHealthHub::uses_link_health(obj))
+                        GUI::LinkHealthHub::instance().apply(obj);
+                    else
+                        obj->set_online_state(true);
                 }
                 });
             });
@@ -2457,13 +2461,17 @@ void GUI_App::init_networking_callbacks()
 
                         if (obj->is_lan_mode_printer()) {
                             if (state == ConnectStatus::ConnectStatusOk) {
-                                obj->set_online_state(true);
+                                if (GUI::LinkHealthHub::uses_link_health(obj))
+                                    GUI::LinkHealthHub::instance().apply(obj);
+                                else
+                                    obj->set_online_state(true);
                                 obj->command_request_push_all(true);
                                 obj->command_get_version();
                                 event.SetInt(0);
                                 event.SetString(obj->get_dev_id());
 
-                                obj->set_online_state(true);
+                                if (!GUI::LinkHealthHub::uses_link_health(obj))
+                                    obj->set_online_state(true);
                             } else if (state == ConnectStatus::ConnectStatusFailed) {
                                 // Orca: only update status if same device id
                                 if (m_device_manager->selected_machine != dev_id) return;
@@ -2486,13 +2494,25 @@ void GUI_App::init_networking_callbacks()
                                 }
                                 event.SetInt(-1);
 
-                                obj->set_online_state(false);
+                                if (GUI::LinkHealthHub::uses_link_health(obj)) {
+                                    GUI::LinkHealthHub &hub = GUI::LinkHealthHub::instance();
+                                    hub.for_dev(obj->get_dev_id()).ws_disconnected(GUI::LinkHealthHub::now_ms());
+                                    hub.apply(obj);
+                                } else {
+                                    obj->set_online_state(false);
+                                }
                             } else if (state == ConnectStatus::ConnectStatusLost) {
                                 m_device_manager->set_selected_machine("");
                                 event.SetInt(-1);
                                 BOOST_LOG_TRIVIAL(info) << "set_on_local_connect_fn: state = lost";
 
-                                obj->set_online_state(false);
+                                if (GUI::LinkHealthHub::uses_link_health(obj)) {
+                                    GUI::LinkHealthHub &hub = GUI::LinkHealthHub::instance();
+                                    hub.for_dev(obj->get_dev_id()).ws_disconnected(GUI::LinkHealthHub::now_ms());
+                                    hub.apply(obj);
+                                } else {
+                                    obj->set_online_state(false);
+                                }
                             } else {
                                 event.SetInt(-1);
                                 BOOST_LOG_TRIVIAL(info) << "set_on_local_connect_fn: state = " << state;
