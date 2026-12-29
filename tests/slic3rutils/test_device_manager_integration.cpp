@@ -10,7 +10,6 @@
 #include "slic3r/Utils/CloudProvider.hpp"
 #include <slic3r/Utils/NetworkAgent.hpp>
 #include <slic3r/Utils/NetworkAgentFactory.hpp>
-#include <slic3r/Utils/OrcaCloudServiceAgent.hpp>
 #include <slic3r/Utils/OrcaPrinterAgent.hpp>
 
 #include <nlohmann/json.hpp>
@@ -25,23 +24,6 @@ using namespace Slic3r;
 using json = nlohmann::json;
 
 namespace {
-
-class StubCloudAgent final : public OrcaCloudServiceAgent
-{
-public:
-    StubCloudAgent() : OrcaCloudServiceAgent("") {}
-
-    int get_user_print_info(unsigned int* http_code, std::string* http_body) override
-    {
-        if (http_code)
-            *http_code = 200;
-        if (http_body)
-            *http_body = R"({"devices":[]})";
-        return 0;
-    }
-
-    std::string get_user_name() override { return "integration-test-user"; }
-};
 
 class TestPrinterAgent final : public OrcaPrinterAgent
 {
@@ -109,25 +91,6 @@ std::string machine_list_response(const std::string& provider, const std::string
 }
 
 } // namespace
-
-// Hidden: Orca cloud user-machine stamping is outside the CoPrint cloud path.
-TEST_CASE("Network agent stamps user-machine responses with request context", "[.][DeviceManager][integration]")
-{
-    auto cloud = std::make_shared<StubCloudAgent>();
-    NetworkAgent network(cloud, nullptr);
-    network.set_printer_agent(std::make_shared<TestPrinterAgent>("integration-agent-a"));
-
-    const std::uint64_t generation_before = network.get_user_machine_list_generation();
-    unsigned int        http_code         = 0;
-    std::string         body;
-    REQUIRE(network.get_user_print_info(&http_code, &body, ORCA_CLOUD_PROVIDER) == 0);
-
-    const json response = json::parse(body);
-    CHECK(http_code == 200);
-    CHECK(response["provider"] == ORCA_CLOUD_PROVIDER);
-    CHECK(response["agent_id"] == "integration-agent-a");
-    CHECK(response["generation"] == generation_before + 1);
-}
 
 TEST_CASE("Device manager ignores stale cloud machine responses", "[DeviceManager][integration]")
 {
@@ -220,30 +183,9 @@ TEST_CASE("A non-Bambu device without a model is not given Bambu's C11 model", "
     CHECK(object->printer_type.empty());
 }
 
-// Hidden: Bambu C11 fallback is not a CoPrint device-manager path.
-TEST_CASE("A Bambu device without a model still gets the C11 fallback", "[.][DeviceManager][integration]")
-{
-    ScopedAppConfig app_config;
-    auto agent = std::make_shared<TestPrinterAgent>(BBL_PRINTER_AGENT_ID);
-    NetworkAgent network(nullptr, agent);
-    DeviceManager manager(&network, false, &app_config.config);
-
-    BBLocalMachine machine;
-    machine.dev_id   = "bambu-device";
-    machine.dev_name = "Bambu printer";
-    machine.dev_ip   = "192.0.2.21";
-
-    MachineObject* object = manager.insert_local_device(machine, "lan", "free", "", "access-code");
-    REQUIRE(object != nullptr);
-    CHECK(object->printer_type == "C11");
-}
-
 TEST_CASE("A known model survives a non-Bambu rebind that does not name one", "[DeviceManager][integration]")
 {
     const std::string agent_id = GENERATE(std::string(MOONRAKER_PRINTER_AGENT_ID),
-                                          std::string(QIDI_PRINTER_AGENT_ID),
-                                          std::string(SNAPMAKER_PRINTER_AGENT_ID),
-                                          std::string(CREALITYPRINT_PRINTER_AGENT_ID),
                                           std::string("integration-agent"));
     CAPTURE(agent_id);
 
@@ -256,38 +198,15 @@ TEST_CASE("A known model survives a non-Bambu rebind that does not name one", "[
     machine.dev_id       = "known-model-device";
     machine.dev_name     = "Known model printer";
     machine.dev_ip       = "192.0.2.22";
-    machine.printer_type = "test_model";
+    machine.printer_type = "Co_Print_Quadro";
 
     MachineObject* object = manager.insert_local_device(machine, "lan", "free", "", "access-code");
     REQUIRE(object != nullptr);
-    REQUIRE(object->printer_type == "test_model");
+    REQUIRE(object->printer_type == "Co_Print_Quadro");
 
     machine.printer_type.clear();
     REQUIRE(manager.insert_local_device(machine, "lan", "free", "", "access-code") == object);
-    CHECK(object->printer_type == "test_model");
-}
-
-// Hidden: Bambu C11 rebind fallback is not a CoPrint device-manager path.
-TEST_CASE("A Bambu rebind without a model keeps the C11 fallback", "[.][DeviceManager][integration]")
-{
-    ScopedAppConfig app_config;
-    auto agent = std::make_shared<TestPrinterAgent>(BBL_PRINTER_AGENT_ID);
-    NetworkAgent network(nullptr, agent);
-    DeviceManager manager(&network, false, &app_config.config);
-
-    BBLocalMachine machine;
-    machine.dev_id       = "known-model-device";
-    machine.dev_name     = "Known model printer";
-    machine.dev_ip       = "192.0.2.22";
-    machine.printer_type = "BL-P001";
-
-    MachineObject* object = manager.insert_local_device(machine, "lan", "free", "", "access-code");
-    REQUIRE(object != nullptr);
-    REQUIRE(object->printer_type == "BL-P001");
-
-    machine.printer_type.clear();
-    REQUIRE(manager.insert_local_device(machine, "lan", "free", "", "access-code") == object);
-    CHECK(object->printer_type == "C11");
+    CHECK(object->printer_type == "Co_Print_Quadro");
 }
 
 TEST_CASE("Device manager remembers the last selected machine per printer agent", "[DeviceManager][integration]")

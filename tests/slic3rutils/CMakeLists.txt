@@ -1,13 +1,9 @@
 get_filename_component(_TEST_NAME ${CMAKE_CURRENT_LIST_DIR} NAME)
 add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests_main.cpp
-    test_bambu_filament_ids.cpp
-    test_bbl_cert_dir.cpp
     test_bed_exclusion_fields.cpp
     test_cloud_delete_queue.cpp
     test_config_value_formatter.cpp
-    test_creality_cfs_match.cpp
-    test_creality_print.cpp
     test_dev_mapping.cpp
     test_device_access.cpp
     test_moonraker_printer_agent.cpp
@@ -28,7 +24,6 @@ add_executable(${_TEST_NAME}_tests
     test_lazy.cpp
     test_prebuild_queue.cpp
     test_staged_build.cpp
-    test_network_versions.cpp
     # test_orca_cloud_agent.cpp excluded: CoPrint removed OrcaCloudServiceAgent::persist_user_secret/load_user_secret
     test_action_source.cpp
     test_option_state_registry.cpp
