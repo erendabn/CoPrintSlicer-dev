@@ -244,7 +244,7 @@ jobs:
           ./validator-bin/CoPrintSlicer_profile_validator -p "${{ github.workspace }}/resources/profiles" -s -l 2
   publish_test_results:
     name: Publish Test Results
-    needs: [unit_tests_linux_x86_64, unit_tests_linux_aarch64, unit_tests_windows_x64, unit_tests_windows_arm64, unit_tests_macos_arm64, unit_tests_flatpak_x86_64, unit_tests_flatpak_aarch64]
+    needs: [unit_tests_linux_x86_64, unit_tests_linux_aarch64, unit_tests_windows_x64, unit_tests_windows_arm64, unit_tests_macos_arm64]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -266,6 +266,7 @@ jobs:
         with:
           name: test-results-*
           failOnError: false
+  # Disabled: no Flatpak manifest/AppStream yet; re-enable when shipping on Flathub.
   flatpak:
     name: "Flatpak"
     container:
@@ -290,7 +291,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     # Don't run scheduled builds on forks; skip entirely on self-hosted runners
-    if: ${{ !cancelled() && !vars.SELF_HOSTED && (github.event_name != 'schedule' || github.repository == 'CoPrintSlicer/CoPrintSlicer') }}
+    if: ${{ false && (!cancelled() && !vars.SELF_HOSTED && (github.event_name != 'schedule' || github.repository == 'CoPrintSlicer/CoPrintSlicer')) }}
 
     runs-on: ${{ matrix.variant.runner }}
     env:
@@ -509,7 +510,7 @@ jobs:
   unit_tests_flatpak_x86_64:
     name: Flatpak x86_64
     needs: flatpak
-    if: ${{ !cancelled() && success() }}
+    if: false
     uses: ./.github/workflows/unit_tests_flatpak.yml
     with:
       os: ubuntu-24.04
@@ -517,7 +518,7 @@ jobs:
   unit_tests_flatpak_aarch64:
     name: Flatpak aarch64
     needs: flatpak
-    if: ${{ !cancelled() && success() }}
+    if: false
     uses: ./.github/workflows/unit_tests_flatpak.yml
     with:
       os: ubuntu-24.04-arm

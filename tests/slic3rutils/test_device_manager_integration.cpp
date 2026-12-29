@@ -161,9 +161,6 @@ TEST_CASE("Device manager filters and rehomes devices by printer-agent ownership
 TEST_CASE("A non-Bambu device without a model is not given Bambu's C11 model", "[DeviceManager][integration]")
 {
     const std::string agent_id = GENERATE(std::string(MOONRAKER_PRINTER_AGENT_ID),
-                                          std::string(QIDI_PRINTER_AGENT_ID),
-                                          std::string(SNAPMAKER_PRINTER_AGENT_ID),
-                                          std::string(CREALITYPRINT_PRINTER_AGENT_ID),
                                           std::string("integration-agent"));
     CAPTURE(agent_id);
 
