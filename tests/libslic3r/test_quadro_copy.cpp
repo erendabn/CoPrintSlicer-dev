@@ -4,7 +4,10 @@
 #include "libslic3r/QuadroFarm.hpp"
 #include "test_utils.hpp"
 
+#include <boost/filesystem.hpp>
+
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -310,7 +313,191 @@ TEST_CASE("Copy Mode names itself when a slice command is unsupported", "[Quadro
     REQUIRE_FALSE(quadro_copy_generate_gcode(file.string(), profile, gcode, error, nullptr));
     const std::string expected =
         "unsupported command SET_DUAL_CARRIAGE: carriage modes are owned by Copy Mode\n"
-        "unsupported command UNKNOWN_MACRO: macro or command with unknown semantics; Copy Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
+        "unsupported command UNKNOWN_MACRO: macro or command with unknown semantics; Copy Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on two heads";
     REQUIRE(error == expected);
     REQUIRE(error.find("Farm") == std::string::npos);
+}
+
+TEST_CASE("Engine modes take their title from quadro_mode_title", "[QuadroCopy][QuadroModeTitle]")
+{
+    REQUIRE(std::string(quadro_mode_title(QuadroProductionMode::Farm)) == "Farm Mode");
+    REQUIRE(std::string(quadro_mode_title(QuadroProductionMode::Copy)) == "Copy Mode");
+    REQUIRE(std::string(quadro_mode_title(QuadroProductionMode::Mirror)) == "Mirror Mode");
+    REQUIRE(std::string(quadro_mode_title(QuadroProductionMode::Normal)).empty());
+    REQUIRE(QuadroEngineCall().title == "Farm Mode");
+}
+
+namespace {
+
+struct FarmModeAllowance
+{
+    const char* file;
+    const char* function;
+    // Empty allows every literal in the function.
+    const char* literal;
+};
+
+bool is_ident(char c)
+{
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+bool names_farm_mode(const std::string& literal)
+{
+    std::string lower = literal;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    for (const std::string needle : {"farm mode", "farm panel"}) {
+        for (size_t at = lower.find(needle); at != std::string::npos; at = lower.find(needle, at + 1)) {
+            const size_t end = at + needle.size();
+            if (end == lower.size() || !is_ident(lower[end]))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Name of a function defined at column 0, or empty.
+std::string defined_function(const std::string& line)
+{
+    if (line.empty() || !std::isalpha(static_cast<unsigned char>(line[0])))
+        return {};
+    const size_t open = line.find('(');
+    if (open == std::string::npos)
+        return {};
+    size_t end = open;
+    while (end > 0 && line[end - 1] == ' ')
+        --end;
+    size_t begin = end;
+    while (begin > 0 && (is_ident(line[begin - 1]) || line[begin - 1] == ':'))
+        --begin;
+    return line.substr(begin, end - begin);
+}
+
+} // namespace
+
+TEST_CASE("Fixed Farm Mode text appears only in Farm-only functions", "[QuadroCopy][QuadroModeTitle]")
+{
+    const std::vector<FarmModeAllowance> allowed = {
+        {"libslic3r/QuadroFarm.cpp", "quadro_mode_title", "Farm Mode"},
+        {"libslic3r/QuadroFarm.cpp", "parse_layers", ""},
+        {"libslic3r/QuadroFarm.cpp", "quadro_farm_input_errors", ""},
+        {"libslic3r/QuadroFarm.cpp", "quadro_plan_farm", ""},
+        {"libslic3r/QuadroFarm.cpp", "quadro_rewrite_farm_file", ""},
+        {"libslic3r/QuadroFarm.cpp", "quadro_farm_build_unit", ""},
+        {"libslic3r/QuadroFarmEngine.cpp", "quadro_farm_generate_gcode", ""},
+        {"libslic3r/QuadroFarmEngine.cpp", "quadro_farm_preview_plan", ""},
+        {"libslic3r/GCode.cpp", "GCode::do_export", "Farm Mode could not write the G-code."},
+        {"libslic3r/PrintConfig.cpp", "PrintConfigDef::init_fff_params",
+         "Number of Farm Mode copies. Zero chooses the largest multiple of 4 that fits on the bed."},
+        {"slic3r/GUI/StartPrint/StartPrintDialog.cpp", "StartPrintDialog::apply_farm_printer_lock",
+         "Farm G-code is made for this printer. Change the printer in the Farm panel."},
+    };
+
+    // TEST_DATA_DIR is the absolute <repo>/tests/data baked in at build time.
+    const boost::filesystem::path root = boost::filesystem::path(TEST_DATA_DIR).parent_path().parent_path() / "src";
+    INFO("Source tree: " << root.string());
+    REQUIRE(boost::filesystem::is_directory(root));
+
+    std::vector<std::string> bad;
+    int seen = 0;
+    int scanned = 0;
+    bool read_farm = false;
+    bool read_plater = false;
+    for (boost::filesystem::recursive_directory_iterator it(root), end; it != end; ++it) {
+        if (!boost::filesystem::is_regular_file(it->path()))
+            continue;
+        const std::string ext = it->path().extension().string();
+        if (ext != ".cpp" && ext != ".hpp" && ext != ".h" && ext != ".c" && ext != ".cc" && ext != ".mm" && ext != ".inl")
+            continue;
+        const std::string text = read_all(it->path().string());
+        const std::string file = it->path().lexically_relative(root).generic_string();
+        ++scanned;
+        if (file == "libslic3r/QuadroFarm.cpp")
+            read_farm = text.find("quadro_mode_title(") != std::string::npos;
+        if (file == "slic3r/GUI/Plater.cpp")
+            read_plater = text.find("refresh_quadro_farm(") != std::string::npos;
+        if (!names_farm_mode(text))
+            continue;
+
+        std::string function;
+        int line_no = 1;
+        size_t i = 0;
+        bool line_start = true;
+        while (i < text.size()) {
+            if (line_start) {
+                line_start = false;
+                const size_t eol = text.find('\n', i);
+                const std::string line = text.substr(i, eol == std::string::npos ? std::string::npos : eol - i);
+                if (!line.empty() && line[0] == '}')
+                    function.clear();
+                else if (std::string name = defined_function(line); !name.empty())
+                    function = name;
+            }
+            const char c = text[i];
+            const char next = i + 1 < text.size() ? text[i + 1] : '\0';
+            if (c == '\n') {
+                ++line_no;
+                ++i;
+                line_start = true;
+            } else if (c == '/' && next == '/') {
+                while (i < text.size() && text[i] != '\n')
+                    ++i;
+            } else if (c == '/' && next == '*') {
+                i += 2;
+                while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) {
+                    if (text[i] == '\n')
+                        ++line_no;
+                    ++i;
+                }
+                i += 2;
+            } else if (c == '\'' && !(i > 0 && std::isdigit(static_cast<unsigned char>(text[i - 1])))) {
+                ++i;
+                while (i < text.size() && text[i] != '\'' && text[i] != '\n')
+                    i += text[i] == '\\' ? 2 : 1;
+                if (i < text.size() && text[i] == '\'')
+                    ++i;
+            } else if (c == '"') {
+                std::string literal;
+                const bool raw = i > 0 && text[i - 1] == 'R';
+                const size_t open = raw ? text.find('(', i) : std::string::npos;
+                if (raw && open != std::string::npos) {
+                    const std::string close = ")" + text.substr(i + 1, open - i - 1) + "\"";
+                    const size_t stop = text.find(close, open);
+                    const size_t last = stop == std::string::npos ? text.size() : stop;
+                    literal = text.substr(open + 1, last - open - 1);
+                    i = stop == std::string::npos ? text.size() : stop + close.size();
+                } else {
+                    ++i;
+                    while (i < text.size() && text[i] != '"' && text[i] != '\n') {
+                        if (text[i] == '\\' && i + 1 < text.size())
+                            literal += text[i++];
+                        literal += text[i++];
+                    }
+                    if (i < text.size() && text[i] == '"')
+                        ++i;
+                }
+                if (names_farm_mode(literal)) {
+                    ++seen;
+                    const bool ok = std::any_of(allowed.begin(), allowed.end(), [&](const FarmModeAllowance& a) {
+                        return file == a.file && function == a.function && (a.literal[0] == '\0' || literal == a.literal);
+                    });
+                    if (!ok)
+                        bad.push_back("src/" + file + ":" + std::to_string(line_no) + " in " + function + ": " + literal);
+                }
+                line_no += int(std::count(literal.begin(), literal.end(), '\n'));
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    std::string listed;
+    for (const std::string& entry : bad)
+        listed += "\n" + entry;
+    REQUIRE(scanned > 0);
+    REQUIRE(read_farm);
+    REQUIRE(read_plater);
+    INFO("Use quadro_mode_title() instead of a fixed Farm Mode or Farm panel literal:" << listed);
+    REQUIRE(bad.empty());
+    REQUIRE(seen > 0);
 }

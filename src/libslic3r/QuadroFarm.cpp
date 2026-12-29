@@ -514,6 +514,21 @@ const char* quadro_mode_to_string(QuadroProductionMode mode)
     return "normal";
 }
 
+// Marks the titles for translation extraction and keeps the raw English.
+#define L(s) (s)
+const char* quadro_mode_title(QuadroProductionMode mode)
+{
+    switch (mode) {
+    case QuadroProductionMode::Farm: return L("Farm Mode");
+    case QuadroProductionMode::Copy: return L("Copy Mode");
+    case QuadroProductionMode::Mirror: return L("Mirror Mode");
+    case QuadroProductionMode::DualColor:
+    case QuadroProductionMode::Normal: break;
+    }
+    return "";
+}
+#undef L
+
 bool quadro_mode_ready(QuadroProductionMode mode)
 {
     return mode == QuadroProductionMode::Normal || mode == QuadroProductionMode::Farm ||

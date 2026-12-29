@@ -19,7 +19,7 @@ static QuadroEngineCall copy_call(bool mirror = false)
     call.timed_preheat = true;
     call.omit_pa_when_unset = false;
     call.mirror = mirror;
-    call.title = mirror ? "Mirror Mode" : "Copy Mode";
+    call.title = quadro_mode_title(mirror ? QuadroProductionMode::Mirror : QuadroProductionMode::Copy);
     return call;
 }
 
@@ -38,7 +38,7 @@ QuadroFarmPlan quadro_copy_preview_plan(const QuadroMachineProfile& profile, con
 
 static bool rewrite_pair_file(const std::string& path, std::string& error, const QuadroFarmRewriteControl* control, bool mirror)
 {
-    const char* mode_name = mirror ? "Mirror Mode" : "Copy Mode";
+    const char* mode_name = quadro_mode_title(mirror ? QuadroProductionMode::Mirror : QuadroProductionMode::Copy);
     auto check_cancel = [&]() {
         if (control && control->cancel)
             control->cancel();

@@ -24,6 +24,8 @@ enum class QuadroProductionMode {
 
 QuadroProductionMode quadro_mode_from_string(const std::string& mode);
 const char*          quadro_mode_to_string(QuadroProductionMode mode);
+// Untranslated English name of an engine mode, such as "Copy Mode". Empty for other modes.
+const char*          quadro_mode_title(QuadroProductionMode mode);
 // Normal, Farm, Copy and Mirror produce G-code. Dual Color stays visible and blocks slicing.
 bool                 quadro_mode_ready(QuadroProductionMode mode);
 
@@ -290,7 +292,7 @@ struct QuadroEngineCall
     bool             timed_preheat = false;
     bool             omit_pa_when_unset = true;
     bool             mirror = false;
-    std::string      title = "Farm Mode";
+    std::string      title = quadro_mode_title(QuadroProductionMode::Farm);
 };
 
 bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMachineProfile& profile, const QuadroEngineCall& call,

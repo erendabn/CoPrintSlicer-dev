@@ -20,6 +20,7 @@ class ScalableButton;
 class StaticBox;
 class Label;
 class TextInput;
+class wxSizer;
 class wxStaticBitmap;
 class wxStaticText;
 
@@ -87,7 +88,8 @@ class QuadroFarmBox : public wxPanel
 public:
     QuadroFarmBox(wxWindow* parent);
     void sync(int count, int fit_count, const wxString& unit, const wxString& plate, const wxString& foundation,
-              bool foundation_warn, bool estimated, const wxString& note, bool empty_plate);
+              bool foundation_warn, bool estimated, const wxString& note, bool empty_plate,
+              QuadroProductionMode mode = QuadroProductionMode::Farm);
     void set_count_handler(std::function<void(int)> handler) { m_on_count = std::move(handler); }
 
 private:
@@ -97,7 +99,11 @@ private:
     void set_expanded(bool expanded, bool persist);
 
     StaticBox* m_title{nullptr};
+    ScalableButton* m_title_icon{nullptr};
+    Label* m_title_label{nullptr};
     wxPanel* m_content{nullptr};
+    wxSizer* m_copies{nullptr};
+    QuadroProductionMode m_mode{QuadroProductionMode::Farm};
     wxStaticText* m_estimated{nullptr};
     wxStaticText* m_note{nullptr};
     Button* m_minus{nullptr};
@@ -157,7 +163,8 @@ QuadroFarmFetchTarget quadro_farm_fetch_target();
 QuadroFarmFetchResult quadro_farm_fetch_files(const QuadroFarmFetchTarget& target, bool force = false);
 // Main thread: parse, ask for a mesh when several are saved, and store a successful download.
 bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& target, const QuadroFarmFetchResult& fetched,
-                             QuadroMachineProfile& out, wxString& status);
+                             QuadroMachineProfile& out, wxString& status,
+                             QuadroProductionMode mode = QuadroProductionMode::Farm);
 
 // After a freshness check: true when Farm G-code must be sliced again before export.
 bool quadro_farm_export_needs_reslice();
@@ -166,7 +173,10 @@ bool quadro_farm_export_needs_reslice();
 // Default mode "farm" and copies 0 keep the Farm name: copies come from the plate and job.
 std::string quadro_farm_gcode_stem(PartPlate* plate, const char* mode_tag = "farm", int copies = 0);
 
-wxString quadro_farm_error_label(const std::string& code, const std::string& fallback);
+// Translated quadro_mode_title().
+wxString quadro_mode_title_label(QuadroProductionMode mode);
+wxString quadro_farm_error_label(const std::string& code, const std::string& fallback,
+                                 QuadroProductionMode mode = QuadroProductionMode::Farm);
 wxString quadro_calib_status_text();
 
 }} // namespace Slic3r::GUI

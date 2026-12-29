@@ -5911,9 +5911,17 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         render_legend_color_arr_recommen(window_padding);
 
 
-    if (wxGetApp().plater() && wxGetApp().plater()->get_partplate_list().get_curr_plate() &&
-        wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_quadro_mode() == "farm") {
+    PartPlate* quadro_plate = wxGetApp().plater() ? wxGetApp().plater()->get_partplate_list().get_curr_plate() : nullptr;
+    const std::string quadro_mode = quadro_plate ? quadro_plate->get_quadro_mode() : std::string();
+    bool quadro_legend = quadro_mode == "farm";
+    if (quadro_mode_is_pair(quadro_mode)) {
         const QuadroFarmJob job = quadro_farm_get_job();
+        quadro_legend = job.plan.foundation_layers > 0 || job.profile.fingerprint == k_quadro_estimated_fingerprint ||
+                        quadro_calib_slice_is_estimated();
+    }
+    if (quadro_legend) {
+        const QuadroFarmJob job = quadro_farm_get_job();
+        const bool farm_legend = quadro_mode == "farm";
         int models = 0;
         PartPlate* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
         const Model& model = wxGetApp().plater()->model();
@@ -5931,13 +5939,15 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         const std::string foundation_line = job.plan.foundation_layers > 0
             ? into_u8(format_wxstr(_L("Foundation: %1% layers"), job.plan.foundation_layers))
             : std::string();
-        float farm_width = ImGui::CalcTextSize(farm_line.c_str()).x;
+        float farm_width = farm_legend ? ImGui::CalcTextSize(farm_line.c_str()).x : 0.f;
         if (!foundation_line.empty())
             farm_width = std::max(farm_width, ImGui::CalcTextSize(foundation_line.c_str()).x);
         ImGui::Dummy({ farm_width + window_padding * 4, window_padding });
-        ImGui::Dummy({ window_padding, window_padding });
-        ImGui::SameLine();
-        imgui.text(farm_line);
+        if (farm_legend) {
+            ImGui::Dummy({ window_padding, window_padding });
+            ImGui::SameLine();
+            imgui.text(farm_line);
+        }
         if (!foundation_line.empty()) {
             ImGui::Dummy({ window_padding, window_padding });
             ImGui::SameLine();

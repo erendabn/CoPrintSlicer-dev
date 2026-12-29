@@ -233,7 +233,7 @@ struct PlanOpt
     bool timed_preheat = false;
     bool omit_pa_when_unset = true;
     bool mirror = false;
-    std::string title = "Farm Mode";
+    std::string title = quadro_mode_title(QuadroProductionMode::Farm);
 };
 
 struct FarmPlan
@@ -526,8 +526,19 @@ double cfg_first(const std::map<std::string, std::string>& cfg, const std::strin
     return std::strtod(it->second.c_str(), nullptr);
 }
 
-bool load_slice(const std::string& path, SliceModel& model, Diags& diags, const std::string& title = "Farm Mode")
+std::string head_count_word(int heads)
 {
+    if (heads == 2)
+        return "two";
+    if (heads == 4)
+        return "four";
+    return std::to_string(heads);
+}
+
+bool load_slice(const std::string& path, SliceModel& model, Diags& diags,
+                const std::string& title = quadro_mode_title(QuadroProductionMode::Farm), int head_count = 4)
+{
+    const std::string heads_word = head_count_word(head_count);
     boost::nowide::ifstream in(path, std::ios::binary);
     if (!in) {
         diags.error("SLICE_MISSING", "cannot read sliced G-code");
@@ -649,7 +660,7 @@ bool load_slice(const std::string& path, SliceModel& model, Diags& diags, const 
         diags.error("SLICE_UNSUPPORTED_SETTING", "print_sequence = " + cfg["print_sequence"] + ": only by-layer print sequence is supported");
 
     const std::map<std::string, std::string> unsupported = {
-        {"M600", "filament change pauses one head; four synchronized heads cannot be paused per copy"},
+        {"M600", "filament change pauses one head; " + heads_word + " synchronized heads cannot be paused per copy"},
         {"PAUSE", "a pause parks only the active toolhead; parked/COPY carriages are not handled"},
         {"RESUME", "resume restores a single-toolhead state"},
         {"M601", "pause: see PAUSE"},
@@ -1041,7 +1052,7 @@ bool load_slice(const std::string& path, SliceModel& model, Diags& diags, const 
             else if (head.rfind("SET_PRESSURE_ADVANCE", 0) == 0)
                 lim = "pressure advance must only set ADVANCE once for the single print extruder";
             else
-                lim = "macro or command with unknown semantics; " + title + " cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
+                lim = "macro or command with unknown semantics; " + title + " cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on " + heads_word + " heads";
             err("SLICE_UNSUPPORTED_GCODE", "unsupported command " + head + ": " + lim);
         }
     }
@@ -1365,8 +1376,9 @@ bool apply_mirror_layout(const SliceModel& model, const QuadroMachineProfile& pr
 {
     if (!plan.o.mirror)
         return true;
+    const std::string title = quadro_mode_title(QuadroProductionMode::Mirror);
     if (plan.slots.size() != 1) {
-        diags.error("PLAN_MIRROR_LIMITS", "Mirror Mode needs one placed copy");
+        diags.error("PLAN_MIRROR_LIMITS", title + " needs one placed copy");
         return false;
     }
     const double ox0 = plan.offsets[0][0];
@@ -1381,7 +1393,7 @@ bool apply_mirror_layout(const SliceModel& model, const QuadroMachineProfile& pr
     const double width = xmax - xmin;
     const double span = 2.0 * width + need + ox0 - ox1;
     if (span > (ux1 - ux0) + 1e-9) {
-        diags.error("PLAN_DOES_NOT_FIT", "Mirror Mode copies do not fit the measured bed area");
+        diags.error("PLAN_DOES_NOT_FIT", title + " copies do not fit the measured bed area");
         return false;
     }
     const double placed_xmin = 0.5 * (ux0 + ux1) - 0.5 * span;
@@ -1641,7 +1653,8 @@ bool make_plan(const SliceModel& model, const QuadroMachineProfile& prof, int co
         const double M = plan.mirror_axis;
         const double need = c + o.head_margin;
         const double closest = (2.0 * M - xmax + ox1) - (xmax + ox0);
-        check("MIRROR_CLEARANCE", closest + 1e-9 >= need, "Mirror Mode heads would be closer than min_clearance + head_margin");
+        const std::string title = quadro_mode_title(QuadroProductionMode::Mirror);
+        check("MIRROR_CLEARANCE", closest + 1e-9 >= need, title + " heads would be closer than min_clearance + head_margin");
         const double t0_lo = xmin + ox0;
         const double t0_hi = xmax + ox0;
         const double t1_lo = 2.0 * M - xmax + ox1;
@@ -1649,7 +1662,7 @@ bool make_plan(const SliceModel& model, const QuadroMachineProfile& prof, int co
         const bool limits_ok =
             t0_lo >= prof.carriages[0].position_min - 1e-6 && t0_hi <= prof.carriages[0].position_max + 1e-6 &&
             t1_lo >= prof.carriages[1].position_min - 1e-6 && t1_hi <= prof.carriages[1].position_max + 1e-6;
-        check("MIRROR_LIMITS", limits_ok, "Mirror Mode carriage range is outside the limits");
+        check("MIRROR_LIMITS", limits_ok, title + " carriage range is outside the limits");
         for (int t : o.heads) {
             std::vector<double> xs;
             if (t == 1) {
@@ -2084,7 +2097,7 @@ struct FarmGenerator
             if (plan.o.mirror && !copy && tools[0] == 1 &&
                 mv.kind != "extrude" && mv.kind != "travel" && mv.kind != "wipe" &&
                 mv.kind != "retract" && mv.kind != "deretract" && mv.kind != "zmove")
-                throw std::runtime_error("Mirror Mode does not support move '" + mv.kind + "'");
+                throw std::runtime_error(std::string(quadro_mode_title(QuadroProductionMode::Mirror)) + " does not support move '" + mv.kind + "'");
             if (mv.kind == "retract" || mv.kind == "deretract") {
                 g1(nullptr, nullptr, nullptr, &mv.e, &mv.f);
                 for (int t : tools) {
@@ -2408,7 +2421,7 @@ static int foundation_layers_for(double head_delta, double layer_height, double 
 
 int quadro_farm_foundation_layers(double head_delta, double layer_height, double nozzle, int layer_count, std::string& error)
 {
-    return foundation_layers_for(head_delta, layer_height, nozzle, layer_count, error, "Farm Mode");
+    return foundation_layers_for(head_delta, layer_height, nozzle, layer_count, error, quadro_mode_title(QuadroProductionMode::Farm));
 }
 
 namespace {
@@ -2667,12 +2680,13 @@ bool quadro_engine_generate_gcode(const std::string& slice_path, const QuadroMac
 {
     Diags diags;
     SliceModel model;
-    if (!load_slice(slice_path, model, diags, call.title)) {
+    if (!load_slice(slice_path, model, diags, call.title, int(call.heads.size()))) {
         error = diags.all_errors().empty() ? "The sliced G-code could not be read." : diags.all_errors();
+        const std::string mirror_title = quadro_mode_title(QuadroProductionMode::Mirror);
         if (call.mirror && (error.find("arc") != std::string::npos || error.find("G2") != std::string::npos || error.find("G3") != std::string::npos))
-            error = "Mirror Mode does not support arc moves (G2/G3).";
+            error = mirror_title + " does not support arc moves (G2/G3).";
         else if (call.mirror && error.find("not supported") != std::string::npos)
-            error = "Mirror Mode rejected an unsupported command: " + error;
+            error = mirror_title + " rejected an unsupported command: " + error;
         return false;
     }
     if (profile.mesh.matrix.empty()) {
@@ -2727,7 +2741,8 @@ QuadroFarmPlan quadro_engine_preview_plan(const QuadroMachineProfile& profile, c
         return out;
     }
     if (footprint.empty()) {
-        out.errors.push_back({"SLICE_EMPTY", call.mirror ? "Mirror Mode needs one model on the plate." : "Copy Mode needs one model on the plate."});
+        const std::string title = quadro_mode_title(call.mirror ? QuadroProductionMode::Mirror : QuadroProductionMode::Copy);
+        out.errors.push_back({"SLICE_EMPTY", title + " needs one model on the plate."});
         return out;
     }
 

@@ -461,22 +461,35 @@ private:
 
 } // namespace
 
-wxString quadro_farm_error_label(const std::string& code, const std::string& fallback)
+wxString quadro_mode_title_label(QuadroProductionMode mode)
 {
-    if (code == "SLICE_EMPTY")
-        return _L("Farm Mode needs at least one model on the plate.");
+    const char* title = quadro_mode_title(mode);
+    return title[0] != '\0' ? _L(title) : wxString();
+}
+
+wxString quadro_farm_error_label(const std::string& code, const std::string& fallback, QuadroProductionMode mode)
+{
+    const bool pair = mode == QuadroProductionMode::Copy || mode == QuadroProductionMode::Mirror;
+    const wxString title = quadro_mode_title_label(pair ? mode : QuadroProductionMode::Farm);
+    if (code == "SLICE_EMPTY") {
+        // TRN %s is the production mode name, such as Copy Mode.
+        const wxString text = pair ? _L("%s needs one model on the plate.") : _L("%s needs at least one model on the plate.");
+        return format_wxstr(text, title);
+    }
     if (code == "SLICE_MULTI_OBJECT")
-        return _L("Each Farm model must have exactly one copy on the plate.");
+        return pair ? format_wxstr(_L("%s needs one model on the plate."), title)
+                    : _L("Each Farm model must have exactly one copy on the plate.");
     if (code == "SLICE_UNIT_SETTING" || code == "SLICE_UNIT_FIT")
         return from_u8(fallback);
     if (code == "SLICE_UNSUPPORTED_TOOL")
-        return _L("The model uses more than one colour. Farm Mode needs a single-colour model.");
+        return format_wxstr(_L("The model uses more than one colour. %s needs a single-colour model."), title);
     if (code == "PLAN_COUNT")
-        return _L("Farm Mode needs a multiple of 4 copies.");
+        return pair ? from_u8(fallback) : format_wxstr(_L("%s needs a multiple of 4 copies."), title);
     if (code == "PLAN_DOES_NOT_FIT" || code == "PLAN_BED_BOUNDS")
         return _L("That many copies of this model do not fit on the measured bed.");
     if (code == "PLAN_COPY_GAP" || code == "PLAN_COPY_CLEARANCE")
-        return _L("The copies or the four heads would be too close to each other.");
+        return pair ? _L("The copies or the two heads would be too close to each other.")
+                    : _L("The copies or the four heads would be too close to each other.");
     if (code == "PLAN_MIRROR_CLEARANCE")
         return _L("The Mirror heads would be too close to each other.");
     if (code == "PLAN_MIRROR_LIMITS")
@@ -486,17 +499,18 @@ wxString quadro_farm_error_label(const std::string& code, const std::string& fal
     if (code == "PROFILE_MESH_MISSING")
         return _L("The selected printer has no saved bed mesh. Run the bed mesh calibration and save it.");
     if (code == "PROFILE_MESH_AMBIGUOUS")
-        return _L("The printer has several saved bed meshes. Choose which one Farm Mode should use.");
+        return format_wxstr(_L("The printer has several saved bed meshes. Choose which one %s should use."), title);
     if (code == "PROFILE_OFFSETS_MISSING" || code == "PROFILE_OFFSETS_INVALID" || code == "PROFILE_OFFSETS_IMPLAUSIBLE" || code == "PROFILE_OFFSETS_REFERENCE")
         return _L("The printer has no usable tool offsets (bed_pin_offsets.json). Run the tool offset calibration.");
     if (code == "PROFILE_PRINTER_CFG" || code == "PROFILE_SECTION_MISSING" || code == "PROFILE_INCLUDE_MISSING" || code == "PROFILE_MACRO_MISSING" || code == "PROFILE_FAN_MISSING")
-        return _L("The printer config is missing a file Farm Mode needs (printer.cfg, an include, a carriage or a macro).");
+        return format_wxstr(_L("The printer config is missing a file %s needs (printer.cfg, an include, a carriage or a macro)."), title);
     if (code == "PROFILE_OFFLINE")
-        return _L("Farm Mode has not downloaded this printer's calibration yet. Connect the printer and select Farm again.");
+        return pair ? format_wxstr(_L("%1% has not downloaded this printer's calibration yet. Connect the printer and select %1% again."), title)
+                    : format_wxstr(_L("%s has not downloaded this printer's calibration yet. Connect the printer and select Farm again."), title);
     if (code == "MODE_NOT_READY")
         return _L("This production mode is not available yet.");
     if (code == "PLAN_LAYER_HEIGHT")
-        return _L("This layer height is not suitable for Farm Mode.");
+        return format_wxstr(_L("This layer height is not suitable for %s."), title);
     if (code == "PLAN_FOUNDATION_RANGE" || code == "PLAN_FOUNDATION")
         return from_u8(fallback);
     return from_u8(fallback);
@@ -844,15 +858,15 @@ QuadroFarmBox::QuadroFarmBox(wxWindow* parent)
     m_title->SetBackgroundColor(StateColor(std::pair<wxColour, int>(wxColour(248, 248, 248), StateColor::Normal)));
     m_title->SetBackgroundColor2(0xF1F1F1);
     auto* title_row = new wxBoxSizer(wxHORIZONTAL);
-    auto* farm_icon = new ScalableButton(m_title, wxID_ANY, "plate_imex_farm_mode");
-    auto* farm_label = new Label(m_title, _L("Farm"), LB_PROPAGATE_MOUSE_EVENT);
-    title_row->Add(farm_icon, 0, wxALIGN_CENTER | wxLEFT, FromDIP(8));
-    title_row->Add(farm_label, 0, wxALIGN_CENTER | wxLEFT, FromDIP(6));
+    m_title_icon = new ScalableButton(m_title, wxID_ANY, "plate_imex_farm_mode");
+    m_title_label = new Label(m_title, _L("Farm"), LB_PROPAGATE_MOUSE_EVENT);
+    title_row->Add(m_title_icon, 0, wxALIGN_CENTER | wxLEFT, FromDIP(8));
+    title_row->Add(m_title_label, 0, wxALIGN_CENTER | wxLEFT, FromDIP(6));
     title_row->SetMinSize(-1, FromDIP(30));
     m_title->SetSizer(title_row);
     auto toggle = [this](wxMouseEvent&) { set_expanded(!m_expanded, true); };
     m_title->Bind(wxEVT_LEFT_DOWN, toggle);
-    farm_icon->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { set_expanded(!m_expanded, true); });
+    m_title_icon->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { set_expanded(!m_expanded, true); });
 
     m_content = new wxPanel(this, wxID_ANY);
     m_content->SetBackgroundColour(wxGetApp().get_window_default_clr());
@@ -860,6 +874,7 @@ QuadroFarmBox::QuadroFarmBox(wxWindow* parent)
     m_estimated = new wxStaticText(m_content, wxID_ANY, _L("Estimated: no calibration"));
     m_estimated->SetForegroundColour(wxColour(180, 90, 0));
     auto* copies = new wxBoxSizer(wxHORIZONTAL);
+    m_copies = copies;
     auto* copies_label = new wxStaticText(m_content, wxID_ANY, _L("Copies"));
     const wxSize control_size = FromDIP(wxSize(28, 24));
     m_minus = new Button(m_content, "-");
@@ -941,6 +956,8 @@ void QuadroFarmBox::set_expanded(bool expanded, bool persist)
 
 void QuadroFarmBox::apply_count(int count)
 {
+    if (m_mode != QuadroProductionMode::Farm)
+        return;
     count = std::max(4, std::min(k_quadro_farm_count_cap, (count / 4) * 4));
     if (m_fit_count >= 4)
         count = std::min(count, m_fit_count);
@@ -953,7 +970,7 @@ void QuadroFarmBox::apply_count(int count)
 
 void QuadroFarmBox::commit_count_text()
 {
-    if (m_internal || m_count == nullptr)
+    if (m_internal || m_count == nullptr || m_mode != QuadroProductionMode::Farm)
         return;
     const wxString text = m_count->GetTextCtrl()->GetValue();
     long parsed = 0;
@@ -982,9 +999,16 @@ void QuadroFarmBox::refresh_count_buttons()
 }
 
 void QuadroFarmBox::sync(int count, int fit_count, const wxString& unit, const wxString& plate, const wxString& foundation,
-                         bool foundation_warn, bool estimated, const wxString& note, bool empty_plate)
+                         bool foundation_warn, bool estimated, const wxString& note, bool empty_plate, QuadroProductionMode mode)
 {
     m_internal = true;
+    if (mode != m_mode) {
+        m_mode = mode;
+        m_title_icon->SetBitmap_(into_u8(mode_icon(mode)));
+        m_title_label->SetLabel(mode_label(mode));
+        m_title->Layout();
+        m_content->GetSizer()->Show(m_copies, mode == QuadroProductionMode::Farm);
+    }
     m_empty_plate = empty_plate;
     m_fit_count = fit_count;
     if (count >= 4)
@@ -1191,7 +1215,7 @@ QuadroFarmFetchResult quadro_farm_fetch_files(const QuadroFarmFetchTarget& targe
 }
 
 bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& target, const QuadroFarmFetchResult& fetched,
-                             QuadroMachineProfile& out, wxString& status)
+                             QuadroMachineProfile& out, wxString& status, QuadroProductionMode mode)
 {
     auto use_cache = [&](const wxString& reason) {
         if (fetched.have_cache) {
@@ -1200,7 +1224,7 @@ bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& targ
             set_calib_status(QuadroCalibState::Unreachable, target.machine_id, 0, out.fetched_at);
             return true;
         }
-        status = quadro_farm_error_label("PROFILE_OFFLINE", {});
+        status = quadro_farm_error_label("PROFILE_OFFLINE", {}, mode);
         out = {};
         out.errors.push_back({"PROFILE_OFFLINE", into_u8(status)});
         set_calib_status(QuadroCalibState::Missing, target.machine_id, 0, {});
@@ -1223,10 +1247,12 @@ bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& targ
         wxArrayString choices;
         for (const std::string& name : profile.mesh_names)
             choices.Add(from_u8(name));
-        const int index = wxGetSingleChoiceIndex(_L("This printer has more than one saved bed mesh. Choose the mesh Farm Mode should use."),
-                                                  _L("Bed mesh"), choices, parent);
+        // TRN %s is the production mode name, such as Copy Mode.
+        const wxString prompt = format_wxstr(_L("This printer has more than one saved bed mesh. Choose the mesh %s should use."),
+                                             quadro_mode_title_label(mode));
+        const int index = wxGetSingleChoiceIndex(prompt, _L("Bed mesh"), choices, parent);
         if (index < 0) {
-            status = quadro_farm_error_label("PROFILE_MESH_AMBIGUOUS", {});
+            status = quadro_farm_error_label("PROFILE_MESH_AMBIGUOUS", {}, mode);
             out = profile;
             return false;
         }
@@ -1238,7 +1264,7 @@ bool quadro_farm_apply_fetch(wxWindow* parent, const QuadroFarmFetchTarget& targ
     if (!profile.ok) {
         const std::string code = profile.errors.empty() ? "PROFILE_SECTION_MISSING" : profile.errors.front().code;
         const std::string fallback = profile.errors.empty() ? std::string() : profile.errors.front().message;
-        status = quadro_farm_error_label(code, fallback);
+        status = quadro_farm_error_label(code, fallback, mode);
         out = std::move(profile);
         return false;
     }

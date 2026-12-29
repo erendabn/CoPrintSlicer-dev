@@ -3423,7 +3423,8 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
                                                : quadro_rewrite_copy_file(path, copy_error, &copy_control);
             if (!rewritten) {
                 boost::nowide::remove(path);
-                throw Slic3r::RuntimeError(copy_error.empty() ? std::string(mirror_mode ? "Mirror Mode could not write the G-code." : "Copy Mode could not write the G-code.") : copy_error);
+                const std::string copy_title = quadro_mode_title(mirror_mode ? QuadroProductionMode::Mirror : QuadroProductionMode::Copy);
+                throw Slic3r::RuntimeError(copy_error.empty() ? copy_title + " could not write the G-code." : copy_error);
             }
             if (result != nullptr) {
                 result->lines_ends.clear();

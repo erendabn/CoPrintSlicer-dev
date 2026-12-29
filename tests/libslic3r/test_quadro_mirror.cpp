@@ -432,7 +432,7 @@ TEST_CASE("Mirror Mode names itself when a slice command is unsupported", "[Quad
     REQUIRE_FALSE(quadro_mirror_generate_gcode(file.string(), profile, gcode, error, nullptr));
     const std::string expected =
         "unsupported command SET_DUAL_CARRIAGE: carriage modes are owned by Mirror Mode\n"
-        "unsupported command UNKNOWN_MACRO: macro or command with unknown semantics; Mirror Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on four heads";
+        "unsupported command UNKNOWN_MACRO: macro or command with unknown semantics; Mirror Mode cannot tell whether it moves the toolhead, extrudes or changes machine state, so it cannot be replicated safely on two heads";
     REQUIRE(error == expected);
     REQUIRE(error.find("Farm") == std::string::npos);
 }

@@ -10,6 +10,7 @@
 #include "../PartPlate.hpp"
 #include "../Plater.hpp"
 #include "../QuadroModeBar.hpp"
+#include "../format.hpp"
 #include "../../libslic3r/QuadroCalibCache.hpp"
 #include "../DeviceManager.hpp"
 #include "../DeviceCore/DevManager.h"
@@ -1758,10 +1759,12 @@ void StartPrintDialog::apply_farm_printer_lock()
     }
     PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
     const std::string mode = plate != nullptr ? plate->get_quadro_mode() : std::string();
+    const wxString panel = quadro_mode_title_label(quadro_mode_from_string(mode));
+    // TRN %s is the production mode name, such as Copy Mode.
     m_farm_printer_note->SetLabel(mode == "mirror"
-        ? _L("Mirror G-code is made for this printer. Change the printer in the Farm panel.")
+        ? format_wxstr(_L("Mirror G-code is made for this printer. Change the printer in the %s panel."), panel)
         : mode == "copy"
-        ? _L("Copy G-code is made for this printer. Change the printer in the Farm panel.")
+        ? format_wxstr(_L("Copy G-code is made for this printer. Change the printer in the %s panel."), panel)
         : _L("Farm G-code is made for this printer. Change the printer in the Farm panel."));
     m_farm_printer_note->Wrap(FromDIP(480));
     m_farm_printer_note->Show();
@@ -2488,11 +2491,9 @@ void StartPrintDialog::update_filament_mapping_hint()
     if (farm_printer_locked()) {
         PartPlate *plate = plate_for_dialog(m_plater, m_print_plate_idx);
         const std::string mode = plate != nullptr ? plate->get_quadro_mode() : std::string();
-        m_filament_hint->SetLabel(mode == "mirror"
-            ? _L("Mirror Mode uses every head as itself. Mapping is fixed.")
-            : mode == "copy"
-            ? _L("Copy Mode uses every head as itself. Mapping is fixed.")
-            : _L("Farm Mode uses every head as itself. Mapping is fixed."));
+        const QuadroProductionMode shown = quadro_mode_is_pair(mode) ? quadro_mode_from_string(mode) : QuadroProductionMode::Farm;
+        // TRN %s is the production mode name, such as Copy Mode.
+        m_filament_hint->SetLabel(format_wxstr(_L("%s uses every head as itself. Mapping is fixed."), quadro_mode_title_label(shown)));
         m_filament_hint->SetForegroundColour(Ui::accent());
         return;
     }
