@@ -107,7 +107,7 @@ TEST_CASE("Printer identity stays unknown when info is 404 and Klipper is not re
     CHECK(resolve_printer_identity(input) == PrinterIdentityKind::Unknown);
 }
 
-TEST_CASE("Printer identity treats extra extruders after info 404 as Quadro", "[PrinterIdentity]")
+TEST_CASE("Printer identity stays unknown for four extruders after info 404", "[PrinterIdentity]")
 {
     PrinterIdentityInput input = moonraker_ready();
     input.info_outcome  = CoprintInfoOutcome::NotFound;
@@ -116,7 +116,10 @@ TEST_CASE("Printer identity treats extra extruders after info 404 as Quadro", "[
     input.has_extruder2 = true;
     input.has_extruder3 = true;
 
-    CHECK(resolve_printer_identity(input) == PrinterIdentityKind::Quadro);
+    CHECK(resolve_printer_identity(input) == PrinterIdentityKind::Unknown);
+    const PrinterAddDecision decision = printer_add_decision(input);
+    CHECK_FALSE(decision.accept);
+    CHECK(decision.reject == PrinterAddReject::NotCompatible);
 }
 
 TEST_CASE("HTTP 404 from the info request is a missing endpoint", "[PrinterIdentity]")
@@ -147,8 +150,14 @@ TEST_CASE("Printer identity stays unknown when the info manufacturer is not Co P
     input.info_manufacturer_is_coprint = false;
     input.info_model                   = "Generic Klipper";
     input.has_extruder                 = true;
+    input.has_extruder1                = true;
+    input.has_extruder2                = true;
+    input.has_extruder3                = true;
 
     CHECK(resolve_printer_identity(input) == PrinterIdentityKind::Unknown);
+    const PrinterAddDecision decision = printer_add_decision(input);
+    CHECK_FALSE(decision.accept);
+    CHECK(decision.reject == PrinterAddReject::NotCompatible);
 }
 
 TEST_CASE("Empty and Moonraker printer types stay unknown", "[PrinterIdentity]")
@@ -232,13 +241,23 @@ TEST_CASE("Add accepts only a Quadro identity", "[PrinterIdentity]")
     CHECK_FALSE(printer_add_decision(chromaset).accept);
 
     PrinterIdentityInput fallback_quadro = moonraker_ready();
-    fallback_quadro.info_outcome  = CoprintInfoOutcome::NotFound;
-    fallback_quadro.has_extruder  = true;
-    fallback_quadro.has_extruder1 = true;
-    fallback_quadro.has_extruder2 = true;
-    fallback_quadro.has_extruder3 = true;
+    fallback_quadro.info_outcome                 = CoprintInfoOutcome::Ok;
+    fallback_quadro.info_manufacturer_is_coprint = true;
+    fallback_quadro.has_extruder                 = true;
+    fallback_quadro.has_extruder1                = true;
+    fallback_quadro.has_extruder2                = true;
+    fallback_quadro.has_extruder3                = true;
     CHECK(printer_add_decision(fallback_quadro).accept);
     CHECK(printer_add_decision(fallback_quadro).identity == PrinterIdentityKind::Quadro);
+
+    PrinterIdentityInput missing_four = moonraker_ready();
+    missing_four.info_outcome  = CoprintInfoOutcome::NotFound;
+    missing_four.has_extruder  = true;
+    missing_four.has_extruder1 = true;
+    missing_four.has_extruder2 = true;
+    missing_four.has_extruder3 = true;
+    CHECK_FALSE(printer_add_decision(missing_four).accept);
+    CHECK(printer_add_decision(missing_four).reject == PrinterAddReject::NotCompatible);
 }
 
 TEST_CASE("A registered Quadro stays Quadro when identity is unknown", "[PrinterIdentity][DeviceManager]")
@@ -264,6 +283,17 @@ TEST_CASE("A registered Quadro stays Quadro when identity is unknown", "[Printer
     CHECK(config.get_local_machines().at(machine.dev_id).printer_type == "Co_Print_Quadro");
     CHECK_FALSE(registered_printer_type_changed("Co_Print_Quadro", PrinterIdentityKind::Unknown));
     CHECK(registered_printer_type_after("Co_Print_Quadro", PrinterIdentityKind::Unknown) == "Co_Print_Quadro");
+
+    PrinterIdentityInput missing_info = moonraker_ready();
+    missing_info.info_outcome  = CoprintInfoOutcome::NotFound;
+    missing_info.has_extruder  = true;
+    missing_info.has_extruder1 = true;
+    missing_info.has_extruder2 = true;
+    missing_info.has_extruder3 = true;
+    const PrinterIdentityKind resolved = resolve_printer_identity(missing_info);
+    CHECK(resolved == PrinterIdentityKind::Unknown);
+    CHECK(registered_printer_type_after("Co_Print_Quadro", resolved) == "Co_Print_Quadro");
+    CHECK_FALSE(registered_printer_type_changed("Co_Print_Quadro", resolved));
 }
 
 TEST_CASE("A registered ChromaSet stays ChromaSet when identity is unknown", "[PrinterIdentity][DeviceManager]")

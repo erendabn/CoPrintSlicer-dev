@@ -96,18 +96,14 @@ void printer_identity_note_object(const std::string &object_name, PrinterIdentit
 
 PrinterIdentityKind resolve_printer_identity(const PrinterIdentityInput &input)
 {
-    if (input.info_outcome == CoprintInfoOutcome::Ok && input.info_manufacturer_is_coprint) {
-        const PrinterIdentityKind from_model = printer_identity_from_model_text(input.info_model);
-        if (printer_identity_is_definite(from_model))
-            return from_model;
-    }
+    // A missing Co Print endpoint, a failed info request, or another manufacturer
+    // is never identified from the extruder list.
+    if (input.info_outcome != CoprintInfoOutcome::Ok || !input.info_manufacturer_is_coprint)
+        return PrinterIdentityKind::Unknown;
 
-    // Timeout, connection failure, 5xx, and parse errors stay unknown.
-    if (input.info_outcome == CoprintInfoOutcome::Failed)
-        return PrinterIdentityKind::Unknown;
-    // A successful info response from another manufacturer is not a Co Print printer.
-    if (input.info_outcome == CoprintInfoOutcome::Ok && !input.info_manufacturer_is_coprint)
-        return PrinterIdentityKind::Unknown;
+    const PrinterIdentityKind from_model = printer_identity_from_model_text(input.info_model);
+    if (printer_identity_is_definite(from_model))
+        return from_model;
 
     if (!input.moonraker_answered || !input.klippy_ready || !input.objects_list_available)
         return PrinterIdentityKind::Unknown;

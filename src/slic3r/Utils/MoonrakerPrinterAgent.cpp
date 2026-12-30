@@ -1777,10 +1777,11 @@ bool MoonrakerPrinterAgent::fetch_device_info(const std::string&           base_
         identity.info_outcome == CoprintInfoOutcome::Ok &&
         identity.info_manufacturer_is_coprint &&
         printer_identity_is_definite(printer_identity_from_model_text(identity.info_model));
-    const bool info_blocks_fallback =
-        identity.info_outcome == CoprintInfoOutcome::Failed ||
-        (identity.info_outcome == CoprintInfoOutcome::Ok && !identity.info_manufacturer_is_coprint);
-    if (!info_named_model && !info_blocks_fallback) {
+    const bool coprint_model_missing =
+        identity.info_outcome == CoprintInfoOutcome::Ok &&
+        identity.info_manufacturer_is_coprint &&
+        !info_named_model;
+    if (coprint_model_missing) {
         nlohmann::json objects_json;
         if (get_json(join_url(base_url, "/printer/objects/list"), api_key, cancelled, objects_json, identity_error)) {
             nlohmann::json objects_result = objects_json.contains("result") ? objects_json["result"] : objects_json;
