@@ -2540,6 +2540,9 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
                 if (this->available_objects.count("gcode_move") != 0) {
                     subscribe_objects.insert("gcode_move");
                 }
+                if (this->available_objects.count("idle_timeout") != 0) {
+                    subscribe_objects.insert("idle_timeout");
+                }
 
                 for (const auto& name : this->available_objects) {
                     if (name == "extruder" || name.rfind("extruder", 0) == 0) {
@@ -2561,6 +2564,7 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
                 subscribe_objects.insert("display_status");
                 subscribe_objects.insert("gcode_move");
                 subscribe_objects.insert("fan");      // Try to subscribe to fan as fallback
+                subscribe_objects.insert("idle_timeout");
             }
 
             // Queried before the subscription, so the first status push already carries the storage state
@@ -2694,6 +2698,11 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
     }
 }
 
+void MoonrakerPrinterAgent::ingest_websocket_message(const std::string& dev_id, const std::string& payload)
+{
+    handle_ws_message(dev_id, payload);
+}
+
 void MoonrakerPrinterAgent::handle_ws_message(const std::string& dev_id, const std::string& payload)
 {
     auto json = nlohmann::json::parse(payload, nullptr, false);
@@ -2759,12 +2768,14 @@ void MoonrakerPrinterAgent::handle_ws_message(const std::string& dev_id, const s
         } else if (method == "notify_klippy_ready") {
             nlohmann::json updates;
             updates["print_stats"]["state"] = "standby";
+            updates["__klippy_state"] = "ready";
             update_status_cache(updates);
             updated     = true;
             is_critical = true; // Klippy events are critical
         } else if (method == "notify_klippy_shutdown") {
             nlohmann::json updates;
             updates["print_stats"]["state"] = "error";
+            updates["__klippy_state"] = "shutdown";
             update_status_cache(updates);
             updated     = true;
             is_critical = true; // Klippy events are critical
@@ -2774,6 +2785,7 @@ void MoonrakerPrinterAgent::handle_ws_message(const std::string& dev_id, const s
             // Klippy disconnected - update status to reflect disconnect state
             nlohmann::json updates;
             updates["print_stats"]["state"] = "error";
+            updates["__klippy_state"] = "disconnected";
             update_status_cache(updates);
             updated     = true;
             is_critical = true; // Klippy events are critical
@@ -2828,7 +2840,7 @@ void MoonrakerPrinterAgent::handle_ws_message(const std::string& dev_id, const s
                     status_cache.erase("__file_metadata");
                 }
             }
-            if (current_filename != m_last_metadata_filename && m_metadata_retry_count < 3) {
+            if (!device_info.base_url.empty() && current_filename != m_last_metadata_filename && m_metadata_retry_count < 3) {
                 nlohmann::json file_meta;
                 std::string    meta_error;
                 if (fetch_file_metadata(device_info.base_url, device_info.api_key, current_filename, file_meta, meta_error)) {
@@ -2941,6 +2953,17 @@ nlohmann::json MoonrakerPrinterAgent::build_print_payload_locked() const
         state = map_moonraker_state(status_cache["print_stats"]["state"].get<std::string>());
     }
     payload["print"]["gcode_state"] = state;
+    if (status_cache.contains("print_stats") && status_cache["print_stats"].contains("state") &&
+        status_cache["print_stats"]["state"].is_string()) {
+        payload["print"]["moonraker_print_state"] = status_cache["print_stats"]["state"].get<std::string>();
+    }
+    if (status_cache.contains("__klippy_state") && status_cache["__klippy_state"].is_string()) {
+        payload["print"]["klippy_state"] = status_cache["__klippy_state"].get<std::string>();
+    }
+    if (status_cache.contains("idle_timeout") && status_cache["idle_timeout"].is_object() &&
+        status_cache["idle_timeout"].contains("state") && status_cache["idle_timeout"]["state"].is_string()) {
+        payload["print"]["idle_state"] = status_cache["idle_timeout"]["state"].get<std::string>();
+    }
 
     // Map Moonraker state to Bambu stage numbers
     int mc_print_stage = 0;
@@ -2983,6 +3006,27 @@ nlohmann::json MoonrakerPrinterAgent::build_print_payload_locked() const
             home_flag |= 4; // bit 2
     }
     payload["print"]["home_flag"] = home_flag;
+    if (status_cache.contains("toolhead") && status_cache["toolhead"].is_object()) {
+        const auto& toolhead = status_cache["toolhead"];
+        if (toolhead.contains("homed_axes") && toolhead["homed_axes"].is_string()) {
+            payload["print"]["homed_axes"] = toolhead["homed_axes"].get<std::string>();
+        }
+        if (toolhead.contains("extruder") && toolhead["extruder"].is_string()) {
+            const std::string extruder_name = toolhead["extruder"].get<std::string>();
+            int active = -1;
+            if (extruder_name == "extruder" || extruder_name == "extruder0") {
+                active = 0;
+            } else if (extruder_name.rfind("extruder", 0) == 0 && extruder_name.size() > 8) {
+                try {
+                    active = std::stoi(extruder_name.substr(8));
+                } catch (...) {
+                    active = -1;
+                }
+            }
+            if (active >= 0 && active < 4)
+                payload["print"]["active_extruder"] = active;
+        }
+    }
 
     // Moonraker doesn't provide temperature ranges via API - use hardcoded defaults
     payload["print"]["nozzle_temp_range"] = {100, 370}; // Typical Klipper range
@@ -3226,6 +3270,20 @@ nlohmann::json MoonrakerPrinterAgent::build_print_payload_locked() const
         status_cache["print_stats"].contains("print_duration") &&
         status_cache["print_stats"]["print_duration"].is_number())
         print_duration = status_cache["print_stats"]["print_duration"].get<double>();
+
+    payload["print"]["print_duration"] = print_duration;
+    if (status_cache.contains("print_stats") && status_cache["print_stats"].is_object() &&
+        status_cache["print_stats"].contains("filament_used") &&
+        status_cache["print_stats"]["filament_used"].is_number()) {
+        payload["print"]["filament_used"] = status_cache["print_stats"]["filament_used"].get<double>();
+    }
+    if (status_cache.contains("virtual_sdcard") && status_cache["virtual_sdcard"].is_object()) {
+        const auto& vsd = status_cache["virtual_sdcard"];
+        if (vsd.contains("progress") && vsd["progress"].is_number())
+            payload["print"]["virtual_progress"] = vsd["progress"].get<double>();
+        if (vsd.contains("file_position") && vsd["file_position"].is_number())
+            payload["print"]["file_position"] = vsd["file_position"].get<double>();
+    }
 
     if (slicer_estimated > 0) {
         const int remaining_seconds = std::max(0, slicer_estimated - static_cast<int>(std::round(std::max(0.0, print_duration))));

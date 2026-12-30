@@ -86,6 +86,9 @@ public:
     bool fetch_gcode_metadata(const std::string& filename, nlohmann::json& metadata_out, std::string& error, int timeout_ms = 15000);
     bool is_websocket_connected() const { return ws_connected.load(); }
 
+    // Feeds a Moonraker websocket payload through the same cache/push_status path as a live message.
+    void ingest_websocket_message(const std::string& dev_id, const std::string& payload);
+
 protected:
     struct MoonrakerDeviceInfo
     {

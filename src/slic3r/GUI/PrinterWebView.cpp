@@ -34,6 +34,7 @@
 #include "slic3r/GUI/DeviceDashboard/DeviceDashboardPage.hpp"
 #include "slic3r/GUI/DeviceDashboard/PrinterOfflineOverlay.hpp"
 #include "slic3r/GUI/DeviceDashboard/LinkHealth.hpp"
+#include "slic3r/GUI/DeviceDashboard/DashboardTelemetry.hpp"
 #include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
 #include "slic3r/GUI/DeviceDashboard/panels/CameraPanel.hpp"
 #include "slic3r/GUI/DeviceDashboard/FilamentSelectDialog.hpp"
@@ -2175,52 +2176,10 @@ wxString moonraker_thumbnail_url_from_metadata(const nlohmann::json &metadata, c
     return from_u8(base + "/server/files/gcodes/" + url_encode_path_preserving_slashes(relative_path));
 }
 
-int active_tool_index_from_moonraker_extruder(const std::string &extruder)
-{
-    const std::string name = to_lower_ascii(extruder);
-    if (name.empty())
-        return -1;
-    if (name == "extruder" || name == "extruder0")
-        return 0;
-
-    static const std::string prefix = "extruder";
-    if (name.rfind(prefix, 0) != 0 || name.size() <= prefix.size())
-        return -1;
-
-    std::string suffix = name.substr(prefix.size());
-    if (!suffix.empty() && (suffix.front() == '_' || suffix.front() == '-'))
-        suffix.erase(suffix.begin());
-    if (suffix.empty())
-        return 0;
-    if (suffix.find_first_not_of("0123456789") != std::string::npos)
-        return -1;
-
-    const int index = std::stoi(suffix);
-    return index >= 0 && index < DeviceDashboard::MaxDashboardTools ? index : -1;
-}
-
-bool moonraker_fan_percent_from_json(const nlohmann::json &fan_obj, int &out_percent)
-{
-    if (!fan_obj.is_object())
-        return false;
-
-    if (fan_obj.contains("speed") && fan_obj["speed"].is_number()) {
-        const double speed = fan_obj["speed"].get<double>();
-        const int pwm = speed <= 1.0
-            ? static_cast<int>(speed * 255.0 + 0.5)
-            : static_cast<int>(speed + 0.5);
-        out_percent = std::clamp(static_cast<int>(std::round(pwm / 2.55)), 0, 100);
-        return true;
-    }
-
-    if (fan_obj.contains("power") && fan_obj["power"].is_number()) {
-        const int pwm = static_cast<int>(fan_obj["power"].get<double>() * 255.0 + 0.5);
-        out_percent = std::clamp(static_cast<int>(std::round(pwm / 2.55)), 0, 100);
-        return true;
-    }
-
-    return false;
-}
+using DeviceDashboard::moonraker_compute_remaining_seconds;
+using DeviceDashboard::moonraker_compute_total_estimate_seconds;
+using DeviceDashboard::moonraker_file_progress_fraction;
+using DeviceDashboard::moonraker_slicer_remaining_seconds;
 
 wxString clean_moonraker_print_filename(wxString name)
 {
@@ -2245,77 +2204,6 @@ wxString clean_moonraker_print_filename(wxString name)
     while (name.StartsWith("/"))
         name = name.Mid(1);
     return name;
-}
-
-bool moonraker_json_number_value(const nlohmann::json &object, std::initializer_list<const char *> keys, double &value)
-{
-    if (!object.is_object())
-        return false;
-    for (const char *key : keys) {
-        if (object.contains(key) && object[key].is_number()) {
-            value = object[key].get<double>();
-            return true;
-        }
-    }
-    return false;
-}
-
-int moonraker_remaining_from_ratio(double print_duration_seconds, double fraction_done)
-{
-    if (print_duration_seconds <= 0.0 || fraction_done <= 0.0 || fraction_done >= 1.0)
-        return -1;
-    return std::max(0, static_cast<int>(std::round(print_duration_seconds / fraction_done - print_duration_seconds)));
-}
-
-double moonraker_file_progress_fraction(double virtual_progress,
-                                     double file_position,
-                                     double gcode_start_byte,
-                                     double gcode_end_byte)
-{
-    if (gcode_end_byte > gcode_start_byte && file_position >= 0.0) {
-        if (file_position <= gcode_start_byte)
-            return 0.0;
-        if (file_position >= gcode_end_byte)
-            return 1.0;
-        return (file_position - gcode_start_byte) / (gcode_end_byte - gcode_start_byte);
-    }
-    return std::clamp(virtual_progress, 0.0, 1.0);
-}
-
-// Mainsail Estimate: average of File and Filament remaining. Fallback only
-// when the slicer did not write estimated_time.
-int moonraker_compute_remaining_seconds(double print_duration_seconds,
-                                        double file_progress,
-                                        double filament_used,
-                                        double filament_total)
-{
-    const int file_remaining = moonraker_remaining_from_ratio(print_duration_seconds, file_progress);
-    const int filament_remaining = (filament_total > 0.0 && filament_used > 0.0 && filament_used < filament_total)
-        ? moonraker_remaining_from_ratio(print_duration_seconds, filament_used / filament_total)
-        : -1;
-    if (file_remaining > 0 && filament_remaining > 0)
-        return (file_remaining + filament_remaining) / 2;
-    if (file_remaining > 0)
-        return file_remaining;
-    if (filament_remaining > 0)
-        return filament_remaining;
-    return -1;
-}
-
-int moonraker_compute_total_estimate_seconds(double print_duration_seconds, int remaining_seconds)
-{
-    if (print_duration_seconds > 0.0 && remaining_seconds > 0)
-        return static_cast<int>(std::round(print_duration_seconds)) + remaining_seconds;
-    if (print_duration_seconds > 0.0)
-        return static_cast<int>(std::round(print_duration_seconds));
-    return -1;
-}
-
-int moonraker_slicer_remaining_seconds(int slicer_estimated, double print_duration)
-{
-    if (slicer_estimated <= 0)
-        return -1;
-    return std::max(0, slicer_estimated - static_cast<int>(std::round(std::max(0.0, print_duration))));
 }
 
 wxString active_file_name_text(const MachineObject *obj);
@@ -6993,113 +6881,80 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                     coprint_identity_from_info_json(coprint_info, detected_coprint_name, detected_coprint_type);
                 }
             }
-            for (int i = 0; i < 4; ++i) {
-                const std::string object_name = i == 0 ? "extruder" : "extruder" + std::to_string(i);
-                if (!status.contains(object_name) || !status[object_name].is_object())
-                    continue;
-                const auto &tool = status[object_name];
-                const bool has_temperature = tool.contains("temperature") && tool["temperature"].is_number();
-                const bool has_target = tool.contains("target") && tool["target"].is_number();
-                if (!has_temperature && !has_target)
-                    continue;
-
-                moonraker_tool_count = std::max(moonraker_tool_count, i + 1);
-                if (has_temperature) {
-                    m_moonraker_nozzle_current[i] = tool["temperature"].get<double>();
-                    got_any = true;
-                }
-                if (has_target) {
-                    m_moonraker_nozzle_target[i] = tool["target"].get<double>();
-                    got_any = true;
+            nlohmann::json fan_status_storage;
+            const nlohmann::json *fan_status = &status;
+            if (!fan_body.empty()) {
+                auto parsed_fan = nlohmann::json::parse(fan_body, nullptr, false, true);
+                if (!parsed_fan.is_discarded()) {
+                    if (parsed_fan.contains("result"))
+                        parsed_fan = parsed_fan["result"];
+                    if (parsed_fan.is_object() && parsed_fan.contains("status") && parsed_fan["status"].is_object()) {
+                        fan_status_storage = parsed_fan["status"];
+                        fan_status = &fan_status_storage;
+                    }
                 }
             }
+
+            const DeviceDashboard::DashboardTelemetry telemetry =
+                DeviceDashboard::dashboard_telemetry_from_moonraker_objects(status, fan_status);
+
+            for (int i = 0; i < 4; ++i) {
+                if (!telemetry.nozzles[i].available)
+                    continue;
+                moonraker_tool_count = std::max(moonraker_tool_count, i + 1);
+                if (status.contains(i == 0 ? "extruder" : "extruder" + std::to_string(i))) {
+                    const auto &tool = status[i == 0 ? "extruder" : "extruder" + std::to_string(i)];
+                    if (tool.contains("temperature") && tool["temperature"].is_number())
+                        m_moonraker_nozzle_current[i] = telemetry.nozzles[i].current;
+                    if (tool.contains("target") && tool["target"].is_number())
+                        m_moonraker_nozzle_target[i] = telemetry.nozzles[i].target;
+                }
+            }
+            moonraker_tool_count = telemetry.tool_count;
+            got_any = telemetry.got_any;
+            active_tool_index = telemetry.active_tool;
 
             upgrade_placeholder_identity(detected_coprint_name, detected_coprint_type, moonraker_tool_count);
 
-            if (status.contains("toolhead") && status["toolhead"].is_object()) {
-                const auto &toolhead = status["toolhead"];
-                if (toolhead.contains("extruder") && toolhead["extruder"].is_string()) {
-                    active_tool_index = active_tool_index_from_moonraker_extruder(toolhead["extruder"].get<std::string>());
-                    got_any = got_any || active_tool_index >= 0;
-                }
-            }
+            update_dashboard_homing(telemetry.gcode_busy, telemetry.got_idle_timeout);
 
-            bool got_idle_timeout = false;
-            bool gcode_busy = false;
-            if (status.contains("idle_timeout") && status["idle_timeout"].is_object()) {
-                const auto &idle = status["idle_timeout"];
-                if (idle.contains("state") && idle["state"].is_string()) {
-                    got_idle_timeout = true;
-                    gcode_busy = to_lower_ascii(idle["state"].get<std::string>()) == "printing";
-                }
-            }
-            update_dashboard_homing(gcode_busy, got_idle_timeout);
-
-            if (status.contains("heater_bed") && status["heater_bed"].is_object()) {
-                const auto &bed = status["heater_bed"];
-                if (bed.contains("temperature") && bed["temperature"].is_number()) {
-                    m_moonraker_bed_current = bed["temperature"].get<double>();
-                    got_any = true;
-                }
-                if (bed.contains("target") && bed["target"].is_number()) {
-                    m_moonraker_bed_target = bed["target"].get<double>();
-                    got_any = true;
+            if (telemetry.bed_available) {
+                if (status.contains("heater_bed") && status["heater_bed"].is_object()) {
+                    const auto &bed = status["heater_bed"];
+                    if (bed.contains("temperature") && bed["temperature"].is_number())
+                        m_moonraker_bed_current = telemetry.bed_current;
+                    if (bed.contains("target") && bed["target"].is_number())
+                        m_moonraker_bed_target = telemetry.bed_target;
                 }
             }
 
             DeviceDashboard::PrintJobState moonraker_print_job;
-            bool got_print_state = false;
-            double print_duration = 0.0;
-            double filament_used = 0.0;
+            bool got_print_state = telemetry.got_print_state;
+            double print_duration = telemetry.print_duration;
+            double filament_used = telemetry.filament_used;
             double filament_total = 0.0;
-            double file_position = -1.0;
+            double file_position = telemetry.file_position;
             double gcode_start_byte = 0.0;
             double gcode_end_byte = 0.0;
-            double virtual_progress = 0.0;
+            double virtual_progress = telemetry.virtual_progress;
             int slicer_estimated = 0;
-            if (status.contains("print_stats") && status["print_stats"].is_object()) {
-                const auto &print_stats = status["print_stats"];
-                wxString print_state;
-                if (print_stats.contains("state") && print_stats["state"].is_string())
-                    print_state = from_u8(print_stats["state"].get<std::string>()).Lower();
-
-                moonraker_print_job.has_active_job = print_state == "printing" || print_state == "paused"
-                    || print_state == "pausing";
-                got_print_state = !print_state.empty();
-                if (print_state == "paused" || print_state == "pausing")
-                    moonraker_print_job.state = DeviceDashboard::PrintCommandState::Paused;
-                else if (print_state == "printing")
-                    moonraker_print_job.state = DeviceDashboard::PrintCommandState::Printing;
-                if (moonraker_print_job.has_active_job) {
-                    if (print_stats.contains("filename") && print_stats["filename"].is_string())
-                        moonraker_print_job.file_name = clean_moonraker_print_filename(from_u8(print_stats["filename"].get<std::string>()));
-                    if (print_stats.contains("print_duration") && print_stats["print_duration"].is_number())
-                        print_duration = print_stats["print_duration"].get<double>();
-                    if (print_stats.contains("filament_used") && print_stats["filament_used"].is_number())
-                        filament_used = print_stats["filament_used"].get<double>();
-                    if (print_stats.contains("info") && print_stats["info"].is_object()) {
-                        const auto &info = print_stats["info"];
-                        double value = 0.0;
-                        if (moonraker_json_number_value(info, {"current_layer", "current_layer_num", "layer", "layer_num"}, value))
-                            moonraker_print_job.current_layer = std::max(0, static_cast<int>(value));
-                        if (moonraker_json_number_value(info, {"total_layer", "total_layers", "total_layer_num", "layer_count", "layers"}, value))
-                            moonraker_print_job.total_layers = std::max(0, static_cast<int>(value));
-                    }
-                    moonraker_print_job.thumbnail_url = obj->slice_info != nullptr ? from_u8(obj->slice_info->thumbnail_url) : wxString();
-                    got_any = true;
-                }
+            moonraker_print_job.has_active_job = telemetry.has_active_job;
+            if (telemetry.job_state == "paused" || telemetry.job_state == "pausing")
+                moonraker_print_job.state = DeviceDashboard::PrintCommandState::Paused;
+            else if (telemetry.job_state == "printing")
+                moonraker_print_job.state = DeviceDashboard::PrintCommandState::Printing;
+            if (moonraker_print_job.has_active_job) {
+                if (!telemetry.file_name.empty())
+                    moonraker_print_job.file_name = from_u8(telemetry.file_name);
+                moonraker_print_job.current_layer = telemetry.current_layer;
+                moonraker_print_job.total_layers = telemetry.total_layers;
+                moonraker_print_job.thumbnail_url = obj->slice_info != nullptr ? from_u8(obj->slice_info->thumbnail_url) : wxString();
             }
 
             if (moonraker_print_job.has_active_job) {
                 if (status.contains("virtual_sdcard") && status["virtual_sdcard"].is_object()) {
-                    const auto &virtual_sdcard = status["virtual_sdcard"];
-                    if (virtual_sdcard.contains("progress") && virtual_sdcard["progress"].is_number())
-                        virtual_progress = std::clamp(virtual_sdcard["progress"].get<double>(), 0.0, 1.0);
-                    if (virtual_sdcard.contains("file_position") && virtual_sdcard["file_position"].is_number())
-                        file_position = virtual_sdcard["file_position"].get<double>();
                     if (virtual_progress > 0.0)
-                        moonraker_print_job.progress_percent = std::clamp(
-                            static_cast<int>(std::round(virtual_progress * 100.0)), 0, 100);
+                        moonraker_print_job.progress_percent = telemetry.progress_percent;
                     else
                         moonraker_print_job.progress_percent = std::clamp(obj->mc_print_percent, 0, 100);
                 } else {
@@ -7176,46 +7031,10 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                 m_moonraker_print_job = moonraker_print_job;
             }
 
-            nlohmann::json fan_status_storage;
-            const nlohmann::json *fan_status = &status;
-            if (!fan_body.empty()) {
-                auto parsed_fan = nlohmann::json::parse(fan_body, nullptr, false, true);
-                if (!parsed_fan.is_discarded()) {
-                    if (parsed_fan.contains("result"))
-                        parsed_fan = parsed_fan["result"];
-                    if (parsed_fan.is_object() && parsed_fan.contains("status") && parsed_fan["status"].is_object()) {
-                        fan_status_storage = parsed_fan["status"];
-                        fan_status = &fan_status_storage;
-                    }
-                }
-            }
-
-            int standard_fan_percent = 0;
-            bool has_standard_fan = false;
-            if (fan_status->contains("fan") && (*fan_status)["fan"].is_object())
-                has_standard_fan = moonraker_fan_percent_from_json((*fan_status)["fan"], standard_fan_percent);
-
             for (int i = 0; i < 4; ++i) {
-                const std::string object_name = "fan_generic fan_t" + std::to_string(i);
-                int fan_percent = 0;
-                if (fan_status->contains(object_name) && (*fan_status)[object_name].is_object() &&
-                    moonraker_fan_percent_from_json((*fan_status)[object_name], fan_percent)) {
-                    m_moonraker_fan_percent[i] = fan_percent;
-                    m_moonraker_fan_available[i] = true;
-                    got_any = true;
-                } else {
-                    m_moonraker_fan_available[i] = false;
-                }
-            }
-
-            // Single-tool Klipper printers expose [fan] as "fan", not fan_generic fan_t0.
-            if (has_standard_fan) {
-                const int tool_index = active_tool_index >= 0 ? active_tool_index : 0;
-                if (!m_moonraker_fan_available[tool_index] || m_moonraker_fan_percent[tool_index] == 0) {
-                    m_moonraker_fan_percent[tool_index] = standard_fan_percent;
-                    m_moonraker_fan_available[tool_index] = true;
-                    got_any = true;
-                }
+                if (telemetry.fans[i].available)
+                    m_moonraker_fan_percent[i] = telemetry.fans[i].percent;
+                m_moonraker_fan_available[i] = telemetry.fans[i].available;
             }
 
             m_has_moonraker_status = got_any;

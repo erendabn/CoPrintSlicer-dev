@@ -17,6 +17,7 @@ add_executable(${_TEST_NAME}_tests
     test_gcode_preview_colors.cpp
     test_device_progress.cpp
     test_link_health.cpp
+    test_dashboard_telemetry.cpp
     test_device_manager_integration.cpp
     test_web_media_controller.cpp
     test_part_plate.cpp

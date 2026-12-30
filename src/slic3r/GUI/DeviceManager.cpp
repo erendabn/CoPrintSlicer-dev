@@ -2734,6 +2734,14 @@ void MachineObject::reset()
     gcode_file_prepare_percent = 0;
     iot_print_status = "";
     print_status = "";
+    klippy_state.clear();
+    idle_state.clear();
+    moonraker_print_state.clear();
+    homed_axes.clear();
+    moonraker_print_duration = 0.0;
+    moonraker_filament_used = 0.0;
+    moonraker_virtual_progress = 0.0;
+    moonraker_file_position = -1.0;
     last_mc_print_stage = -1;
     m_new_ver_list_exist = false;
     network_wired = false;
@@ -3368,7 +3376,7 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
             }
 
             if (!key_field_only) {
-                if (!m_manager->IsMultiMachineEnabled() && !is_support_agora) {
+                if (m_manager && !m_manager->IsMultiMachineEnabled() && !is_support_agora) {
                     if (jj.contains("support_tunnel_mqtt")) {
                         if (jj["support_tunnel_mqtt"].is_boolean()) {
                             is_support_tunnel_mqtt = jj["support_tunnel_mqtt"].get<bool>();
@@ -3728,6 +3736,30 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
 #pragma region print_task
                     if (jj.contains("gcode_state")) {
                         this->set_print_state(jj["gcode_state"].get<std::string>());
+                    }
+                    if (jj.contains("klippy_state") && jj["klippy_state"].is_string()) {
+                        klippy_state = jj["klippy_state"].get<std::string>();
+                    }
+                    if (jj.contains("idle_state") && jj["idle_state"].is_string()) {
+                        idle_state = jj["idle_state"].get<std::string>();
+                    }
+                    if (jj.contains("moonraker_print_state") && jj["moonraker_print_state"].is_string()) {
+                        moonraker_print_state = jj["moonraker_print_state"].get<std::string>();
+                    }
+                    if (jj.contains("homed_axes") && jj["homed_axes"].is_string()) {
+                        homed_axes = jj["homed_axes"].get<std::string>();
+                    }
+                    if (jj.contains("print_duration") && jj["print_duration"].is_number()) {
+                        moonraker_print_duration = jj["print_duration"].get<double>();
+                    }
+                    if (jj.contains("filament_used") && jj["filament_used"].is_number()) {
+                        moonraker_filament_used = jj["filament_used"].get<double>();
+                    }
+                    if (jj.contains("virtual_progress") && jj["virtual_progress"].is_number()) {
+                        moonraker_virtual_progress = jj["virtual_progress"].get<double>();
+                    }
+                    if (jj.contains("file_position") && jj["file_position"].is_number()) {
+                        moonraker_file_position = jj["file_position"].get<double>();
                     }
                     if (jj.contains("job_id")) {
                         is_support_wait_sending_finish = true;
@@ -4956,7 +4988,12 @@ int MachineObject::parse_json(std::string tunnel, std::string payload, bool key_
     if (diff.count() > 10.0f) {
         BOOST_LOG_TRIVIAL(trace) << "parse_json timeout = " << diff.count();
     }
-    DeviceManager::update_local_machine(*this, m_manager ? m_manager->get_app_config() : GUI::wxGetApp().app_config);
+    AppConfig* persist_config = nullptr;
+    if (m_manager)
+        persist_config = m_manager->get_app_config();
+    else if (wxTheApp)
+        persist_config = GUI::wxGetApp().app_config;
+    DeviceManager::update_local_machine(*this, persist_config);
 
     return 0;
 }
@@ -5974,7 +6011,11 @@ int MachineObject::get_flag_bits(int num, int start, int count, int base) const
 
 void MachineObject::update_filament_list()
 {
+    if (!wxTheApp)
+        return;
     PresetBundle *preset_bundle = Slic3r::GUI::wxGetApp().preset_bundle;
+    if (!preset_bundle)
+        return;
 
     // custom filament
     typedef std::map<std::string, std::pair<std::vector<int>, std::vector<int>>> map_pair;
@@ -6037,6 +6078,8 @@ void MachineObject::update_filament_list()
 
 void MachineObject::update_printer_preset_name()
 {
+    if (!wxTheApp)
+        return;
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " " << __LINE__ << "start update preset_name";
     PresetBundle *     preset_bundle = Slic3r::GUI::wxGetApp().preset_bundle;
     if (!preset_bundle) return;

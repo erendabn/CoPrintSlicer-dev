@@ -222,8 +222,19 @@ namespace Slic3r
                     system->m_extders.push_back(ext);
                 }
                 system->m_total_extder_count = count;
+                if (print_json.contains("active_extruder") && print_json["active_extruder"].is_number_integer()) {
+                    const int active = print_json["active_extruder"].get<int>();
+                    if (active >= 0 && active < count)
+                        system->m_current_extder_id = active;
+                }
                 return;
             }
+        }
+
+        if (print_json.contains("active_extruder") && print_json["active_extruder"].is_number_integer()) {
+            const int active = print_json["active_extruder"].get<int>();
+            if (active >= 0 && active < system->GetTotalExtderCount())
+                system->m_current_extder_id = active;
         }
 
         if (system->GetTotalExtderCount() != 1)

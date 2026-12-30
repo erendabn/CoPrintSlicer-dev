@@ -544,6 +544,15 @@ public:
     std::string print_status;      /* enum string: FINISH, SLICING, RUNNING, PAUSE, INIT, FAILED */
     int queue_number = 0;
     std::string iot_print_status;  /* iot */
+    /* Moonraker/Klipper telemetry prepared for the dashboard WS path. Device page and LinkHealth do not read these yet. */
+    std::string klippy_state;
+    std::string idle_state;
+    std::string moonraker_print_state;
+    std::string homed_axes;
+    double      moonraker_print_duration{0.0};
+    double      moonraker_filament_used{0.0};
+    double      moonraker_virtual_progress{0.0};
+    double      moonraker_file_position{-1.0};
     int                printing_speed_mag = 100;
     int get_bed_temperature_limit();
     bool is_filament_installed();
