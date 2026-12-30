@@ -867,6 +867,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/SnapmakerPrinterAgent.hpp
     Utils/MoonrakerPrinterAgent.cpp
     Utils/MoonrakerPrinterAgent.hpp
+    Utils/PrinterIdentity.cpp
+    Utils/PrinterIdentity.hpp
     Utils/Moonraker.cpp
     Utils/Moonraker.hpp
     Utils/BBLCloudServiceAgent.cpp

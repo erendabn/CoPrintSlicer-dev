@@ -38,6 +38,7 @@
 #include "slic3r/GUI/DeviceDashboard/DashboardPollPolicy.hpp"
 #include "slic3r/GUI/DeviceDashboard/PrinterLivenessPoller.hpp"
 #include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
+#include "slic3r/Utils/PrinterIdentity.hpp"
 #include "slic3r/GUI/DeviceDashboard/panels/CameraPanel.hpp"
 #include "slic3r/GUI/DeviceDashboard/FilamentSelectDialog.hpp"
 #include "slic3r/GUI/DeviceDashboard/panels/FilamentPanel.hpp"
@@ -364,26 +365,10 @@ static std::string compact_alnum_lower(const std::string &name)
     return out;
 }
 
-static bool manufacturer_is_coprint(const std::string &manufacturer)
-{
-    return compact_alnum_lower(manufacturer).find("coprint") != std::string::npos;
-}
-
-static bool coprint_manufacturer_from_info(const nlohmann::json &info)
-{
-    if (!info.is_object())
-        return false;
-    nlohmann::json payload = info;
-    if (payload.contains("result") && payload["result"].is_object())
-        payload = payload["result"];
-    if (!payload.contains("manufacturer") || !payload["manufacturer"].is_string())
-        return false;
-    return manufacturer_is_coprint(payload["manufacturer"].get<std::string>());
-}
-
 enum class MoonrakerProbeStatus {
     Unreachable,
     Unsupported,
+    NotReady,
     Ok
 };
 
@@ -393,6 +378,29 @@ static void show_unsupported_printer_dialog(wxWindow *parent)
                  _L("Add Printer"),
                  wxOK | wxICON_INFORMATION,
                  parent);
+}
+
+static wxString printer_add_reject_message(Slic3r::PrinterAddReject reject)
+{
+    switch (reject) {
+    case Slic3r::PrinterAddReject::NotReady:
+        return _L("The printer is not ready yet. Try again in a few seconds.");
+    case Slic3r::PrinterAddReject::NotCompatible:
+        return _L("This printer is not compatible with CoPrintSlicer.");
+    case Slic3r::PrinterAddReject::Unreachable:
+    case Slic3r::PrinterAddReject::None:
+        break;
+    }
+    return _L("Could not reach the printer. Check the IP address and that the printer is on.");
+}
+
+static void show_printer_add_reject(wxWindow *parent, Slic3r::PrinterAddReject reject)
+{
+    if (reject == Slic3r::PrinterAddReject::NotCompatible) {
+        show_unsupported_printer_dialog(parent);
+        return;
+    }
+    wxMessageBox(printer_add_reject_message(reject), _L("Add Printer"), wxOK | wxICON_INFORMATION, parent);
 }
 
 // Factory slugs from GET /machine/coprint/info become "Co Print Quadro".
@@ -866,29 +874,40 @@ static MoonrakerProbeStatus probe_moonraker_host(const std::string &ip, BBLocalM
 
     const std::string base_url = moonraker_base_url(ip);
 
-    auto fetch_json = [&](const std::string &path) -> nlohmann::json {
+    struct ProbeHttp {
+        unsigned status{0};
+        bool transport_error{false};
+        nlohmann::json json;
+    };
+
+    auto fetch_probe = [&](const std::string &path) -> ProbeHttp {
+        ProbeHttp out;
         std::string body;
-        bool success = false;
         auto http = Http::get(base_url + path);
         // Keep probe snappy: callers may run this on a worker thread, but discovery
         // paths still need to finish quickly when a printer is offline.
         http.timeout_connect(1)
             .timeout_max(2)
             .on_complete([&](std::string response, unsigned status) {
-                if (status == 200) {
+                out.status = status;
+                if (status == 200)
                     body = std::move(response);
-                    success = true;
-                }
             })
-            .on_error([](std::string, std::string, unsigned) {})
+            .on_error([&](std::string, std::string, unsigned status) {
+                out.transport_error = true;
+                if (status > 0)
+                    out.status = status;
+            })
             .perform_sync();
-        if (!success)
-            return nlohmann::json();
-
+        if (out.status != 200 || body.empty())
+            return out;
         auto json = nlohmann::json::parse(body, nullptr, false, true);
-        if (json.is_discarded())
-            return nlohmann::json();
-        return json.contains("result") ? json["result"] : json;
+        if (json.is_discarded()) {
+            out.status = 0;
+            return out;
+        }
+        out.json = json.contains("result") ? json["result"] : json;
+        return out;
     };
 
     auto extract_hostname = [](const nlohmann::json &payload) -> std::string {
@@ -909,80 +928,77 @@ static MoonrakerProbeStatus probe_moonraker_host(const std::string &ip, BBLocalM
     machine.dev_name = ip;
     machine.printer_type = "Moonraker";
 
-    bool any_endpoint = false;
-    bool has_coprint_device_name = false;
+    Slic3r::PrinterIdentityInput identity;
+    std::string klippy_state;
 
-    for (const char *path : {"/server/info", "/printer/info", "/machine/system_info"}) {
-        const auto info = fetch_json(path);
-        if (!info.is_object())
-            continue;
-        any_endpoint = true;
-        const std::string host_name = extract_hostname(info);
-        if (host_name.empty())
-            continue;
-        if (!is_placeholder_printer_name(host_name))
+    const ProbeHttp server_info = fetch_probe("/server/info");
+    if (server_info.status == 200 && server_info.json.is_object()) {
+        identity.moonraker_answered = true;
+        if (server_info.json.contains("klippy_state") && server_info.json["klippy_state"].is_string())
+            klippy_state = server_info.json["klippy_state"].get<std::string>();
+        const std::string host_name = extract_hostname(server_info.json);
+        if (!host_name.empty() && !is_placeholder_printer_name(host_name))
             machine.dev_name = host_name;
-        break;
     }
 
-    const auto objects_info = fetch_json("/printer/objects/list");
-    nlohmann::json objects_payload = objects_info;
-    if (objects_payload.is_object()) {
-        any_endpoint = true;
-        if (objects_payload.contains("result") && objects_payload["result"].is_object())
-            objects_payload = objects_payload["result"];
+    if (!identity.moonraker_answered) {
+        for (const char *path : {"/printer/info", "/machine/system_info"}) {
+            const ProbeHttp info = fetch_probe(path);
+            if (info.status != 200 || !info.json.is_object())
+                continue;
+            identity.moonraker_answered = true;
+            const std::string host_name = extract_hostname(info.json);
+            if (!host_name.empty() && !is_placeholder_printer_name(host_name))
+                machine.dev_name = host_name;
+            break;
+        }
     }
 
-    const auto coprint_info = fetch_json("/machine/coprint/info");
-    const bool coprint_supported = coprint_manufacturer_from_info(coprint_info);
-    if (coprint_info.is_object()) {
-        any_endpoint = true;
-        if (coprint_supported) {
-            std::string detected_name;
-            std::string detected_type;
-            if (coprint_identity_from_info_json(coprint_info, detected_name, detected_type)) {
-                if (!detected_type.empty())
-                    machine.printer_type = detected_type;
-                if (!detected_name.empty()) {
-                    machine.dev_name = detected_name;
-                    has_coprint_device_name = true;
-                }
+    identity.klippy_ready = klippy_state == "ready";
+
+    const ProbeHttp objects_info = fetch_probe("/printer/objects/list");
+    if (objects_info.status == 200 && objects_info.json.is_object() &&
+        objects_info.json.contains("objects") && objects_info.json["objects"].is_array()) {
+        identity.objects_list_available = true;
+        for (const auto &object_name : objects_info.json["objects"]) {
+            if (object_name.is_string())
+                Slic3r::printer_identity_note_object(object_name.get<std::string>(), identity);
+        }
+    }
+
+    const ProbeHttp coprint_info = fetch_probe("/machine/coprint/info");
+    identity.info_outcome = Slic3r::coprint_info_outcome_from_http(coprint_info.status, coprint_info.transport_error);
+    if (identity.info_outcome == Slic3r::CoprintInfoOutcome::Ok && coprint_info.json.is_object()) {
+        identity.info_outcome = Slic3r::CoprintInfoOutcome::Ok;
+        const std::string manufacturer = coprint_info.json.contains("manufacturer") && coprint_info.json["manufacturer"].is_string()
+            ? coprint_info.json["manufacturer"].get<std::string>() : std::string();
+        identity.info_manufacturer_is_coprint = Slic3r::printer_identity_manufacturer_is_coprint(manufacturer);
+        for (const char *key : {"model", "device_name", "printer_type", "name"}) {
+            if (coprint_info.json.contains(key) && coprint_info.json[key].is_string()) {
+                if (!identity.info_model.empty())
+                    identity.info_model += ' ';
+                identity.info_model += coprint_info.json[key].get<std::string>();
             }
         }
+        std::string detected_name;
+        std::string detected_type;
+        if (coprint_identity_from_info_json(coprint_info.json, detected_name, detected_type) && !detected_name.empty())
+            machine.dev_name = detected_name;
+    } else if (identity.info_outcome == Slic3r::CoprintInfoOutcome::Ok) {
+        identity.info_outcome = Slic3r::CoprintInfoOutcome::Failed;
     }
 
-    if (coprint_supported && objects_payload.is_object() &&
-        objects_payload.contains("objects") && objects_payload["objects"].is_array()) {
-        bool has_extruder = false;
-        bool has_extra_hotend = false;
-        for (const auto &object_name : objects_payload["objects"]) {
-            if (!object_name.is_string())
-                continue;
-            const std::string name = object_name.get<std::string>();
-            if (name == "extruder")
-                has_extruder = true;
-            else if (name == "extruder1" || name == "extruder2" || name == "extruder3")
-                has_extra_hotend = true;
-        }
-        if (has_extruder && !has_extra_hotend)
-            machine.printer_type = "Co_Print_ChromaSet";
-        else if (has_extra_hotend)
-            machine.printer_type = "Co_Print_Quadro";
+    const Slic3r::PrinterAddDecision decision = Slic3r::printer_add_decision(identity);
+    if (decision.accept) {
+        machine.printer_type = Slic3r::printer_identity_model_id(decision.identity);
+        return MoonrakerProbeStatus::Ok;
     }
-
-    if (!has_coprint_device_name && coprint_supported) {
-        std::string mapped_name;
-        std::string mapped_type;
-        if (apply_coprint_name_from_hostname(machine.dev_name, mapped_name, mapped_type) &&
-            machine.printer_type == "Moonraker")
-            machine.printer_type = mapped_type;
-    }
-
-    if (!any_endpoint)
-        return MoonrakerProbeStatus::Unreachable;
-    if (!coprint_supported)
+    machine.printer_type.clear();
+    if (decision.reject == Slic3r::PrinterAddReject::NotReady)
+        return MoonrakerProbeStatus::NotReady;
+    if (decision.reject == Slic3r::PrinterAddReject::NotCompatible)
         return MoonrakerProbeStatus::Unsupported;
-    return MoonrakerProbeStatus::Ok;
+    return MoonrakerProbeStatus::Unreachable;
 }
 
 static bool klippy_is_ready(const std::string &state)
@@ -2998,8 +3014,14 @@ bool PrinterWebView::finish_add_moonraker_printer(const BBLocalMachine &machine,
     if (run_probe) {
         BBLocalMachine detected_machine;
         const MoonrakerProbeStatus probed = probe_moonraker_host(machine_to_add.dev_ip, detected_machine);
-        if (probed == MoonrakerProbeStatus::Unreachable)
+        if (probed == MoonrakerProbeStatus::Unreachable) {
+            show_printer_add_reject(this, Slic3r::PrinterAddReject::Unreachable);
             return false;
+        }
+        if (probed == MoonrakerProbeStatus::NotReady) {
+            show_printer_add_reject(this, Slic3r::PrinterAddReject::NotReady);
+            return false;
+        }
         if (probed == MoonrakerProbeStatus::Unsupported) {
             show_unsupported_printer_dialog(this);
             return false;
@@ -3010,12 +3032,11 @@ bool PrinterWebView::finish_add_moonraker_printer(const BBLocalMachine &machine,
             machine_to_add.printer_type = detected_machine.printer_type;
     }
 
-    // Final hostname / type fallback if probe only returned a Moonraker placeholder.
-    if (machine_to_add.printer_type == "Moonraker" || is_placeholder_printer_name(machine_to_add.dev_name)) {
-        std::string mapped_name;
-        std::string mapped_type = machine_to_add.printer_type;
-        if (apply_coprint_name_from_hostname(machine_to_add.dev_name, mapped_name, mapped_type))
-            machine_to_add.printer_type = mapped_type;
+    if (machine_to_add.printer_type != "Co_Print_Quadro") {
+        show_printer_add_reject(this, machine_to_add.printer_type == "Co_Print_ChromaSet"
+            ? Slic3r::PrinterAddReject::NotCompatible
+            : Slic3r::PrinterAddReject::Unreachable);
+        return false;
     }
 
     auto *dev_manager = wxGetApp().getDeviceManager();
@@ -3090,7 +3111,7 @@ bool PrinterWebView::finish_add_moonraker_printer(const BBLocalMachine &machine,
     // Ensure runtime object carries the probed display name (insert may reuse an old object).
     if (!machine_to_add.dev_name.empty())
         obj->set_dev_name(machine_to_add.dev_name);
-    if (!machine_to_add.printer_type.empty())
+    if (machine_to_add.printer_type == "Co_Print_Quadro")
         obj->printer_type = machine_to_add.printer_type;
     DeviceManager::update_local_machine(*obj);
 
@@ -3150,7 +3171,11 @@ void PrinterWebView::add_moonraker_printer_async(const BBLocalMachine &machine, 
                 return;
             }
             if (probed == MoonrakerProbeStatus::Unreachable) {
-                finish_ui(false, _L("Could not connect to the printer."));
+                finish_ui(false, printer_add_reject_message(Slic3r::PrinterAddReject::Unreachable));
+                return;
+            }
+            if (probed == MoonrakerProbeStatus::NotReady) {
+                finish_ui(false, printer_add_reject_message(Slic3r::PrinterAddReject::NotReady));
                 return;
             }
             if (probed == MoonrakerProbeStatus::Unsupported) {
@@ -7037,6 +7062,9 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
         std::string coprint_info_body;
         std::string metadata_body;
         std::string server_info_body;
+        unsigned coprint_info_status = 0;
+        bool coprint_info_failed = false;
+        unsigned objects_list_status = 0;
         Http::get(base + "/server/info")
             .timeout_connect(2)
             .timeout_max(4)
@@ -7052,15 +7080,19 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
         std::string objects_list_body = cached_objects_list_body;
         std::string hostname_hint = cached_hostname_hint;
 
-        if (fetch_coprint_info) {
+        if (fetch_coprint_info || fetch_identity) {
             Http::get(base + "/machine/coprint/info")
                 .timeout_connect(2)
                 .timeout_max(5)
                 .on_complete([&](std::string response, unsigned status) {
+                    coprint_info_status = status;
                     if (status == 200)
                         coprint_info_body = std::move(response);
                 })
-                .on_error([](std::string, std::string, unsigned) {})
+                .on_error([&](std::string, std::string, unsigned status) {
+                    coprint_info_failed = true;
+                    coprint_info_status = status;
+                })
                 .perform_sync();
         }
 
@@ -7125,10 +7157,13 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                 .timeout_connect(2)
                 .timeout_max(4)
                 .on_complete([&](std::string response, unsigned status) {
+                    objects_list_status = status;
                     if (status == 200)
                         objects_list_body = std::move(response);
                 })
-                .on_error([](std::string, std::string, unsigned) {})
+                .on_error([&](std::string, std::string, unsigned status) {
+                    objects_list_status = status;
+                })
                 .perform_sync();
 
             auto capture_hostname = [&](const std::string &path) {
@@ -7167,7 +7202,7 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
             }
         }
 
-        wxGetApp().CallAfter([this, lifetime, machine_id, body, fan_body, coprint_info_body, objects_list_body, metadata_body, hostname_hint, base, server_info_body, fetch_identity, fetch_coprint_info, fetch_metadata_http]() {
+        wxGetApp().CallAfter([this, lifetime, machine_id, body, fan_body, coprint_info_body, objects_list_body, metadata_body, hostname_hint, base, server_info_body, fetch_identity, fetch_coprint_info, fetch_metadata_http, coprint_info_status, coprint_info_failed, objects_list_status]() {
             if (lifetime.expired() || m_destroying)
                 return;
             if (m_moonraker_status_machine_id == machine_id)
@@ -7243,63 +7278,56 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                 return;
             }
 
-            auto upgrade_placeholder_identity = [&](std::string detected_name, std::string detected_type, int moonraker_tool_count) {
-                if (detected_type.empty() && !coprint_info_body.empty()) {
+            auto upgrade_placeholder_identity = [&](std::string detected_name, std::string, int) {
+                Slic3r::PrinterIdentityInput identity;
+                identity.moonraker_answered = !server_info_body.empty();
+                identity.klippy_ready = klippy_is_ready(m_klippy_state);
+                if (!fetch_identity && coprint_info_status == 0 && !coprint_info_failed)
+                    identity.info_outcome = Slic3r::CoprintInfoOutcome::Failed;
+                else
+                    identity.info_outcome = Slic3r::coprint_info_outcome_from_http(coprint_info_status, coprint_info_failed);
+
+                if (identity.info_outcome == Slic3r::CoprintInfoOutcome::Ok && !coprint_info_body.empty()) {
                     auto coprint_info = nlohmann::json::parse(coprint_info_body, nullptr, false, true);
-                    if (!coprint_info.is_discarded())
+                    if (coprint_info.is_discarded()) {
+                        identity.info_outcome = Slic3r::CoprintInfoOutcome::Failed;
+                    } else {
+                        nlohmann::json payload = coprint_info;
+                        if (payload.contains("result") && payload["result"].is_object())
+                            payload = payload["result"];
+                        const std::string manufacturer = payload.contains("manufacturer") && payload["manufacturer"].is_string()
+                            ? payload["manufacturer"].get<std::string>() : std::string();
+                        identity.info_manufacturer_is_coprint = Slic3r::printer_identity_manufacturer_is_coprint(manufacturer);
+                        for (const char *key : {"model", "device_name", "printer_type", "name"}) {
+                            if (payload.contains(key) && payload[key].is_string()) {
+                                if (!identity.info_model.empty())
+                                    identity.info_model += ' ';
+                                identity.info_model += payload[key].get<std::string>();
+                            }
+                        }
+                        std::string detected_type;
                         coprint_identity_from_info_json(coprint_info, detected_name, detected_type);
+                    }
                 }
 
-                if (detected_type.empty() && !objects_list_body.empty()) {
+                if (objects_list_status == 200 && !objects_list_body.empty()) {
                     auto objects_json = nlohmann::json::parse(objects_list_body, nullptr, false, true);
                     if (!objects_json.is_discarded()) {
                         if (objects_json.contains("result"))
                             objects_json = objects_json["result"];
                         if (objects_json.is_object() && objects_json.contains("objects") && objects_json["objects"].is_array()) {
-                            bool has_extruder = false;
-                            bool has_extra = false;
+                            identity.objects_list_available = true;
                             for (const auto &object_name : objects_json["objects"]) {
-                                if (!object_name.is_string())
-                                    continue;
-                                const std::string name = object_name.get<std::string>();
-                                if (name == "extruder")
-                                    has_extruder = true;
-                                else if (name == "extruder1" || name == "extruder2" || name == "extruder3")
-                                    has_extra = true;
+                                if (object_name.is_string())
+                                    Slic3r::printer_identity_note_object(object_name.get<std::string>(), identity);
                             }
-                            if (has_extra)
-                                detected_type = "Co_Print_Quadro";
-                            else if (has_extruder)
-                                detected_type = "Co_Print_ChromaSet";
                         }
                     }
                 }
 
-                if (detected_type.empty() && !hostname_hint.empty()) {
-                    std::string mapped_name;
-                    apply_coprint_name_from_hostname(hostname_hint, mapped_name, detected_type);
-                }
-
-                if (detected_type.empty() && moonraker_tool_count > 0) {
-                    const std::string cached_identity = to_lower_ascii(
-                        obj->get_dev_name() + " " +
-                        obj->printer_type + " " +
-                        into_u8(obj->get_printer_type_display_str()) + " " +
-                        hostname_hint);
-                    const bool known_coprint =
-                        cached_identity.find("coprint") != std::string::npos ||
-                        cached_identity.find("co print") != std::string::npos ||
-                        hostname_looks_like_quadro(cached_identity) ||
-                        cached_identity.find("chroma") != std::string::npos ||
-                        cached_identity.find("chromahead") != std::string::npos;
-                    const bool placeholder_name = is_placeholder_printer_name(obj->get_dev_name());
-                    if (known_coprint || placeholder_name) {
-                        if (moonraker_tool_count >= 2)
-                            detected_type = "Co_Print_Quadro";
-                        else if (moonraker_tool_count == 1)
-                            detected_type = "Co_Print_ChromaSet";
-                    }
-                }
+                const Slic3r::PrinterIdentityKind resolved = Slic3r::resolve_printer_identity(identity);
+                const std::string detected_type = Slic3r::registered_printer_type_after(obj->printer_type, resolved);
+                const bool type_changed = Slic3r::registered_printer_type_changed(obj->printer_type, resolved);
 
                 std::string display_name;
                 if (!detected_name.empty())
@@ -7307,10 +7335,6 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                 else if (!hostname_hint.empty() && !is_placeholder_printer_name(hostname_hint))
                     display_name = hostname_hint;
 
-                if (detected_type.empty() && display_name.empty())
-                    return;
-
-                const bool type_changed = !detected_type.empty() && obj->printer_type != detected_type;
                 const bool name_should_update =
                     !display_name.empty() &&
                     display_name != obj->get_dev_name() &&
@@ -7322,7 +7346,8 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                     obj->set_dev_name(display_name);
                 if (type_changed)
                     obj->printer_type = detected_type;
-                DeviceManager::update_local_machine(*obj);
+                if (type_changed || name_should_update)
+                    DeviceManager::update_local_machine(*obj);
                 m_sidebar_printer_list_signature.clear();
                 rebuild_sidebar_printer_list();
             };

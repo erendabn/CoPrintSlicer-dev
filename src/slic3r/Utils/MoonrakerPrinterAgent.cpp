@@ -1,4 +1,5 @@
 #include "MoonrakerPrinterAgent.hpp"
+#include "PrinterIdentity.hpp"
 #include "MoonrakerFilamentSources.hpp"
 #include "AsioUtils.hpp"
 #include "CrealityCfs.hpp"
@@ -891,7 +892,11 @@ void MoonrakerPrinterAgent::build_ams_payload(int ams_count, int max_lane_index,
 
     // Set printer_type so update_sync_status() can match it against the preset's printer type.
     // Without this, the comparison fails and all sync badges are cleared.
-    obj->printer_type = device_info.model_id;
+    if (device_info.identity_confirmed &&
+        (device_info.model_id == "Co_Print_Quadro" || device_info.model_id == "Co_Print_ChromaSet") &&
+        registered_printer_type_changed(obj->printer_type,
+            device_info.model_id == "Co_Print_Quadro" ? PrinterIdentityKind::Quadro : PrinterIdentityKind::ChromaSet))
+        obj->printer_type = device_info.model_id;
 
     // Set push counters so is_info_ready() returns true for pull-mode agents.
     if (obj->m_push_count == 0) {
@@ -1726,15 +1731,11 @@ bool MoonrakerPrinterAgent::fetch_device_info(const std::string&           base_
                                   boost::icontains(model, "chromahead") || boost::icontains(device_name, "ChromaSet") ||
                                   boost::icontains(device_name, "chromahead") || boost::icontains(printer_type, "ChromaSet");
         if (is_quadro || (is_coprint_brand && boost::icontains(identity, "quadro"))) {
-            info.model_name = "Co Print Quadro";
-            info.model_id   = "Co_Print_Quadro";
             if (info.dev_name.empty() || boost::iequals(info.dev_name, "Co-Print-Quadro"))
                 info.dev_name = "Co Print Quadro";
             return true;
         }
         if (is_chromaset || (is_coprint_brand && boost::icontains(identity, "chroma"))) {
-            info.model_name = "Co Print ChromaSet";
-            info.model_id   = "Co_Print_ChromaSet";
             if (info.dev_name.empty() || boost::iequals(info.dev_name, "Co-Print-ChromaSet"))
                 info.dev_name = "Co Print ChromaSet";
             return true;
@@ -1744,7 +1745,9 @@ bool MoonrakerPrinterAgent::fetch_device_info(const std::string&           base_
         return false;
     };
 
-    bool coprint_identity_found = false;
+    PrinterIdentityInput identity;
+    identity.moonraker_answered = true;
+    identity.klippy_ready = info.klippy_state == "ready";
     nlohmann::json coprint_json;
     std::string identity_error;
     if (!life->alive.load()) {
@@ -1752,35 +1755,52 @@ bool MoonrakerPrinterAgent::fetch_device_info(const std::string&           base_
         return false;
     }
     if (get_json(join_url(base_url, "/machine/coprint/info"), api_key, cancelled, coprint_json, identity_error)) {
+        identity.info_outcome = CoprintInfoOutcome::Ok;
         nlohmann::json coprint_result = coprint_json.contains("result") ? coprint_json["result"] : coprint_json;
-        coprint_identity_found = apply_identity(coprint_result);
+        const std::string manufacturer = coprint_result.value("manufacturer", "");
+        identity.info_manufacturer_is_coprint = printer_identity_manufacturer_is_coprint(manufacturer);
+        identity.info_model = coprint_result.value("model", "") + " " +
+                              coprint_result.value("device_name", "") + " " +
+                              coprint_result.value("printer_type", "");
+        apply_identity(coprint_result);
+    } else if (identity_error.find("HTTP error: 404") != std::string::npos ||
+               identity_error.find("HTTP 404") != std::string::npos) {
+        identity.info_outcome = CoprintInfoOutcome::NotFound;
+    } else {
+        identity.info_outcome = CoprintInfoOutcome::Failed;
     }
     if (!life->alive.load()) {
         error = "Connection cancelled";
         return false;
     }
-    if (!coprint_identity_found) {
+    const bool info_named_model =
+        identity.info_outcome == CoprintInfoOutcome::Ok &&
+        identity.info_manufacturer_is_coprint &&
+        printer_identity_is_definite(printer_identity_from_model_text(identity.info_model));
+    const bool info_blocks_fallback =
+        identity.info_outcome == CoprintInfoOutcome::Failed ||
+        (identity.info_outcome == CoprintInfoOutcome::Ok && !identity.info_manufacturer_is_coprint);
+    if (!info_named_model && !info_blocks_fallback) {
         nlohmann::json objects_json;
         if (get_json(join_url(base_url, "/printer/objects/list"), api_key, cancelled, objects_json, identity_error)) {
             nlohmann::json objects_result = objects_json.contains("result") ? objects_json["result"] : objects_json;
             const auto& objects = objects_result.contains("objects") ? objects_result["objects"] : nlohmann::json();
             if (objects.is_array()) {
-                const auto has_object = [&](const char* name) {
-                    return std::find(objects.begin(), objects.end(), std::string(name)) != objects.end();
-                };
-                if (has_object("extruder1") || has_object("extruder2") || has_object("extruder3")) {
-                    info.model_name = "Co Print Quadro";
-                    info.model_id   = "Co_Print_Quadro";
-                    coprint_identity_found = true;
-                } else if (has_object("extruder") && !has_object("extruder1") && !has_object("extruder2") && !has_object("extruder3")) {
-                    info.model_name = "Co Print ChromaSet";
-                    info.model_id   = "Co_Print_ChromaSet";
-                    coprint_identity_found = true;
+                identity.objects_list_available = true;
+                for (const auto& object_name : objects) {
+                    if (object_name.is_string())
+                        printer_identity_note_object(object_name.get<std::string>(), identity);
                 }
             }
         }
     }
-    (void) coprint_identity_found;
+
+    const PrinterIdentityKind resolved = resolve_printer_identity(identity);
+    info.identity_confirmed = printer_identity_is_definite(resolved);
+    if (info.identity_confirmed) {
+        info.model_id = printer_identity_model_id(resolved);
+        info.model_name = resolved == PrinterIdentityKind::Quadro ? "Co Print Quadro" : "Co Print ChromaSet";
+    }
 
     return true;
 }
@@ -2115,14 +2135,29 @@ void MoonrakerPrinterAgent::announce_printhost_device()
         app_config->set_str("user_access_code", device_info.dev_id, access_code);
 
         const bool has_stable_coprint_identity =
-            model_id == "Co_Print_ChromaSet" || model_id == "Co_Print_Quadro";
+            device_info.identity_confirmed &&
+            (model_id == "Co_Print_ChromaSet" || model_id == "Co_Print_Quadro");
         if (!device_info.dev_id.empty() && has_stable_coprint_identity) {
-            Slic3r::BBLocalMachine local_machine;
-            local_machine.dev_id       = device_info.dev_id;
-            local_machine.dev_ip       = device_info.dev_ip.empty() ? device_info.dev_id : device_info.dev_ip;
-            local_machine.dev_name     = dev_name;
-            local_machine.printer_type = model_id;
-            app_config->update_local_machine(local_machine);
+            const auto saved = app_config->get_local_machines().find(device_info.dev_id);
+            const std::string saved_type = saved == app_config->get_local_machines().end()
+                ? std::string() : saved->second.printer_type;
+            const PrinterIdentityKind resolved = model_id == "Co_Print_Quadro"
+                ? PrinterIdentityKind::Quadro : PrinterIdentityKind::ChromaSet;
+            const bool already_saved = saved != app_config->get_local_machines().end();
+            if ((already_saved && (registered_printer_type_changed(saved_type, resolved) || saved_type.empty())) ||
+                (!already_saved && model_id == "Co_Print_Quadro")) {
+                Slic3r::BBLocalMachine local_machine;
+                local_machine.dev_id       = device_info.dev_id;
+                local_machine.dev_ip       = device_info.dev_ip.empty() ? device_info.dev_id : device_info.dev_ip;
+                local_machine.dev_name     = dev_name;
+                local_machine.printer_type = model_id;
+                if (saved != app_config->get_local_machines().end()) {
+                    local_machine.printer_agent_id = saved->second.printer_agent_id;
+                    local_machine.access_code = saved->second.access_code;
+                    local_machine.ca_file = saved->second.ca_file;
+                }
+                app_config->update_local_machine(local_machine);
+            }
         }
     }
 
@@ -2131,7 +2166,7 @@ void MoonrakerPrinterAgent::announce_printhost_device()
     {
         const std::string apply_dev_id = device_info.dev_id;
         const std::string apply_name   = dev_name;
-        const std::string apply_type   = model_id;
+        const std::string apply_type   = device_info.identity_confirmed ? model_id : std::string();
         QueueOnMainFn queue_fn;
         {
             std::lock_guard<std::recursive_mutex> lock(state_mutex);
@@ -2174,9 +2209,13 @@ void MoonrakerPrinterAgent::announce_printhost_device()
                 obj->set_dev_name(apply_name);
                 changed = true;
             }
-            if (!apply_type.empty() && obj->printer_type != apply_type) {
-                obj->printer_type = apply_type;
-                changed = true;
+            if (apply_type == "Co_Print_Quadro" || apply_type == "Co_Print_ChromaSet") {
+                const PrinterIdentityKind resolved = apply_type == "Co_Print_Quadro"
+                    ? PrinterIdentityKind::Quadro : PrinterIdentityKind::ChromaSet;
+                if (registered_printer_type_changed(obj->printer_type, resolved)) {
+                    obj->printer_type = apply_type;
+                    changed = true;
+                }
             }
             if (changed)
                 DeviceManager::update_local_machine(*obj);
@@ -2200,7 +2239,7 @@ void MoonrakerPrinterAgent::announce_printhost_device()
         return;
     }
     payload["dev_ip"]       = announce_ip;
-    payload["dev_type"]     = model_id.empty() ? dev_name : model_id;
+    payload["dev_type"]     = device_info.identity_confirmed ? model_id : std::string();
     payload["dev_signal"]   = "0";
     payload["connect_type"] = "lan";
     payload["bind_state"]   = "free";
@@ -3726,7 +3765,8 @@ void MoonrakerPrinterAgent::perform_connection_async(const std::string& dev_id, 
             device_info.dev_name     = fetched_info.dev_name.empty() ? dev_id : fetched_info.dev_name;
             if (!fetched_info.model_name.empty())
                 device_info.model_name = fetched_info.model_name;
-            if (!fetched_info.model_id.empty())
+            device_info.identity_confirmed = fetched_info.identity_confirmed;
+            if (fetched_info.identity_confirmed && !fetched_info.model_id.empty())
                 device_info.model_id = fetched_info.model_id;
             device_info.version      = fetched_info.version;
             device_info.klippy_state = fetched_info.klippy_state;

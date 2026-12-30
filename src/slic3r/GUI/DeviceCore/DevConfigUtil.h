@@ -219,7 +219,7 @@ static std::string _parse_printer_type(const std::string &type_str)
     static std::unordered_map<std::string, std::string> s_printer_type_lazy_cache;
 
     if (type_str.empty())
-        return "Co_Print_ChromaSet";
+        return {};
 
     std::string normalized = type_str;
     std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -230,7 +230,7 @@ static std::string _parse_printer_type(const std::string &type_str)
     if (normalized.find("quadro") != std::string::npos)
         return "Co_Print_Quadro";
     if (normalized.find("moonraker") != std::string::npos)
-        return "Co_Print_ChromaSet";
+        return {};
 
     if (type_str == "3DPrinter-X1") return "BL-P002";
     if (type_str == "3DPrinter-X1-Carbon") return "BL-P001";
@@ -246,8 +246,8 @@ static std::string _parse_printer_type(const std::string &type_str)
         return result;
     }
 
-    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Unsupported printer type, falling back to Co_Print_ChromaSet: " << type_str;
-    return "Co_Print_ChromaSet";
+    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << " Unsupported printer type, leaving identity unknown: " << type_str;
+    return {};
 }
 
 };// namespace Slic3r

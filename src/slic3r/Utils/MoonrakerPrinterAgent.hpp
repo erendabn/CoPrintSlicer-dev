@@ -105,6 +105,7 @@ protected:
         std::string version;
         std::string klippy_state;
         bool        use_ssl = false;
+        bool        identity_confirmed = false;
     } device_info;
 
     // Copied when the stream starts, so changes apply to the next start_status_stream(). A connection's retries read

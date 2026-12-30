@@ -591,13 +591,15 @@ namespace Slic3r
                     obj->bind_state != bind_state ||
                     obj->bind_sec_link != sec_link ||
                     obj->bind_ssdp_version != ssdp_version ||
-                    obj->printer_type != _parse_printer_type(printer_type_str))
+                    (!_parse_printer_type(printer_type_str).empty() &&
+                     obj->printer_type != _parse_printer_type(printer_type_str)))
                 {
+                    const std::string parsed_alive_type = _parse_printer_type(printer_type_str);
                     if (obj->dev_connection_type != connect_type ||
                         obj->bind_state != bind_state ||
                         obj->bind_sec_link != sec_link ||
                         obj->bind_ssdp_version != ssdp_version ||
-                        obj->printer_type != _parse_printer_type(printer_type_str))
+                        (!parsed_alive_type.empty() && obj->printer_type != parsed_alive_type))
                     {
                         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " UpdateLocalMachineInfo"
                             << ", dev_id= " << dev_id
@@ -621,7 +623,9 @@ namespace Slic3r
                     obj->bind_state          = bind_state;
                     obj->bind_sec_link       = sec_link;
                     obj->bind_ssdp_version   = ssdp_version;
-                    obj->printer_type        = _parse_printer_type(printer_type_str);
+                    const std::string parsed_type = _parse_printer_type(printer_type_str);
+                    if (!parsed_type.empty())
+                        obj->printer_type = parsed_type;
                 }
 
                 // U0 firmware
@@ -659,8 +663,41 @@ namespace Slic3r
                     return;
                 }
                 /* insert a new machine */
+                std::string parsed_type = _parse_printer_type(printer_type_str);
+                if (parsed_type.empty() && config != nullptr) {
+                    const auto& saved_machines = config->get_local_machines();
+                    auto saved = saved_machines.find(dev_id);
+                    if (saved == saved_machines.end() && !dev_ip.empty())
+                        saved = saved_machines.find(dev_ip);
+                    if (saved != saved_machines.end())
+                        parsed_type = saved->second.printer_type;
+                    else {
+                        BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                            << " refused New Machine with unknown identity, name=" << dev_name;
+                        return;
+                    }
+                } else if (parsed_type.empty()) {
+                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                        << " refused New Machine with unknown identity, name=" << dev_name;
+                    return;
+                }
+                if (parsed_type == "Co_Print_ChromaSet") {
+                    bool saved_chromaset = false;
+                    if (config != nullptr) {
+                        const auto& saved_machines = config->get_local_machines();
+                        auto saved = saved_machines.find(dev_id);
+                        if (saved == saved_machines.end() && !dev_ip.empty())
+                            saved = saved_machines.find(dev_ip);
+                        saved_chromaset = saved != saved_machines.end();
+                    }
+                    if (!saved_chromaset) {
+                        BOOST_LOG_TRIVIAL(info) << __FUNCTION__
+                            << " refused New Machine with ChromaSet identity, name=" << dev_name;
+                        return;
+                    }
+                }
                 obj = new MachineObject(this, m_agent, dev_name, dev_id, dev_ip);
-                obj->printer_type = _parse_printer_type(printer_type_str);
+                obj->printer_type = parsed_type;
                 obj->printer_agent_id = get_current_printer_agent_id();
                 obj->wifi_signal = printer_signal;
                 obj->dev_connection_type = connect_type;
@@ -773,10 +810,22 @@ namespace Slic3r
         }
         // Only Bambu printers use the C11 fallback. Other agents may not report a model,
         // so leave their existing model unchanged when none is provided.
-        if (!machine_to_add.printer_type.empty())
-            obj->printer_type = _parse_printer_type(machine_to_add.printer_type);
-        else if (obj->printer_agent_id == BBL_PRINTER_AGENT_ID)
-            obj->printer_type = _parse_printer_type("C11");
+        if (!machine_to_add.printer_type.empty()) {
+            std::string parsed_type = _parse_printer_type(machine_to_add.printer_type);
+            std::string normalized = machine_to_add.printer_type;
+            std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            // Moonraker and blank identities stay unknown. Other explicit types,
+            // including Bambu ids such as C11, are kept when the map has no entry.
+            if (parsed_type.empty() && normalized.find("moonraker") == std::string::npos)
+                parsed_type = machine_to_add.printer_type;
+            if (!parsed_type.empty())
+                obj->printer_type = parsed_type;
+        } else if (obj->printer_agent_id == BBL_PRINTER_AGENT_ID) {
+            const std::string parsed_type = _parse_printer_type("C11");
+            obj->printer_type = parsed_type.empty() ? "C11" : parsed_type;
+        }
         obj->dev_connection_type = connection_type == "farm" ? "lan":connection_type;
         obj->bind_state          = connection_type == "farm" ? "free":bind_state;
         obj->bind_sec_link = "secure";
@@ -787,7 +836,9 @@ namespace Slic3r
         if ((agent_changed || obj->get_ca_file().empty()) && get_app_config())
             obj->set_ca_file(get_stored_ca_file(get_app_config(), machine_to_add.dev_id, obj->printer_agent_id), false);
 
-        update_local_machine(*obj, get_app_config());
+        // Unknown identity stays in memory for the existing rebind tests, and is not saved.
+        if (!obj->printer_type.empty())
+            update_local_machine(*obj, get_app_config());
 
         return obj;
     }
