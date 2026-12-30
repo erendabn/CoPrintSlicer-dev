@@ -83,8 +83,34 @@ function(orcaslicer_copy_test_dlls)
     endif()
 endfunction()
 
+# Local Xcode builds link test Mach-O files with -no_adhoc_codesign, then run
+# Catch discovery in POST_BUILD before the bundle CodeSign phase. Disable that
+# bundle sign on test targets and ad-hoc sign the Mach-O first. Ninja/CI is
+# unchanged because this is Xcode-only.
+# codesign treats the Mach-O inside the .app as the bundle executable and then
+# verifies nested Contents/MacOS/python. python/bin/2to3 is an unsigned script,
+# so the copied runtime is moved outside the bundle, the Mach-O is signed, and
+# python is restored before Catch discovery.
+set(ORCASLICER_SIGN_XCODE_TEST_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/sign_xcode_test.cmake")
+function(orcaslicer_prepare_xcode_test_target target)
+    if (NOT CMAKE_GENERATOR STREQUAL "Xcode")
+        return()
+    endif()
+    set_target_properties(${target} PROPERTIES XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED NO)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -D "TEST_BIN=$<TARGET_FILE:${target}>"
+            -D "TEST_DIR=$<TARGET_FILE_DIR:${target}>"
+            -D "HOLD_DIR=$<TARGET_BUNDLE_DIR:${target}>/../.${target}-python-codesign-hold"
+            -P "${ORCASLICER_SIGN_XCODE_TEST_SCRIPT}"
+        COMMENT "Ad-hoc signing ${target} before Catch discovery"
+        VERBATIM
+    )
+endfunction()
+
 # Register Catch2 tags as CTest labels so `ctest -L`/`-LE` can filter by tag.
 function(orcaslicer_discover_tests TARGET)
+    orcaslicer_prepare_xcode_test_target(${TARGET})
     catch_discover_tests(${TARGET} ADD_TAGS_AS_LABELS)
 endfunction()
 

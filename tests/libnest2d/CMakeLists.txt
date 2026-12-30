@@ -22,4 +22,5 @@ if (WIN32)
 	endif()
 endif()
 
+orcaslicer_prepare_xcode_test_target(${_TEST_NAME}_tests)
 catch_discover_tests(${_TEST_NAME}_tests)

@@ -2,4 +2,4 @@
 description: macOS build commands
 alwaysApply: true
 ---
-See coprint-agent.mdc for all build rules. Default: `./build_release_macos.sh -b -s -j 4`, one build at a time.
+See coprint-agent.mdc for all build rules, including the Fast build loop. Configure with `./build_release_macos.sh -s -T -j 4`. One build at a time.

@@ -141,4 +141,5 @@ if (ORCA_BUNDLED_UV_EXECUTABLE)
     )
 endif()
 
+orcaslicer_prepare_xcode_test_target(${_TEST_NAME}_tests)
 catch_discover_tests(${_TEST_NAME}_tests)

@@ -10,7 +10,7 @@ alwaysApply: true
   `pgrep -fl "xcodebuild|ninja|clang|cmake --build"`. If anything is running, WAIT or STOP and ask. Never start a second build in parallel.
 - Default build command (no reconfigure, limited parallelism):
   `./build_release_macos.sh -b -s -j 4`
-  Use `./build_release_macos.sh -s -j 4` only when CMake must reconfigure (new source file / CMake change).
+  Use `./build_release_macos.sh -s -T -j 4` only when CMake must reconfigure (new source file / CMake change).
   Deps (`-d`) only if I explicitly ask.
 - NEVER: `git worktree add`, a second build directory, a second checkout, a clean/full rebuild, deleting build dirs, or building an old commit to compare. If a comparison with an older commit is needed, STOP and ask me.
 - Never run two long commands at once (build + tests, build + QPS, etc.). Finish one, then start the next.
@@ -20,6 +20,21 @@ alwaysApply: true
   `[QuadroFarm]`, `[QuadroCopy]`. Never run the full libslic3r/fff_print suite
   (it has known pre-existing segfaults in preset/device-manager tests and hangs).
 - Do not try to fix pre-existing failing tests unless asked.
+
+## Fast build loop (macOS, default)
+- One tree only: build/arm64 with BUILD_TESTS=ON. Configure with
+  `./build_release_macos.sh -s -T -j 4` only when the tree is missing or a
+  CMakeLists/source list changed. Never run `-s` without `-T` (it flips
+  BUILD_TESTS to OFF and rebuilds a lot). Never start a deps build.
+- App code changed: `cmake --build build/arm64 --config Release --target CoPrintSlicer --parallel 4`
+- Before handing the app to the user for testing, package it once with
+  `./build_release_macos.sh -b -s -j 4` and report the .app path and its
+  build time.
+- Tests: build only the needed test target, e.g.
+  `cmake --build build/arm64 --config Release --target slic3rutils_tests --parallel 4`,
+  then run only the relevant tags on that binary.
+- Full ctest only when the user asks. CI runs the full suite.
+- -j 4 stays fixed (memory).
 
 ## The app
 - Never open, launch or watch CoPrintSlicer (no computer use, no screenshots).
