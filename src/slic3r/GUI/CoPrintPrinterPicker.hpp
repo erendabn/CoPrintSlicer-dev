@@ -39,6 +39,7 @@ public:
     void update_selection();
     void show_add_printer();
     void hide_add_printer();
+    bool Show(bool show = true) override;
 
 private:
     void build_header();

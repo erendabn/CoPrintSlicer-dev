@@ -36,6 +36,7 @@
 #include "slic3r/GUI/DeviceDashboard/LinkHealth.hpp"
 #include "slic3r/GUI/DeviceDashboard/DashboardTelemetry.hpp"
 #include "slic3r/GUI/DeviceDashboard/DashboardPollPolicy.hpp"
+#include "slic3r/GUI/DeviceDashboard/PrinterLivenessPoller.hpp"
 #include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
 #include "slic3r/GUI/DeviceDashboard/panels/CameraPanel.hpp"
 #include "slic3r/GUI/DeviceDashboard/FilamentSelectDialog.hpp"
@@ -2641,6 +2642,7 @@ PrinterWebView::~PrinterWebView()
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Start";
     m_destroying = true;
+    PrinterLivenessPoller::instance().set_surface_visible("printer_web_view", false);
     if (m_lan_scan_cancel_token)
         m_lan_scan_cancel_token->store(true);
     m_lifetime_token.reset();
@@ -2769,6 +2771,7 @@ void PrinterWebView::load_url(wxString& url, wxString apikey)
 
 bool PrinterWebView::Show(bool show)
 {
+    PrinterLivenessPoller::instance().set_surface_visible("printer_web_view", show && !m_destroying);
     if (show && !m_destroying)
         refresh_layer_info_from_selected_machine();
     if (show && m_webui_mode && std::exchange(m_reset_on_show, false))
@@ -4029,9 +4032,7 @@ void PrinterWebView::rebuild_printers_popup()
     for (MachineObject *m : sorted) {
         if (m == nullptr)
             continue;
-        const bool selected = selected_machine != nullptr &&
-                              selected_machine->get_dev_id() == m->get_dev_id();
-        if (m->is_online() || selected)
+        if (m->is_online())
             online_list.push_back(m);
         else
             offline_list.push_back(m);
@@ -4929,9 +4930,7 @@ void PrinterWebView::rebuild_sidebar_printer_list()
     for (MachineObject *machine : deduped) {
         if (machine == nullptr)
             continue;
-        const bool selected = selected_machine != nullptr &&
-                              selected_machine->get_dev_id() == machine->get_dev_id();
-        (machine->is_online() || selected ? online_list : offline_list).push_back(machine);
+        (machine->is_online() ? online_list : offline_list).push_back(machine);
     }
     auto by_name = [](MachineObject *a, MachineObject *b) {
         if (a == nullptr || b == nullptr)

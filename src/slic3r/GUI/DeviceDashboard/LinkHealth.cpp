@@ -31,6 +31,8 @@ bool LinkHealth::ws_down_for_offline(int64_t now_ms) const
 {
     if (m_ws_connected)
         return false;
+    if (!m_ws_expected)
+        return true;
     if (!m_ws_ever_connected)
         return true;
     return m_ws_down_since_ms > 0 && (now_ms - m_ws_down_since_ms) >= kWsReconnectGraceMs;
@@ -42,6 +44,7 @@ void LinkHealth::begin_attempt(int64_t now_ms)
     m_http_fail_count    = 0;
     m_had_success        = false;
     m_connect_started_ms = now_ms;
+    m_ws_expected        = true;
     m_ws_down_since_ms   = m_ws_connected ? 0 : now_ms;
 }
 
@@ -97,6 +100,7 @@ void LinkHealth::user_retry(int64_t now_ms)
 void LinkHealth::ws_connected(int64_t now_ms)
 {
     m_ws_connected      = true;
+    m_ws_expected       = true;
     m_ws_ever_connected = true;
     m_ws_down_since_ms  = 0;
     m_had_success       = true;
@@ -110,6 +114,14 @@ void LinkHealth::ws_disconnected(int64_t now_ms)
     if (m_ws_connected || m_ws_down_since_ms == 0)
         m_ws_down_since_ms = now_ms;
     m_ws_connected = false;
+    recompute(now_ms);
+}
+
+void LinkHealth::ws_not_expected(int64_t now_ms)
+{
+    m_ws_connected     = false;
+    m_ws_expected      = false;
+    m_ws_down_since_ms = 0;
     recompute(now_ms);
 }
 

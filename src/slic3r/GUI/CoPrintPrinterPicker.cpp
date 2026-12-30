@@ -9,6 +9,7 @@
 #include "DeviceManager.hpp"
 #include "DeviceCore/DevManager.h"
 #include "slic3r/Utils/CoprintMdnsDiscovery.hpp"
+#include "slic3r/GUI/DeviceDashboard/PrinterLivenessPoller.hpp"
 #include "Widgets/Button.hpp"
 #include "Widgets/Label.hpp"
 #include "Widgets/StaticBox.hpp"
@@ -448,9 +449,17 @@ CoPrintPrinterPicker::CoPrintPrinterPicker(wxWindow* parent, PrinterWebView* bac
 
 CoPrintPrinterPicker::~CoPrintPrinterPicker()
 {
+    PrinterLivenessPoller::instance().set_surface_visible("printer_picker", false);
     m_add_mode = false;
     m_lifetime_token.reset();
     stop_mdns_discovery();
+}
+
+bool CoPrintPrinterPicker::Show(bool show)
+{
+    const bool shown = wxPanel::Show(show);
+    PrinterLivenessPoller::instance().set_surface_visible("printer_picker", show && m_expanded && IsShownOnScreen());
+    return shown;
 }
 
 void CoPrintPrinterPicker::set_open_status_handler(std::function<void()> handler)
@@ -1270,6 +1279,7 @@ void CoPrintPrinterPicker::set_expanded(bool expanded)
     if (m_header != nullptr)
         m_header->Refresh();
     relayout_parents();
+    PrinterLivenessPoller::instance().set_surface_visible("printer_picker", m_expanded && IsShownOnScreen());
 }
 
 void CoPrintPrinterPicker::apply_header_style()

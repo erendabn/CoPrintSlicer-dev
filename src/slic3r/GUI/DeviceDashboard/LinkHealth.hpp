@@ -30,6 +30,7 @@ public:
     void user_retry(int64_t now_ms);
     void ws_connected(int64_t now_ms);
     void ws_disconnected(int64_t now_ms);
+    void ws_not_expected(int64_t now_ms);
     void ws_message(int64_t now_ms);
     void http_ok(const std::string &klippy_state, int64_t now_ms);
     void http_fail(int64_t now_ms);
@@ -55,6 +56,7 @@ private:
     std::string     m_klippy_state;
     int             m_http_fail_count{0};
     bool            m_ws_connected{false};
+    bool            m_ws_expected{true};
     bool            m_ws_ever_connected{false};
     bool            m_had_success{false};
     int64_t         m_connect_started_ms{-1};

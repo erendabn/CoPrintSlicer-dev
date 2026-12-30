@@ -19,6 +19,7 @@ add_executable(${_TEST_NAME}_tests
     test_link_health.cpp
     test_dashboard_telemetry.cpp
     test_dashboard_poll_policy.cpp
+    test_printer_liveness_poll.cpp
     test_device_manager_integration.cpp
     test_web_media_controller.cpp
     test_part_plate.cpp

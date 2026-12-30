@@ -496,6 +496,10 @@ set(SLIC3R_GUI_SOURCES
     GUI/DeviceDashboard/DashboardTelemetry.hpp
     GUI/DeviceDashboard/DashboardPollPolicy.cpp
     GUI/DeviceDashboard/DashboardPollPolicy.hpp
+    GUI/DeviceDashboard/PrinterLivenessPollPolicy.cpp
+    GUI/DeviceDashboard/PrinterLivenessPollPolicy.hpp
+    GUI/DeviceDashboard/PrinterLivenessPoller.cpp
+    GUI/DeviceDashboard/PrinterLivenessPoller.hpp
     GUI/CoPrintPrinterPicker.cpp
     GUI/CoPrintPrinterPicker.hpp
     GUI/DeviceDashboard/DeviceDashboardState.hpp

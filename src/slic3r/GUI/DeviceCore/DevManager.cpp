@@ -998,6 +998,11 @@ namespace Slic3r
             if (last_selected->second->connection_type() == "lan")
             {
                 m_agent->disconnect_printer();
+                if (GUI::LinkHealthHub::uses_link_health(last_selected->second)) {
+                    GUI::LinkHealthHub &hub = GUI::LinkHealthHub::instance();
+                    hub.for_dev(last_selected->second->get_dev_id()).ws_not_expected(GUI::LinkHealthHub::now_ms());
+                    hub.apply(last_selected->second);
+                }
             }
             else if (last_selected->second->connection_type() == "cloud") {
                 const int result = m_agent->set_user_selected_machine("");

@@ -56,6 +56,7 @@
 #include "DeviceDashboard/PrinterOfflineOverlay.hpp"
 
 #include "DeviceCore/DevManager.h"
+#include "slic3r/GUI/DeviceDashboard/PrinterLivenessPoller.hpp"
 
 #include <boost/log/trivial.hpp>
 #include "slic3r/GUI/DeviceCore/DevHMS.h"
@@ -200,6 +201,7 @@ MonitorPanel::MonitorPanel(wxWindow* parent, wxWindowID id, const wxPoint& pos, 
 
 MonitorPanel::~MonitorPanel()
 {
+    PrinterLivenessPoller::instance().set_surface_visible("monitor", false);
     m_side_tools->get_panel()->Disconnect(wxEVT_LEFT_DOWN, wxMouseEventHandler(MonitorPanel::on_printer_clicked), NULL, this);
 
     if (m_refresh_timer)
@@ -934,6 +936,7 @@ void MonitorPanel::update_hms_tag()
 
 bool MonitorPanel::Show(bool show)
 {
+    PrinterLivenessPoller::instance().set_surface_visible("monitor", show);
     NetworkAgent* m_agent = wxGetApp().getAgent();
     DeviceManager* dev = Slic3r::GUI::wxGetApp().getDeviceManager();
     if (show) {
