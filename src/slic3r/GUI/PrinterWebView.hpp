@@ -158,6 +158,11 @@ public:
 private:
     void apply_filament_tool_selection(int tool_index);
     void refresh_filament_preview_from_selected_machine();
+    void apply_filament_preview_from_metadata_body(const std::string &metadata_body);
+    void maybe_fetch_filament_selections(MachineObject *obj, bool fallback_due);
+    void maybe_update_preview_thumbnail(MachineObject *obj, bool has_active_job);
+    bool selected_ws_connected(MachineObject *obj) const;
+    void reset_event_http_clocks();
     void apply_filament_preview_fallback();
     void reset_filament_cache_and_ui();
     void apply_loaded_filament_cache(const std::array<wxColour, 4> &colors,
@@ -357,6 +362,12 @@ private:
     bool m_identity_fetched{ false };
     std::string m_metadata_filename;
     std::string m_metadata_body;
+    bool m_metadata_http_in_flight{ false };
+    bool m_filament_selections_fetched_once{ false };
+    bool m_filament_selections_event_pending{ false };
+    bool m_filament_selections_in_flight{ false };
+    int64_t m_last_filament_selections_ms{ 0 };
+    std::string m_thumbnail_filename;
     std::string m_objects_list_body;
     std::string m_hostname_hint;
     bool m_dashboard_snapshot_ready{ false };

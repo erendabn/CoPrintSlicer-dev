@@ -1,5 +1,7 @@
 #include "slic3r/GUI/DeviceDashboard/DashboardPollPolicy.hpp"
 
+#include <string>
+
 namespace Slic3r {
 namespace GUI {
 namespace DeviceDashboard {
@@ -11,6 +13,14 @@ bool interval_due(int64_t now_ms, int64_t last_ms, int64_t interval_ms)
     if (last_ms <= 0)
         return true;
     return now_ms - last_ms >= interval_ms;
+}
+
+std::string file_basename(const std::string &path)
+{
+    const auto slash = path.find_last_of("/\\");
+    if (slash == std::string::npos)
+        return path;
+    return path.substr(slash + 1);
 }
 
 bool telemetry_usable(const DashboardTelemetry *telemetry)
@@ -74,9 +84,48 @@ DashboardTelemetrySelection select_dashboard_telemetry(bool                     
     return selection;
 }
 
+bool dashboard_file_names_match(const std::string &left, const std::string &right)
+{
+    if (left.empty() || right.empty())
+        return false;
+    if (left == right)
+        return true;
+    return file_basename(left) == file_basename(right);
+}
+
 bool dashboard_should_fetch_metadata(const std::string &cached_filename, const std::string &active_filename)
 {
-    return !active_filename.empty() && active_filename != cached_filename;
+    return !active_filename.empty() && !dashboard_file_names_match(cached_filename, active_filename);
+}
+
+bool dashboard_should_fetch_filament_selections(const DashboardFilamentSelectionsClock &clock)
+{
+    if (clock.in_flight)
+        return false;
+    if (!clock.fetched_once)
+        return true;
+    if (clock.event_pending)
+        return true;
+    if (clock.ws_connected)
+        return interval_due(clock.now_ms, clock.last_fetch_ms, kDashboardFilamentSelectionsBackupMs);
+    return clock.fallback_due;
+}
+
+bool dashboard_should_fetch_cached_file(const std::string &cached_filename,
+                                        const std::string &active_filename,
+                                        bool               in_flight,
+                                        bool               have_cached_result)
+{
+    if (in_flight || active_filename.empty())
+        return false;
+    if (!dashboard_file_names_match(cached_filename, active_filename))
+        return true;
+    return !have_cached_result;
+}
+
+bool dashboard_filament_http_is_current(unsigned response_generation, unsigned current_generation)
+{
+    return response_generation == current_generation;
 }
 
 } // namespace DeviceDashboard

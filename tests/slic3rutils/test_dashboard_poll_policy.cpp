@@ -12,13 +12,18 @@ using Slic3r::MachineObject;
 using Slic3r::MoonrakerPrinterAgent;
 using Slic3r::GUI::LinkHealth;
 using Slic3r::GUI::LinkHealthState;
+using Slic3r::GUI::DeviceDashboard::DashboardFilamentSelectionsClock;
 using Slic3r::GUI::DeviceDashboard::DashboardPollClock;
 using Slic3r::GUI::DeviceDashboard::DashboardTelemetry;
 using Slic3r::GUI::DeviceDashboard::DashboardTelemetrySource;
+using Slic3r::GUI::DeviceDashboard::dashboard_filament_http_is_current;
 using Slic3r::GUI::DeviceDashboard::dashboard_poll_actions;
+using Slic3r::GUI::DeviceDashboard::dashboard_should_fetch_cached_file;
+using Slic3r::GUI::DeviceDashboard::dashboard_should_fetch_filament_selections;
 using Slic3r::GUI::DeviceDashboard::dashboard_should_fetch_metadata;
 using Slic3r::GUI::DeviceDashboard::dashboard_telemetry_from_machine;
 using Slic3r::GUI::DeviceDashboard::kDashboardCoprintInfoIntervalMs;
+using Slic3r::GUI::DeviceDashboard::kDashboardFilamentSelectionsBackupMs;
 using Slic3r::GUI::DeviceDashboard::kDashboardHttpFallbackIntervalMs;
 using Slic3r::GUI::DeviceDashboard::kDashboardServerInfoIntervalMs;
 using Slic3r::GUI::DeviceDashboard::select_dashboard_telemetry;
@@ -204,4 +209,91 @@ TEST_CASE("Coprint info is due on connect and every 60 seconds", "[DashboardTele
 
     clock.now_ms = 1000 + kDashboardCoprintInfoIntervalMs;
     CHECK(dashboard_poll_actions(clock).run_coprint_info);
+}
+
+namespace {
+
+int count_filament_fetches(DashboardFilamentSelectionsClock &clock)
+{
+    if (!dashboard_should_fetch_filament_selections(clock))
+        return 0;
+    clock.fetched_once   = true;
+    clock.event_pending  = false;
+    clock.fallback_due   = false;
+    clock.last_fetch_ms  = clock.now_ms;
+    return 1;
+}
+
+} // namespace
+
+TEST_CASE("WS connected filament_selections fetches on connect, notify, and 60s backup",
+          "[DashboardTelemetry]")
+{
+    DashboardFilamentSelectionsClock clock;
+    clock.ws_connected = true;
+    clock.now_ms       = 1000;
+
+    int requests = count_filament_fetches(clock);
+    CHECK(requests == 1);
+
+    clock.now_ms = 1000 + 59000;
+    requests += count_filament_fetches(clock);
+    CHECK(requests == 1);
+
+    clock.event_pending = true;
+    requests += count_filament_fetches(clock);
+    CHECK(requests == 2);
+
+    clock.now_ms = 1000 + 59000 + kDashboardFilamentSelectionsBackupMs - 1;
+    requests += count_filament_fetches(clock);
+    CHECK(requests == 2);
+
+    clock.now_ms = 1000 + 59000 + kDashboardFilamentSelectionsBackupMs;
+    requests += count_filament_fetches(clock);
+    CHECK(requests == 3);
+}
+
+TEST_CASE("Stale filament_selections HTTP reply is ignored after a newer notify",
+          "[DashboardTelemetry]")
+{
+    const unsigned started_generation = 4;
+    CHECK(dashboard_filament_http_is_current(started_generation, started_generation));
+
+    const unsigned after_notify = started_generation + 1;
+    CHECK_FALSE(dashboard_filament_http_is_current(started_generation, after_notify));
+}
+
+TEST_CASE("Metadata and thumbnail are requested once per filename", "[DashboardTelemetry]")
+{
+    CHECK(dashboard_should_fetch_cached_file("", "job.gcode", false, false));
+    CHECK_FALSE(dashboard_should_fetch_cached_file("job.gcode", "job.gcode", false, true));
+    CHECK_FALSE(dashboard_should_fetch_cached_file("job.gcode", "job.gcode", true, false));
+    CHECK(dashboard_should_fetch_cached_file("job.gcode", "next.gcode", false, true));
+    CHECK_FALSE(dashboard_should_fetch_cached_file("job.gcode", "", false, true));
+
+    CHECK(dashboard_should_fetch_metadata("job.gcode", "next.gcode"));
+    CHECK_FALSE(dashboard_should_fetch_metadata("job.gcode", "job.gcode"));
+}
+
+TEST_CASE("WS down keeps the existing filament_selections backup tour", "[DashboardTelemetry]")
+{
+    DashboardFilamentSelectionsClock clock;
+    clock.ws_connected  = false;
+    clock.fetched_once  = true;
+    clock.last_fetch_ms = 1000;
+    clock.now_ms        = 1000 + 5000;
+    clock.fallback_due  = false;
+    CHECK_FALSE(dashboard_should_fetch_filament_selections(clock));
+
+    clock.fallback_due = true;
+    CHECK(dashboard_should_fetch_filament_selections(clock));
+
+    clock.in_flight = true;
+    CHECK_FALSE(dashboard_should_fetch_filament_selections(clock));
+
+    clock.in_flight    = false;
+    clock.ws_connected = true;
+    clock.fallback_due = true;
+    clock.now_ms       = 1000 + 5000;
+    CHECK_FALSE(dashboard_should_fetch_filament_selections(clock));
 }

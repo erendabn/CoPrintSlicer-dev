@@ -9,9 +9,10 @@ namespace Slic3r {
 namespace GUI {
 namespace DeviceDashboard {
 
-constexpr int64_t kDashboardHttpFallbackIntervalMs = 3000;
-constexpr int64_t kDashboardServerInfoIntervalMs   = 30000;
-constexpr int64_t kDashboardCoprintInfoIntervalMs  = 60000;
+constexpr int64_t kDashboardHttpFallbackIntervalMs        = 3000;
+constexpr int64_t kDashboardServerInfoIntervalMs          = 30000;
+constexpr int64_t kDashboardCoprintInfoIntervalMs         = 60000;
+constexpr int64_t kDashboardFilamentSelectionsBackupMs    = 60000;
 
 enum class DashboardTelemetrySource {
     None,
@@ -37,6 +38,16 @@ struct DashboardPollActions {
     bool run_identity_once{false};
 };
 
+struct DashboardFilamentSelectionsClock {
+    int64_t now_ms{0};
+    int64_t last_fetch_ms{0};
+    bool    ws_connected{false};
+    bool    fetched_once{false};
+    bool    event_pending{false};
+    bool    in_flight{false};
+    bool    fallback_due{false};
+};
+
 struct DashboardTelemetrySelection {
     DashboardTelemetrySource source{DashboardTelemetrySource::None};
     DashboardTelemetry       telemetry;
@@ -53,6 +64,17 @@ DashboardTelemetrySelection select_dashboard_telemetry(bool                     
                                                        const DashboardTelemetry *last_known);
 
 bool dashboard_should_fetch_metadata(const std::string &cached_filename, const std::string &active_filename);
+
+bool dashboard_should_fetch_filament_selections(const DashboardFilamentSelectionsClock &clock);
+
+bool dashboard_should_fetch_cached_file(const std::string &cached_filename,
+                                        const std::string &active_filename,
+                                        bool               in_flight,
+                                        bool               have_cached_result);
+
+bool dashboard_filament_http_is_current(unsigned response_generation, unsigned current_generation);
+
+bool dashboard_file_names_match(const std::string &left, const std::string &right);
 
 } // namespace DeviceDashboard
 } // namespace GUI

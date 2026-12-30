@@ -5769,6 +5769,42 @@ void PrinterWebView::sync_model_colors_from_plater()
     m_filament_preview_fetch_key.clear();
 }
 
+void PrinterWebView::apply_filament_preview_from_metadata_body(const std::string &metadata_body)
+{
+    auto meta = parse_filament_metadata(parse_json_body(metadata_body));
+    const bool has_tool_colors = std::any_of(m_filament_tool_has_color.begin(), m_filament_tool_has_color.end(),
+                                             [](bool has_color) { return has_color; });
+    const auto &tool_colors = m_filament_loaded_tool_colors;
+
+    auto assigned_tools  = default_filament_preview_assigned_tools();
+    auto assigned_colors = tool_colors;
+    if (has_tool_colors) {
+        assigned_tools = nearest_unique_tool_assignment(meta.model_colors, tool_colors);
+        for (int i = 0; i < 4; ++i)
+            assigned_colors[i] = tool_colors[assigned_tools[i] - 1];
+    }
+
+    // If metadata returned no model colors, keep the colors synced from
+    // the Plater, but still apply the loaded-filament / Assigned Tools
+    // information fetched from Moonraker DB above.
+    if (!meta.colors_parsed && m_has_plater_synced_colors) {
+        meta.model_colors = m_plater_synced_colors;
+        meta.materials    = m_plater_synced_materials;
+        if (has_tool_colors) {
+            assigned_tools = nearest_unique_tool_assignment(meta.model_colors, m_filament_loaded_tool_colors);
+            for (int i = 0; i < 4; ++i)
+                assigned_colors[i] = m_filament_loaded_tool_colors[assigned_tools[i] - 1];
+        }
+        apply_filament_preview_rows(meta.model_colors, meta.materials, meta.weights, assigned_tools, assigned_colors);
+        return;
+    }
+
+    if (meta.colors_parsed)
+        m_has_plater_synced_colors = false;
+
+    apply_filament_preview_rows(meta.model_colors, meta.materials, meta.weights, assigned_tools, assigned_colors);
+}
+
 void PrinterWebView::refresh_filament_preview_from_selected_machine()
 {
     auto *dev_manager = wxGetApp().getDeviceManager();
@@ -5791,90 +5827,64 @@ void PrinterWebView::refresh_filament_preview_from_selected_machine()
         sync_model_colors_from_plater();
 
     const wxString key = from_u8(base) + "|" + (has_file ? metadata_file_path : display_file_name);
+    const std::string metadata_key = has_file ? into_u8(metadata_file_path) : std::string();
+    const bool have_cached_metadata = !m_metadata_body.empty()
+        && DeviceDashboard::dashboard_file_names_match(m_metadata_filename, metadata_key);
+    const bool metadata_in_flight = m_filament_preview_fetch_in_progress || m_metadata_http_in_flight
+        || m_moonraker_status_fetch_in_progress;
+    const bool fetch_metadata = has_file && DeviceDashboard::dashboard_should_fetch_cached_file(
+        m_metadata_filename, metadata_key, metadata_in_flight, have_cached_metadata);
+
+    if (!fetch_metadata) {
+        if (key == m_filament_preview_fetch_key && (have_cached_metadata || !has_file))
+            return;
+        if (have_cached_metadata)
+            apply_filament_preview_from_metadata_body(m_metadata_body);
+        else if (!has_file)
+            apply_filament_preview_fallback();
+        if (!metadata_in_flight)
+            m_filament_preview_fetch_key = key;
+        return;
+    }
+
     if (m_filament_preview_fetch_in_progress || key == m_filament_preview_fetch_key)
         return;
 
     m_filament_preview_fetch_in_progress = true;
+    m_metadata_http_in_flight = true;
     m_filament_preview_fetch_key = key;
 
-    const std::string metadata_url = has_file
-        ? base + "/server/files/metadata?filename=" + url_encode_component(metadata_file_path)
-        : std::string();
-    const std::string db_url = base + "/server/database/item?namespace=coprint&key=filament_selections";
+    const std::string metadata_url = base + "/server/files/metadata?filename=" + url_encode_component(metadata_file_path);
 
     std::weak_ptr<int> lifetime = m_lifetime_token;
     const unsigned fetch_generation = m_filament_fetch_generation;
-    std::thread([this, lifetime, key, metadata_url, db_url, fetch_generation]() {
-        auto fetch_json_text = [](const std::string &url) {
-            std::string body;
-            if (url.empty())
-                return body;
-            Http::get(url)
-                .timeout_connect(2)
-                .timeout_max(4)
-                .on_complete([&](std::string response, unsigned status) {
-                    if (status == 200)
-                        body = std::move(response);
-                })
-                .on_error([](std::string, std::string, unsigned) {})
-                .perform_sync();
-            return body;
-        };
+    std::thread([this, lifetime, key, metadata_url, metadata_key, fetch_generation]() {
+        std::string metadata_body;
+        Http::get(metadata_url)
+            .timeout_connect(2)
+            .timeout_max(4)
+            .on_complete([&](std::string response, unsigned status) {
+                if (status == 200)
+                    metadata_body = std::move(response);
+            })
+            .on_error([](std::string, std::string, unsigned) {})
+            .perform_sync();
 
-        const std::string metadata_body = fetch_json_text(metadata_url);
-        const std::string db_body = fetch_json_text(db_url);
-
-        wxGetApp().CallAfter([this, lifetime, key, metadata_body, db_body, fetch_generation]() {
+        wxGetApp().CallAfter([this, lifetime, key, metadata_body, metadata_key, fetch_generation]() {
             if (lifetime.expired() || m_destroying)
                 return;
             m_filament_preview_fetch_in_progress = false;
-            if (fetch_generation != m_filament_fetch_generation)
+            m_metadata_http_in_flight = false;
+            if (!DeviceDashboard::dashboard_filament_http_is_current(fetch_generation, m_filament_fetch_generation))
                 return;
             if (key != m_filament_preview_fetch_key)
                 return;
 
-            auto meta   = parse_filament_metadata(parse_json_body(metadata_body));
-            auto loaded = parse_filament_db(parse_json_body(db_body));
-            const bool keep_local = m_filament_db_write_in_progress || !m_pending_filament_posts.empty()
-                || m_filament_op_in_progress;
-            if (!keep_local && !db_body.empty()) {
-                apply_loaded_filament_cache(loaded.assigned_colors, loaded.materials, loaded.brands,
-                                            loaded.item_json, loaded.tool_has_color);
+            if (!metadata_body.empty()) {
+                m_metadata_filename = metadata_key;
+                m_metadata_body = metadata_body;
             }
-
-            const auto &tool_colors = keep_local ? m_filament_loaded_tool_colors : loaded.assigned_colors;
-            const bool has_tool_colors = keep_local
-                ? std::any_of(m_filament_tool_has_color.begin(), m_filament_tool_has_color.end(),
-                              [](bool has_color) { return has_color; })
-                : loaded.has_colors;
-
-            auto assigned_tools  = default_filament_preview_assigned_tools();
-            auto assigned_colors = tool_colors;
-            if (has_tool_colors) {
-                assigned_tools = nearest_unique_tool_assignment(meta.model_colors, tool_colors);
-                for (int i = 0; i < 4; ++i)
-                    assigned_colors[i] = tool_colors[assigned_tools[i] - 1];
-            }
-
-            // If metadata returned no model colors, keep the colors synced from
-            // the Plater, but still apply the loaded-filament / Assigned Tools
-            // information fetched from Moonraker DB above.
-            if (!meta.colors_parsed && m_has_plater_synced_colors) {
-                meta.model_colors = m_plater_synced_colors;
-                meta.materials    = m_plater_synced_materials;
-                if (has_tool_colors) {
-                    assigned_tools = nearest_unique_tool_assignment(meta.model_colors, m_filament_loaded_tool_colors);
-                    for (int i = 0; i < 4; ++i)
-                        assigned_colors[i] = m_filament_loaded_tool_colors[assigned_tools[i] - 1];
-                }
-                apply_filament_preview_rows(meta.model_colors, meta.materials, meta.weights, assigned_tools, assigned_colors);
-                return;
-            }
-
-            if (meta.colors_parsed)
-                m_has_plater_synced_colors = false;
-
-            apply_filament_preview_rows(meta.model_colors, meta.materials, meta.weights, assigned_tools, assigned_colors);
+            apply_filament_preview_from_metadata_body(metadata_body);
         });
     }).detach();
 }
@@ -5909,7 +5919,12 @@ void PrinterWebView::fetch_filament_selections(MachineObject *obj, std::function
         finish(false);
         return;
     }
+    if (m_filament_selections_in_flight) {
+        finish(false);
+        return;
+    }
 
+    m_filament_selections_in_flight = true;
     std::weak_ptr<int> lifetime = m_lifetime_token;
     const unsigned fetch_generation = m_filament_fetch_generation;
     const std::string machine_id = obj->get_dev_id();
@@ -5934,26 +5949,36 @@ void PrinterWebView::fetch_filament_selections(MachineObject *obj, std::function
             .perform_sync();
 
         wxGetApp().CallAfter([this, lifetime, db_body, http_ok, finish, machine_id, fetch_generation]() {
+            if (lifetime.expired() || m_destroying)
+                return;
+            m_filament_selections_in_flight = false;
             auto *dev_manager = wxGetApp().getDeviceManager();
             MachineObject *current = dev_manager ? dev_manager->get_selected_machine() : nullptr;
             MachineObject *fetched = dev_manager ? dev_manager->find_lan_machine_for_agent_messages(machine_id) : nullptr;
             const bool other_printer = current != nullptr && fetched != nullptr && fetched != current &&
                 current->get_dev_id() != machine_id;
-            bool ok = http_ok && !lifetime.expired() && !m_destroying && !other_printer
-                && fetch_generation == m_filament_fetch_generation;
+            bool ok = http_ok && !other_printer
+                && DeviceDashboard::dashboard_filament_http_is_current(fetch_generation, m_filament_fetch_generation);
             if (ok && !m_filament_db_write_in_progress && m_pending_filament_posts.empty()
                 && !m_filament_op_in_progress) {
                 const auto loaded = parse_filament_db(parse_json_body(db_body));
                 apply_loaded_filament_cache(loaded.assigned_colors, loaded.materials, loaded.brands,
                                             loaded.item_json, loaded.tool_has_color);
+                m_filament_selections_fetched_once = true;
+                m_last_filament_selections_ms = LinkHealthHub::now_ms();
+                m_filament_selections_event_pending = false;
                 BOOST_LOG_TRIVIAL(info) << "PrinterWebView: filament_selections loaded for " << machine_id;
+                refresh_filament_preview_from_selected_machine();
             } else if (!ok) {
                 BOOST_LOG_TRIVIAL(info) << "PrinterWebView: filament_selections skipped"
                                         << " http_ok=" << http_ok
                                         << " other_printer=" << other_printer
-                                        << " gen_ok=" << (fetch_generation == m_filament_fetch_generation);
+                                        << " gen_ok=" << DeviceDashboard::dashboard_filament_http_is_current(
+                                               fetch_generation, m_filament_fetch_generation);
             }
             finish(ok);
+            if (m_filament_selections_event_pending && current != nullptr)
+                maybe_fetch_filament_selections(current, false);
         });
     }).detach();
 }
@@ -6058,6 +6083,8 @@ void PrinterWebView::apply_notify_filament_changed(const std::string &dev_id, co
     refresh_dashboard_panels(obj);
     paint_filament_dashboard(m_dashboard_page, m_dashboard_state_store.state().filament);
     reveal_dashboard_if_ready(obj);
+    m_filament_selections_event_pending = true;
+    maybe_fetch_filament_selections(obj, false);
 }
 
 void PrinterWebView::apply_notify_loading_changed(const std::string &dev_id, const std::string &payload)
@@ -6438,6 +6465,11 @@ void PrinterWebView::start_coprint_filament_write()
             m_filament_db_write_in_progress = false;
             if (!m_pending_filament_posts.empty())
                 start_coprint_filament_write();
+            else {
+                m_filament_selections_event_pending = true;
+                auto *dev_manager = wxGetApp().getDeviceManager();
+                maybe_fetch_filament_selections(dev_manager ? dev_manager->get_selected_machine() : nullptr, false);
+            }
         });
     }).detach();
 }
@@ -6511,6 +6543,47 @@ void PrinterWebView::reset_dashboard_telemetry_sources()
     m_metadata_body.clear();
     m_objects_list_body.clear();
     m_hostname_hint.clear();
+    reset_event_http_clocks();
+}
+
+void PrinterWebView::reset_event_http_clocks()
+{
+    m_metadata_http_in_flight = false;
+    m_filament_selections_fetched_once = false;
+    m_filament_selections_event_pending = false;
+    m_filament_selections_in_flight = false;
+    m_last_filament_selections_ms = 0;
+    m_thumbnail_filename.clear();
+}
+
+bool PrinterWebView::selected_ws_connected(MachineObject *obj) const
+{
+    LinkHealth *health = link_health_for(obj);
+    return health != nullptr && health->ws_connected();
+}
+
+void PrinterWebView::maybe_fetch_filament_selections(MachineObject *obj, bool fallback_due)
+{
+    if (m_destroying || obj == nullptr)
+        return;
+
+    DeviceDashboard::DashboardFilamentSelectionsClock clock;
+    clock.now_ms         = LinkHealthHub::now_ms();
+    clock.last_fetch_ms  = m_last_filament_selections_ms;
+    clock.ws_connected   = selected_ws_connected(obj);
+    clock.fetched_once   = m_filament_selections_fetched_once;
+    clock.event_pending  = m_filament_selections_event_pending;
+    clock.in_flight      = m_filament_selections_in_flight || m_filament_snapshot_fetch_in_progress;
+    clock.fallback_due   = fallback_due;
+    if (!DeviceDashboard::dashboard_should_fetch_filament_selections(clock))
+        return;
+
+    const bool was_event = m_filament_selections_event_pending;
+    m_filament_selections_event_pending = false;
+    fetch_filament_selections(obj, [this, was_event](bool ok) {
+        if (!ok && was_event)
+            m_filament_selections_event_pending = true;
+    });
 }
 
 void PrinterWebView::apply_klippy_from_machine(MachineObject *obj)
@@ -6677,11 +6750,15 @@ void PrinterWebView::refresh_moonraker_side_http_from_selected_machine(bool fetc
             metadata_filename = m_last_dashboard_telemetry.file_name;
         if (!DeviceDashboard::dashboard_should_fetch_metadata(m_metadata_filename, metadata_filename))
             fetch_metadata = false;
+        if (m_metadata_http_in_flight || m_filament_preview_fetch_in_progress)
+            fetch_metadata = false;
     }
     if (!fetch_identity && !fetch_coprint_info && !fetch_server_info && !fetch_metadata)
         return;
 
     m_moonraker_status_fetch_in_progress = true;
+    if (fetch_metadata)
+        m_metadata_http_in_flight = true;
     const int64_t started_ms = LinkHealthHub::now_ms();
     if (fetch_server_info)
         m_last_server_info_ms = started_ms;
@@ -6781,6 +6858,8 @@ void PrinterWebView::refresh_moonraker_side_http_from_selected_machine(bool fetc
                 return;
             if (m_moonraker_status_machine_id == machine_id)
                 m_moonraker_status_fetch_in_progress = false;
+            if (fetch_metadata)
+                m_metadata_http_in_flight = false;
             auto *dev_manager = wxGetApp().getDeviceManager();
             MachineObject *obj = dev_manager ? dev_manager->get_selected_machine() : nullptr;
             if (obj == nullptr || obj->get_dev_id() != machine_id)
@@ -6804,6 +6883,7 @@ void PrinterWebView::refresh_moonraker_side_http_from_selected_machine(bool fetc
             if (fetch_metadata && !metadata_body.empty()) {
                 m_metadata_filename = metadata_filename;
                 m_metadata_body = metadata_body;
+                refresh_filament_preview_from_selected_machine();
             }
             if (fetch_server_info) {
                 LinkHealthHub &hub = LinkHealthHub::instance();
@@ -6906,7 +6986,9 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
     const std::string active_filename = !m_ws_dashboard_telemetry.file_name.empty()
         ? m_ws_dashboard_telemetry.file_name
         : m_last_dashboard_telemetry.file_name;
-    const bool fetch_metadata = DeviceDashboard::dashboard_should_fetch_metadata(m_metadata_filename, active_filename);
+    bool fetch_metadata = DeviceDashboard::dashboard_should_fetch_metadata(m_metadata_filename, active_filename);
+    if (m_metadata_http_in_flight || m_filament_preview_fetch_in_progress)
+        fetch_metadata = false;
 
     if (!actions.run_http_status_tour) {
         refresh_moonraker_side_http_from_selected_machine(
@@ -6918,12 +7000,15 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
         return;
 
     m_moonraker_status_fetch_in_progress = true;
+    if (fetch_metadata)
+        m_metadata_http_in_flight = true;
     m_last_http_fallback_ms = clock.now_ms;
     m_last_server_info_ms = clock.now_ms;
     if (actions.run_coprint_info)
         m_last_coprint_info_ms = clock.now_ms;
     const bool fetch_coprint_info = actions.run_coprint_info;
     const bool fetch_identity = actions.run_identity_once;
+    const bool fetch_metadata_http = fetch_metadata;
     const std::string cached_metadata_filename = m_metadata_filename;
     const std::string cached_metadata_body = m_metadata_body;
     const std::string cached_objects_list_body = m_objects_list_body;
@@ -6947,7 +7032,7 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
 
     std::weak_ptr<int> lifetime = m_lifetime_token;
     std::thread([this, lifetime, machine_id, base, status_query_url, fan_query_url, fetch_coprint_info, fetch_identity,
-                 cached_metadata_filename, cached_metadata_body, cached_objects_list_body, cached_hostname_hint]() {
+                 fetch_metadata_http, cached_metadata_filename, cached_metadata_body, cached_objects_list_body, cached_hostname_hint]() {
         std::string body;
         std::string fan_body;
         std::string coprint_info_body;
@@ -7004,7 +7089,8 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                             if (print_stats.contains("filename") && print_stats["filename"].is_string()) {
                                 const std::string raw_filename = print_stats["filename"].get<std::string>();
                                 if (!raw_filename.empty()) {
-                                    if (!DeviceDashboard::dashboard_should_fetch_metadata(cached_metadata_filename, raw_filename)) {
+                                    if (!fetch_metadata_http
+                                        || !DeviceDashboard::dashboard_should_fetch_metadata(cached_metadata_filename, raw_filename)) {
                                         metadata_body = cached_metadata_body;
                                     } else {
                                         const std::string metadata_url = base + "/server/files/metadata?filename=" + url_encode_path_preserving_slashes(raw_filename);
@@ -7082,11 +7168,13 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
             }
         }
 
-        wxGetApp().CallAfter([this, lifetime, machine_id, body, fan_body, coprint_info_body, objects_list_body, metadata_body, hostname_hint, base, server_info_body, fetch_identity, fetch_coprint_info]() {
+        wxGetApp().CallAfter([this, lifetime, machine_id, body, fan_body, coprint_info_body, objects_list_body, metadata_body, hostname_hint, base, server_info_body, fetch_identity, fetch_coprint_info, fetch_metadata_http]() {
             if (lifetime.expired() || m_destroying)
                 return;
             if (m_moonraker_status_machine_id == machine_id)
                 m_moonraker_status_fetch_in_progress = false;
+            if (fetch_metadata_http)
+                m_metadata_http_in_flight = false;
             auto *dev_manager = wxGetApp().getDeviceManager();
             MachineObject *obj = dev_manager ? dev_manager->get_selected_machine() : nullptr;
             if (obj == nullptr || obj->get_dev_id() != machine_id)
@@ -7302,6 +7390,7 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
             if (!metadata_body.empty() && !telemetry.file_name.empty()) {
                 m_metadata_filename = telemetry.file_name;
                 m_metadata_body = metadata_body;
+                refresh_filament_preview_from_selected_machine();
             }
             if (link_health_for(obj) != nullptr && link_health_for(obj)->ws_connected()) {
                 apply_selected_dashboard_telemetry(obj);
@@ -9098,6 +9187,7 @@ void PrinterWebView::abort_preview_thumbnail()
     m_pending_thumbnail_machine_id.clear();
     m_clear_thumbnail_after_cancel = false;
     m_thumbnail_request_machine_id.clear();
+    m_thumbnail_filename.clear();
     if (m_thumbnail_web_request.IsOk() && m_thumbnail_web_request.GetState() == wxWebRequest::State_Active)
         m_thumbnail_web_request.Cancel();
     clear_preview_thumbnail();
@@ -9214,7 +9304,13 @@ void PrinterWebView::update_preview_thumbnail(const MachineObject *obj, bool has
         m_thumbnail_request_machine_id == machine_id)
         return;
 
-    if (m_thumbnail_web_request.IsOk() && m_thumbnail_web_request.GetState() == wxWebRequest::State_Active) {
+    const bool thumbnail_in_flight = m_thumbnail_web_request.IsOk()
+        && m_thumbnail_web_request.GetState() == wxWebRequest::State_Active;
+    if (thumbnail_in_flight && m_thumbnail_request_machine_id == machine_id
+        && next_source == m_preview_thumbnail_url)
+        return;
+
+    if (thumbnail_in_flight) {
         m_clear_thumbnail_after_cancel = false;
         m_pending_thumbnail_url = next_source;
         m_pending_thumbnail_machine_id = machine_id;
@@ -9246,6 +9342,28 @@ void PrinterWebView::update_preview_thumbnail(const MachineObject *obj, bool has
     }
     apply_moonraker_api_key(m_thumbnail_web_request, obj);
     m_thumbnail_web_request.Start();
+}
+
+void PrinterWebView::maybe_update_preview_thumbnail(MachineObject *obj, bool has_active_job)
+{
+    if (!has_active_job || obj == nullptr) {
+        abort_preview_thumbnail();
+        return;
+    }
+
+    wxString file_name = m_dashboard_state_store.state().print_job.file_name;
+    if (file_name.empty() || file_name == "N/A")
+        file_name = active_file_name_text(obj);
+    const std::string filename = into_u8(file_name);
+    const bool in_flight = m_thumbnail_web_request.IsOk()
+        && m_thumbnail_web_request.GetState() == wxWebRequest::State_Active;
+    const bool have_cached = m_thumbnail_image.IsOk()
+        && DeviceDashboard::dashboard_file_names_match(m_thumbnail_filename, filename);
+    if (!DeviceDashboard::dashboard_should_fetch_cached_file(m_thumbnail_filename, filename, in_flight, have_cached))
+        return;
+
+    m_thumbnail_filename = filename;
+    update_preview_thumbnail(obj, has_active_job);
 }
 
 void PrinterWebView::handle_dashboard_command(const DeviceDashboard::DeviceCommand &command)
@@ -9908,10 +10026,20 @@ void PrinterWebView::refresh_layer_info_from_selected_machine()
     update_sidebar_connect_attempt_state();
     refresh_moonraker_status_from_selected_machine();
     refresh_dashboard_panels(obj);
-    if (session_ready && (machine_changed || periodic_heavy_refresh || has_active_job))
-        update_preview_thumbnail(obj, has_active_job);
-    if (obj != nullptr && (machine_changed || periodic_heavy_refresh || !m_filament_snapshot_ready))
-        refresh_filament_preview_from_selected_machine();
+    const bool ws_connected = selected_ws_connected(obj);
+    if (session_ready) {
+        if (ws_connected)
+            maybe_update_preview_thumbnail(obj, has_active_job);
+        else if (machine_changed || periodic_heavy_refresh || has_active_job)
+            update_preview_thumbnail(obj, has_active_job);
+    }
+    if (obj != nullptr) {
+        const bool filament_fallback_due = !ws_connected
+            && (machine_changed || periodic_heavy_refresh || !m_filament_snapshot_ready);
+        maybe_fetch_filament_selections(obj, filament_fallback_due);
+        if (ws_connected || machine_changed || periodic_heavy_refresh || !m_filament_snapshot_ready)
+            refresh_filament_preview_from_selected_machine();
+    }
     if (machine_changed || periodic_heavy_refresh) {
         refresh_connected_printer_header(obj);
         refresh_printer_info_labels(obj);
@@ -9937,6 +10065,7 @@ void PrinterWebView::invalidate_device_cache_and_refresh()
     m_moonraker_status_fetch_in_progress = false;
     m_filament_preview_fetch_in_progress = false;
     m_filament_preview_fetch_key.clear();
+    reset_event_http_clocks();
     abort_preview_thumbnail();
     m_refresh_tick_counter = 0;
     m_dashboard_connect_started_ms = obj != nullptr ? wxGetUTCTimeMillis() : 0;
