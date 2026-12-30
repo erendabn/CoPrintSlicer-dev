@@ -544,7 +544,7 @@ public:
     std::string print_status;      /* enum string: FINISH, SLICING, RUNNING, PAUSE, INIT, FAILED */
     int queue_number = 0;
     std::string iot_print_status;  /* iot */
-    /* Moonraker/Klipper telemetry prepared for the dashboard WS path. Device page and LinkHealth do not read these yet. */
+    /* Moonraker/Klipper telemetry for the dashboard WebSocket path. */
     std::string klippy_state;
     std::string idle_state;
     std::string moonraker_print_state;

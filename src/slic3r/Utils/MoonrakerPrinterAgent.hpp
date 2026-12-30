@@ -89,6 +89,9 @@ public:
     // Feeds a Moonraker websocket payload through the same cache/push_status path as a live message.
     void ingest_websocket_message(const std::string& dev_id, const std::string& payload);
 
+    bool websocket_resubscribe_pending() const { return ws_resubscribe_requested.load(); }
+    bool take_websocket_resubscribe_request() { return ws_resubscribe_requested.exchange(false); }
+
 protected:
     struct MoonrakerDeviceInfo
     {
@@ -265,6 +268,7 @@ private:
     std::atomic<bool>   ws_stop{false};
     std::atomic<uint64_t> ws_generation{0};
     std::atomic<bool>   ws_reconnect_requested{false};  // Flag to trigger reconnection
+    std::atomic<bool>   ws_resubscribe_requested{false}; // Klippy ready: subscribe objects again
     std::atomic<bool>   ws_connected{false};
     std::atomic<uint64_t> ws_last_emit_ms{0};
     std::thread         ws_thread;

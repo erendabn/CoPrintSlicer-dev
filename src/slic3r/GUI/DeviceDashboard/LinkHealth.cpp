@@ -143,6 +143,18 @@ void LinkHealth::http_fail(int64_t now_ms)
     recompute(now_ms);
 }
 
+void LinkHealth::klippy_notify(const std::string &klippy_state, int64_t now_ms)
+{
+    if (klippy_state.empty())
+        return;
+    m_klippy_state = klippy_state;
+    if (klippy_ready() || klippy_faulted())
+        m_had_success = true;
+    if (m_state == LinkHealthState::Offline && m_ws_connected)
+        m_state = LinkHealthState::Connecting;
+    recompute(now_ms);
+}
+
 void LinkHealth::tick(int64_t now_ms)
 {
     recompute(now_ms);

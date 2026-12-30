@@ -2,6 +2,7 @@
 #define slic3r_GUI_PrinterWebView_hpp_
 
 #include <array>
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "DeviceDashboard/DeviceCommandService.hpp"
 #include "DeviceDashboard/DeviceStateStore.hpp"
 #include "DeviceDashboard/DeviceDashboardPage.hpp"
+#include "DeviceDashboard/DashboardTelemetry.hpp"
 class wxStaticBitmap;
 class wxStaticText;
 class wxPopupTransientWindow;
@@ -191,6 +193,14 @@ private:
     void queue_coprint_filament_write(std::string body);
     void start_coprint_filament_write();
     void refresh_moonraker_status_from_selected_machine();
+    void refresh_moonraker_side_http_from_selected_machine(bool fetch_identity,
+                                                           bool fetch_coprint_info,
+                                                           bool fetch_server_info,
+                                                           bool fetch_metadata);
+    void apply_klippy_from_machine(MachineObject *obj);
+    void apply_selected_dashboard_telemetry(MachineObject *obj);
+    void cache_dashboard_telemetry_members(const DeviceDashboard::DashboardTelemetry &telemetry, MachineObject *obj);
+    void reset_dashboard_telemetry_sources();
     void refresh_dashboard_panels(MachineObject *obj);
     void update_dashboard_connecting_overlay(MachineObject *obj);
     void retry_selected_printer_connection();
@@ -336,6 +346,19 @@ private:
     DeviceDashboard::PrintJobState m_moonraker_print_job;
     bool m_moonraker_status_fetch_in_progress{ false };
     std::string m_moonraker_status_machine_id;
+    DeviceDashboard::DashboardTelemetry m_ws_dashboard_telemetry;
+    DeviceDashboard::DashboardTelemetry m_http_dashboard_telemetry;
+    DeviceDashboard::DashboardTelemetry m_last_dashboard_telemetry;
+    bool m_has_ws_dashboard_telemetry{ false };
+    bool m_has_http_dashboard_telemetry{ false };
+    int64_t m_last_http_fallback_ms{ 0 };
+    int64_t m_last_server_info_ms{ 0 };
+    int64_t m_last_coprint_info_ms{ 0 };
+    bool m_identity_fetched{ false };
+    std::string m_metadata_filename;
+    std::string m_metadata_body;
+    std::string m_objects_list_body;
+    std::string m_hostname_hint;
     bool m_dashboard_snapshot_ready{ false };
     bool m_filament_snapshot_ready{ false };
     bool m_filament_snapshot_fetch_in_progress{ false };

@@ -2390,6 +2390,7 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
 
     // Reconnection logic
     ws_reconnect_requested.store(false); // Reset reconnect flag
+    ws_resubscribe_requested.store(false);
     int retry_count = 0;
 
     auto stream_still_current = [this]() { return !ws_stop.load(); };
@@ -2504,68 +2505,81 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
                 throw beast::system_error{ec};
             }
 
-            std::set<std::string> subscribe_objects = {"print_stats", "virtual_sdcard"};
-            std::set<std::string> available_objects;
-            std::string           list_error;
-            if (fetch_object_list(base_url, api_key, available_objects, list_error)) {
-                {
-                    std::lock_guard<std::recursive_mutex> lock(payload_mutex);
-                    this->available_objects = std::move(available_objects);
-                }
-
-                if (this->available_objects.count("heater_bed") != 0) {
-                    subscribe_objects.insert("heater_bed");
-                }
-                if (this->available_objects.count("fan") != 0) {
-                    subscribe_objects.insert("fan");
-                }
-
-                // Per-tool cooling fans for multi-extruder printers (e.g. Quadro: fan_generic fan_t0..t3)
-                for (int i = 0; i < 4; ++i) {
-                    const std::string fan_key = "fan_generic fan_t" + std::to_string(i);
-                    if (this->available_objects.count(fan_key) != 0) {
-                        subscribe_objects.insert(fan_key);
+            auto build_subscribe_payload = [&]() {
+                std::set<std::string> subscribe_objects = {"print_stats", "virtual_sdcard"};
+                std::set<std::string> available_objects;
+                std::string           list_error;
+                if (fetch_object_list(base_url, api_key, available_objects, list_error)) {
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(payload_mutex);
+                        this->available_objects = std::move(available_objects);
                     }
-                }
 
-                // Add toolhead for homing status
-                if (this->available_objects.count("toolhead") != 0) {
-                    subscribe_objects.insert("toolhead");
-                }
+                    if (this->available_objects.count("heater_bed") != 0) {
+                        subscribe_objects.insert("heater_bed");
+                    }
+                    if (this->available_objects.count("fan") != 0) {
+                        subscribe_objects.insert("fan");
+                    }
 
-                // Add display_status for layer info (if available)
-                if (this->available_objects.count("display_status") != 0) {
+                    // Per-tool cooling fans for multi-extruder printers (e.g. Quadro: fan_generic fan_t0..t3)
+                    for (int i = 0; i < 4; ++i) {
+                        const std::string fan_key = "fan_generic fan_t" + std::to_string(i);
+                        if (this->available_objects.count(fan_key) != 0) {
+                            subscribe_objects.insert(fan_key);
+                        }
+                    }
+
+                    // Add toolhead for homing status
+                    if (this->available_objects.count("toolhead") != 0) {
+                        subscribe_objects.insert("toolhead");
+                    }
+
+                    // Add display_status for layer info (if available)
+                    if (this->available_objects.count("display_status") != 0) {
+                        subscribe_objects.insert("display_status");
+                    }
+                    if (this->available_objects.count("gcode_move") != 0) {
+                        subscribe_objects.insert("gcode_move");
+                    }
+                    if (this->available_objects.count("idle_timeout") != 0) {
+                        subscribe_objects.insert("idle_timeout");
+                    }
+
+                    for (const auto& name : this->available_objects) {
+                        if (name == "extruder" || name.rfind("extruder", 0) == 0) {
+                            subscribe_objects.insert(name);
+                        }
+                        if (name.rfind("output_pin ", 0) == 0 || name.rfind("pwm_tool ", 0) == 0) {
+                            const std::string pin = name.substr(name.find(' ') + 1);
+                            std::string normalized = pin;
+                            boost::algorithm::to_lower(normalized);
+                            if (normalized.find("light") != std::string::npos || normalized.find("led") != std::string::npos ||
+                                normalized.find("camera") != std::string::npos || normalized.find("webcam") != std::string::npos)
+                                subscribe_objects.insert(name);
+                        }
+                    }
+                } else {
+                    subscribe_objects.insert("extruder");
+                    subscribe_objects.insert("heater_bed");
+                    subscribe_objects.insert("toolhead"); // Add toolhead as fallback
                     subscribe_objects.insert("display_status");
-                }
-                if (this->available_objects.count("gcode_move") != 0) {
                     subscribe_objects.insert("gcode_move");
-                }
-                if (this->available_objects.count("idle_timeout") != 0) {
+                    subscribe_objects.insert("fan");      // Try to subscribe to fan as fallback
                     subscribe_objects.insert("idle_timeout");
                 }
 
-                for (const auto& name : this->available_objects) {
-                    if (name == "extruder" || name.rfind("extruder", 0) == 0) {
-                        subscribe_objects.insert(name);
-                    }
-                    if (name.rfind("output_pin ", 0) == 0 || name.rfind("pwm_tool ", 0) == 0) {
-                        const std::string pin = name.substr(name.find(' ') + 1);
-                        std::string normalized = pin;
-                        boost::algorithm::to_lower(normalized);
-                        if (normalized.find("light") != std::string::npos || normalized.find("led") != std::string::npos ||
-                            normalized.find("camera") != std::string::npos || normalized.find("webcam") != std::string::npos)
-                            subscribe_objects.insert(name);
-                    }
+                nlohmann::json subscribe;
+                subscribe["jsonrpc"]   = "2.0";
+                subscribe["method"]    = "printer.objects.subscribe";
+                nlohmann::json objects = nlohmann::json::object();
+                for (const auto& name : subscribe_objects) {
+                    objects[name] = nullptr;
                 }
-            } else {
-                subscribe_objects.insert("extruder");
-                subscribe_objects.insert("heater_bed");
-                subscribe_objects.insert("toolhead"); // Add toolhead as fallback
-                subscribe_objects.insert("display_status");
-                subscribe_objects.insert("gcode_move");
-                subscribe_objects.insert("fan");      // Try to subscribe to fan as fallback
-                subscribe_objects.insert("idle_timeout");
-            }
+                subscribe["params"]["objects"] = std::move(objects);
+                subscribe["id"]                = 1;
+                return subscribe.dump();
+            };
 
             // Queried before the subscription, so the first status push already carries the storage state
             if (!ws_stop.load()) {
@@ -2573,16 +2587,7 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
             }
             auto last_storage_check = std::chrono::steady_clock::now();
 
-            nlohmann::json subscribe;
-            subscribe["jsonrpc"]   = "2.0";
-            subscribe["method"]    = "printer.objects.subscribe";
-            nlohmann::json objects = nlohmann::json::object();
-            for (const auto& name : subscribe_objects) {
-                objects[name] = nullptr;
-            }
-            subscribe["params"]["objects"] = std::move(objects);
-            subscribe["id"]                = 1;
-            const std::string subscribe_payload = subscribe.dump();
+            const std::string subscribe_payload = build_subscribe_payload();
             if (const auto ec = run([&](auto&& handler) { ws.async_write(net::buffer(subscribe_payload), handler); })) {
                 throw beast::system_error{ec};
             }
@@ -2625,6 +2630,15 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
                 if (ws_reconnect_requested.exchange(false)) {
                     connection_lost = true;
                     break;
+                }
+                if (ws_resubscribe_requested.exchange(false) && !ws_stop.load()) {
+                    const std::string resubscribe_payload = build_subscribe_payload();
+                    if (const auto write_ec = run([&](auto&& handler) { ws.async_write(net::buffer(resubscribe_payload), handler); })) {
+                        BOOST_LOG_TRIVIAL(warning) << "MoonrakerPrinterAgent: websocket resubscribe error: " << write_ec.message();
+                        connection_lost = true;
+                        break;
+                    }
+                    BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent: resubscribed after Klippy ready";
                 }
                 // Moonraker sends no free space updates, so they are re-read here; its proc stats arrive every second
                 if (last_message - last_storage_check >= timings.storage_check && !ws_stop.load()) {
@@ -2772,6 +2786,7 @@ void MoonrakerPrinterAgent::handle_ws_message(const std::string& dev_id, const s
             update_status_cache(updates);
             updated     = true;
             is_critical = true; // Klippy events are critical
+            ws_resubscribe_requested.store(true);
         } else if (method == "notify_klippy_shutdown") {
             nlohmann::json updates;
             updates["print_stats"]["state"] = "error";

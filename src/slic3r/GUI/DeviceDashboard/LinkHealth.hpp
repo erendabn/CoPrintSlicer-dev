@@ -33,6 +33,7 @@ public:
     void ws_message(int64_t now_ms);
     void http_ok(const std::string &klippy_state, int64_t now_ms);
     void http_fail(int64_t now_ms);
+    void klippy_notify(const std::string &klippy_state, int64_t now_ms);
     void tick(int64_t now_ms);
     void force_offline(int64_t now_ms);
 

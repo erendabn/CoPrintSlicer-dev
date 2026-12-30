@@ -35,6 +35,7 @@
 #include "slic3r/GUI/DeviceDashboard/PrinterOfflineOverlay.hpp"
 #include "slic3r/GUI/DeviceDashboard/LinkHealth.hpp"
 #include "slic3r/GUI/DeviceDashboard/DashboardTelemetry.hpp"
+#include "slic3r/GUI/DeviceDashboard/DashboardPollPolicy.hpp"
 #include "slic3r/Utils/MoonrakerPrinterAgent.hpp"
 #include "slic3r/GUI/DeviceDashboard/panels/CameraPanel.hpp"
 #include "slic3r/GUI/DeviceDashboard/FilamentSelectDialog.hpp"
@@ -6495,6 +6496,339 @@ void PrinterWebView::reveal_dashboard_if_ready(MachineObject *obj)
     rebuild_sidebar_printer_list();
 }
 
+void PrinterWebView::reset_dashboard_telemetry_sources()
+{
+    m_ws_dashboard_telemetry = DeviceDashboard::DashboardTelemetry();
+    m_http_dashboard_telemetry = DeviceDashboard::DashboardTelemetry();
+    m_last_dashboard_telemetry = DeviceDashboard::DashboardTelemetry();
+    m_has_ws_dashboard_telemetry = false;
+    m_has_http_dashboard_telemetry = false;
+    m_last_http_fallback_ms = 0;
+    m_last_server_info_ms = 0;
+    m_last_coprint_info_ms = 0;
+    m_identity_fetched = false;
+    m_metadata_filename.clear();
+    m_metadata_body.clear();
+    m_objects_list_body.clear();
+    m_hostname_hint.clear();
+}
+
+void PrinterWebView::apply_klippy_from_machine(MachineObject *obj)
+{
+    if (obj == nullptr || obj->klippy_state.empty())
+        return;
+    LinkHealth *health = link_health_for(obj);
+    if (health == nullptr || !health->ws_connected())
+        return;
+    health->klippy_notify(obj->klippy_state, LinkHealthHub::now_ms());
+    LinkHealthHub::instance().apply(obj);
+    m_klippy_state = obj->klippy_state;
+    m_has_active_printer_connection = klippy_is_ready(m_klippy_state);
+}
+
+void PrinterWebView::cache_dashboard_telemetry_members(const DeviceDashboard::DashboardTelemetry &telemetry, MachineObject *obj)
+{
+    const std::string base = moonraker_base_url(obj);
+    int moonraker_tool_count = telemetry.tool_count;
+    for (int i = 0; i < 4; ++i) {
+        if (telemetry.nozzles[i].available) {
+            m_moonraker_nozzle_current[i] = telemetry.nozzles[i].current;
+            m_moonraker_nozzle_target[i] = telemetry.nozzles[i].target;
+        }
+        if (telemetry.fans[i].available)
+            m_moonraker_fan_percent[i] = telemetry.fans[i].percent;
+        m_moonraker_fan_available[i] = telemetry.fans[i].available;
+    }
+    if (telemetry.bed_available) {
+        m_moonraker_bed_current = telemetry.bed_current;
+        m_moonraker_bed_target = telemetry.bed_target;
+    }
+    if (moonraker_tool_count > 0)
+        m_moonraker_available_tool_count = std::clamp(moonraker_tool_count, 1, DeviceDashboard::MaxDashboardTools);
+    if (telemetry.active_tool >= 0)
+        m_selected_extruder_index = telemetry.active_tool;
+
+    update_dashboard_homing(telemetry.gcode_busy, telemetry.got_idle_timeout);
+
+    DeviceDashboard::PrintJobState moonraker_print_job;
+    moonraker_print_job.has_active_job = telemetry.has_active_job;
+    if (telemetry.job_state == "paused" || telemetry.job_state == "pausing")
+        moonraker_print_job.state = DeviceDashboard::PrintCommandState::Paused;
+    else if (telemetry.job_state == "printing")
+        moonraker_print_job.state = DeviceDashboard::PrintCommandState::Printing;
+    if (moonraker_print_job.has_active_job) {
+        if (!telemetry.file_name.empty())
+            moonraker_print_job.file_name = from_u8(telemetry.file_name);
+        moonraker_print_job.current_layer = telemetry.current_layer;
+        moonraker_print_job.total_layers = telemetry.total_layers;
+        moonraker_print_job.thumbnail_url = obj != nullptr && obj->slice_info != nullptr
+            ? from_u8(obj->slice_info->thumbnail_url)
+            : wxString();
+        moonraker_print_job.progress_percent = telemetry.progress_percent;
+
+        double filament_total = 0.0;
+        double gcode_start_byte = 0.0;
+        double gcode_end_byte = 0.0;
+        int slicer_estimated = 0;
+        if (!m_metadata_body.empty()) {
+            auto metadata = nlohmann::json::parse(m_metadata_body, nullptr, false, true);
+            if (!metadata.is_discarded()) {
+                if (metadata.contains("result"))
+                    metadata = metadata["result"];
+                if (metadata.is_object()) {
+                    if (moonraker_print_job.thumbnail_url.IsEmpty())
+                        moonraker_print_job.thumbnail_url = moonraker_thumbnail_url_from_metadata(metadata, base);
+                    if (metadata.contains("filament_total") && metadata["filament_total"].is_number())
+                        filament_total = metadata["filament_total"].get<double>();
+                    if (metadata.contains("estimated_time") && metadata["estimated_time"].is_number())
+                        slicer_estimated = std::max(0, static_cast<int>(metadata["estimated_time"].get<double>()));
+                    if (metadata.contains("gcode_start_byte") && metadata["gcode_start_byte"].is_number())
+                        gcode_start_byte = metadata["gcode_start_byte"].get<double>();
+                    if (metadata.contains("gcode_end_byte") && metadata["gcode_end_byte"].is_number())
+                        gcode_end_byte = metadata["gcode_end_byte"].get<double>();
+                    if (moonraker_print_job.total_layers <= 0) {
+                        if (metadata.contains("layer_count") && metadata["layer_count"].is_number_integer())
+                            moonraker_print_job.total_layers = metadata["layer_count"].get<int>();
+                        else if (metadata.contains("total_layer_count") && metadata["total_layer_count"].is_number_integer())
+                            moonraker_print_job.total_layers = metadata["total_layer_count"].get<int>();
+                    }
+                }
+            }
+        }
+
+        moonraker_finalize_print_job(moonraker_print_job, obj);
+        const double file_progress = DeviceDashboard::moonraker_file_progress_fraction(
+            telemetry.virtual_progress, telemetry.file_position, gcode_start_byte, gcode_end_byte);
+        if (file_progress > 0.0)
+            moonraker_print_job.progress_percent = std::clamp(
+                static_cast<int>(std::round(file_progress * 100.0)), 0, 100);
+        if (slicer_estimated <= 0 && obj != nullptr && obj->slice_info != nullptr)
+            slicer_estimated = obj->slice_info->prediction;
+        if (slicer_estimated > 0) {
+            moonraker_print_job.remaining_seconds = DeviceDashboard::moonraker_slicer_remaining_seconds(
+                slicer_estimated, telemetry.print_duration);
+            moonraker_print_job.elapsed_seconds = slicer_estimated;
+        } else {
+            moonraker_print_job.remaining_seconds = DeviceDashboard::moonraker_compute_remaining_seconds(
+                telemetry.print_duration, file_progress, telemetry.filament_used, filament_total);
+            moonraker_print_job.elapsed_seconds = DeviceDashboard::moonraker_compute_total_estimate_seconds(
+                telemetry.print_duration, moonraker_print_job.remaining_seconds);
+        }
+        if (moonraker_print_job.total_layers > 0 && moonraker_print_job.current_layer <= 0)
+            moonraker_print_job.current_layer = std::clamp(
+                static_cast<int>(std::ceil(moonraker_print_job.total_layers * std::clamp(moonraker_print_job.progress_percent, 0, 100) / 100.0)),
+                1,
+                moonraker_print_job.total_layers);
+    }
+
+    if (telemetry.got_print_state) {
+        m_has_moonraker_print_status = true;
+        m_moonraker_print_job = moonraker_print_job;
+    }
+    m_has_moonraker_status = telemetry.got_any;
+}
+
+void PrinterWebView::apply_selected_dashboard_telemetry(MachineObject *obj)
+{
+    LinkHealth *health = link_health_for(obj);
+    const bool ws_connected = health != nullptr && health->ws_connected();
+    if (ws_connected && obj != nullptr) {
+        m_ws_dashboard_telemetry = DeviceDashboard::dashboard_telemetry_from_machine(obj);
+        m_has_ws_dashboard_telemetry = m_ws_dashboard_telemetry.got_any;
+        m_has_http_dashboard_telemetry = false;
+    }
+
+    const DeviceDashboard::DashboardTelemetrySelection selection =
+        DeviceDashboard::select_dashboard_telemetry(
+            ws_connected,
+            m_has_ws_dashboard_telemetry ? &m_ws_dashboard_telemetry : nullptr,
+            m_has_http_dashboard_telemetry ? &m_http_dashboard_telemetry : nullptr,
+            m_last_dashboard_telemetry.got_any ? &m_last_dashboard_telemetry : nullptr);
+    if (!selection.telemetry.got_any)
+        return;
+    m_last_dashboard_telemetry = selection.telemetry;
+    cache_dashboard_telemetry_members(selection.telemetry, obj);
+}
+
+void PrinterWebView::refresh_moonraker_side_http_from_selected_machine(bool fetch_identity,
+                                                                       bool fetch_coprint_info,
+                                                                       bool fetch_server_info,
+                                                                       bool fetch_metadata)
+{
+    if (m_destroying)
+        return;
+    if (!fetch_identity && !fetch_coprint_info && !fetch_server_info && !fetch_metadata)
+        return;
+    if (m_moonraker_status_fetch_in_progress)
+        return;
+
+    auto *dev_manager = wxGetApp().getDeviceManager();
+    MachineObject *obj = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+    const std::string base = moonraker_base_url(obj);
+    const std::string machine_id = obj != nullptr ? obj->get_dev_id() : std::string();
+    if (obj == nullptr || base.empty())
+        return;
+
+    std::string metadata_filename;
+    if (fetch_metadata) {
+        if (!m_ws_dashboard_telemetry.file_name.empty())
+            metadata_filename = m_ws_dashboard_telemetry.file_name;
+        else if (!m_last_dashboard_telemetry.file_name.empty())
+            metadata_filename = m_last_dashboard_telemetry.file_name;
+        if (!DeviceDashboard::dashboard_should_fetch_metadata(m_metadata_filename, metadata_filename))
+            fetch_metadata = false;
+    }
+    if (!fetch_identity && !fetch_coprint_info && !fetch_server_info && !fetch_metadata)
+        return;
+
+    m_moonraker_status_fetch_in_progress = true;
+    const int64_t started_ms = LinkHealthHub::now_ms();
+    if (fetch_server_info)
+        m_last_server_info_ms = started_ms;
+    if (fetch_coprint_info)
+        m_last_coprint_info_ms = started_ms;
+
+    std::weak_ptr<int> lifetime = m_lifetime_token;
+    std::thread([this, lifetime, machine_id, base, fetch_identity, fetch_coprint_info, fetch_server_info, fetch_metadata, metadata_filename]() {
+        std::string server_info_body;
+        std::string coprint_info_body;
+        std::string objects_list_body;
+        std::string hostname_hint;
+        std::string metadata_body;
+
+        if (fetch_server_info) {
+            Http::get(base + "/server/info")
+                .timeout_connect(2)
+                .timeout_max(4)
+                .on_complete([&](std::string response, unsigned status) {
+                    if (status == 200)
+                        server_info_body = std::move(response);
+                })
+                .on_error([](std::string, std::string, unsigned) {})
+                .perform_sync();
+        }
+        if (fetch_coprint_info) {
+            Http::get(base + "/machine/coprint/info")
+                .timeout_connect(2)
+                .timeout_max(5)
+                .on_complete([&](std::string response, unsigned status) {
+                    if (status == 200)
+                        coprint_info_body = std::move(response);
+                })
+                .on_error([](std::string, std::string, unsigned) {})
+                .perform_sync();
+        }
+        if (fetch_identity) {
+            Http::get(base + "/printer/objects/list")
+                .timeout_connect(2)
+                .timeout_max(4)
+                .on_complete([&](std::string response, unsigned status) {
+                    if (status == 200)
+                        objects_list_body = std::move(response);
+                })
+                .on_error([](std::string, std::string, unsigned) {})
+                .perform_sync();
+            auto capture_hostname = [&](const std::string &path) {
+                if (!hostname_hint.empty())
+                    return;
+                std::string response_body;
+                Http::get(base + path)
+                    .timeout_connect(2)
+                    .timeout_max(4)
+                    .on_complete([&](std::string response, unsigned status) {
+                        if (status == 200)
+                            response_body = std::move(response);
+                    })
+                    .on_error([](std::string, std::string, unsigned) {})
+                    .perform_sync();
+                if (response_body.empty())
+                    return;
+                auto parsed_host = nlohmann::json::parse(response_body, nullptr, false, true);
+                if (parsed_host.is_discarded())
+                    return;
+                if (parsed_host.contains("result"))
+                    parsed_host = parsed_host["result"];
+                if (!parsed_host.is_object())
+                    return;
+                if (parsed_host.contains("machine_name") && parsed_host["machine_name"].is_string())
+                    hostname_hint = parsed_host["machine_name"].get<std::string>();
+                else if (parsed_host.contains("hostname") && parsed_host["hostname"].is_string())
+                    hostname_hint = parsed_host["hostname"].get<std::string>();
+                else if (parsed_host.contains("system_info") && parsed_host["system_info"].is_object() &&
+                         parsed_host["system_info"].contains("hostname") &&
+                         parsed_host["system_info"]["hostname"].is_string())
+                    hostname_hint = parsed_host["system_info"]["hostname"].get<std::string>();
+            };
+            capture_hostname("/server/info");
+            capture_hostname("/printer/info");
+        }
+        if (fetch_metadata && !metadata_filename.empty()) {
+            const std::string metadata_url = base + "/server/files/metadata?filename=" + url_encode_path_preserving_slashes(metadata_filename);
+            Http::get(metadata_url)
+                .timeout_connect(2)
+                .timeout_max(4)
+                .on_complete([&](std::string response, unsigned status_code) {
+                    if (status_code == 200)
+                        metadata_body = std::move(response);
+                })
+                .on_error([](std::string, std::string, unsigned) {})
+                .perform_sync();
+        }
+
+        wxGetApp().CallAfter([this, lifetime, machine_id, fetch_identity, fetch_coprint_info, fetch_server_info, fetch_metadata,
+                              metadata_filename, server_info_body, coprint_info_body, objects_list_body, hostname_hint, metadata_body]() {
+            if (lifetime.expired() || m_destroying)
+                return;
+            if (m_moonraker_status_machine_id == machine_id)
+                m_moonraker_status_fetch_in_progress = false;
+            auto *dev_manager = wxGetApp().getDeviceManager();
+            MachineObject *obj = dev_manager ? dev_manager->get_selected_machine() : nullptr;
+            if (obj == nullptr || obj->get_dev_id() != machine_id)
+                return;
+
+            if (fetch_coprint_info && !coprint_info_body.empty()) {
+                m_device_serial = coprint_info_string(coprint_info_body, "serial_number");
+                m_device_os_version = coprint_info_string(coprint_info_body, "os_version");
+                m_device_last_update = coprint_info_string(coprint_info_body, "last_update_time");
+                if (m_update_page != nullptr && m_update_page->IsShownOnScreen())
+                    refresh_update_page_from_selected_machine();
+                refresh_printer_info_labels(obj);
+            }
+            if (fetch_identity) {
+                if (!objects_list_body.empty())
+                    m_objects_list_body = objects_list_body;
+                if (!hostname_hint.empty())
+                    m_hostname_hint = hostname_hint;
+                m_identity_fetched = true;
+            }
+            if (fetch_metadata && !metadata_body.empty()) {
+                m_metadata_filename = metadata_filename;
+                m_metadata_body = metadata_body;
+            }
+            if (fetch_server_info) {
+                LinkHealthHub &hub = LinkHealthHub::instance();
+                const int64_t now_ms = LinkHealthHub::now_ms();
+                if (server_info_body.empty()) {
+                    if (LinkHealth *health = link_health_for(obj))
+                        health->http_fail(now_ms);
+                } else if (LinkHealth *health = link_health_for(obj)) {
+                    std::string klippy = parse_klippy_state(server_info_body);
+                    if (health->ws_connected() && !obj->klippy_state.empty())
+                        klippy = obj->klippy_state;
+                    health->http_ok(klippy, now_ms);
+                    if (!health->ws_connected() && !klippy.empty())
+                        m_klippy_state = klippy;
+                }
+                hub.apply(obj);
+                apply_klippy_from_machine(obj);
+                sync_klippy_from_link_health(obj, m_klippy_state, m_has_active_printer_connection);
+            }
+            apply_selected_dashboard_telemetry(obj);
+            refresh_dashboard_panels(obj);
+        });
+    }).detach();
+}
+
 void PrinterWebView::refresh_moonraker_status_from_selected_machine()
 {
     if (m_destroying)
@@ -6525,6 +6859,7 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
         abort_preview_thumbnail();
         reset_filament_cache_and_ui();
         reset_dashboard_snapshot();
+        reset_dashboard_telemetry_sources();
         update_dashboard_connecting_overlay(nullptr);
         return;
     }
@@ -6547,15 +6882,52 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
         abort_preview_thumbnail();
         reset_filament_cache_and_ui();
         reset_dashboard_snapshot();
+        reset_dashboard_telemetry_sources();
     }
 
     begin_filament_snapshot_fetch(obj);
     poll_filament_wizard_if_needed();
 
+    sample_selected_websocket(obj);
+    apply_klippy_from_machine(obj);
+    apply_selected_dashboard_telemetry(obj);
+
+    DeviceDashboard::DashboardPollClock clock;
+    clock.now_ms = LinkHealthHub::now_ms();
+    clock.last_fallback_ms = m_last_http_fallback_ms;
+    clock.last_server_info_ms = m_last_server_info_ms;
+    clock.last_coprint_info_ms = m_last_coprint_info_ms;
+    clock.identity_fetched = m_identity_fetched;
+    clock.http_in_flight = m_moonraker_status_fetch_in_progress;
+    if (LinkHealth *health = link_health_for(obj))
+        clock.ws_connected = health->ws_connected();
+    const DeviceDashboard::DashboardPollActions actions = DeviceDashboard::dashboard_poll_actions(clock);
+
+    const std::string active_filename = !m_ws_dashboard_telemetry.file_name.empty()
+        ? m_ws_dashboard_telemetry.file_name
+        : m_last_dashboard_telemetry.file_name;
+    const bool fetch_metadata = DeviceDashboard::dashboard_should_fetch_metadata(m_metadata_filename, active_filename);
+
+    if (!actions.run_http_status_tour) {
+        refresh_moonraker_side_http_from_selected_machine(
+            actions.run_identity_once, actions.run_coprint_info, actions.run_server_info, fetch_metadata);
+        return;
+    }
+
     if (m_moonraker_status_fetch_in_progress)
         return;
 
     m_moonraker_status_fetch_in_progress = true;
+    m_last_http_fallback_ms = clock.now_ms;
+    m_last_server_info_ms = clock.now_ms;
+    if (actions.run_coprint_info)
+        m_last_coprint_info_ms = clock.now_ms;
+    const bool fetch_coprint_info = actions.run_coprint_info;
+    const bool fetch_identity = actions.run_identity_once;
+    const std::string cached_metadata_filename = m_metadata_filename;
+    const std::string cached_metadata_body = m_metadata_body;
+    const std::string cached_objects_list_body = m_objects_list_body;
+    const std::string cached_hostname_hint = m_hostname_hint;
     const std::string status_query_url = base +
         "/printer/objects/query?extruder=temperature,target"
         "&extruder1=temperature,target"
@@ -6574,7 +6946,8 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
         "&fan_generic%20fan_t3=speed,rpm";
 
     std::weak_ptr<int> lifetime = m_lifetime_token;
-    std::thread([this, lifetime, machine_id, base, status_query_url, fan_query_url]() {
+    std::thread([this, lifetime, machine_id, base, status_query_url, fan_query_url, fetch_coprint_info, fetch_identity,
+                 cached_metadata_filename, cached_metadata_body, cached_objects_list_body, cached_hostname_hint]() {
         std::string body;
         std::string fan_body;
         std::string coprint_info_body;
@@ -6592,18 +6965,20 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
 
         const std::string probed_klippy = parse_klippy_state(server_info_body);
         const bool klippy_ready = klippy_is_ready(probed_klippy);
-        std::string objects_list_body;
-        std::string hostname_hint;
+        std::string objects_list_body = cached_objects_list_body;
+        std::string hostname_hint = cached_hostname_hint;
 
-        Http::get(base + "/machine/coprint/info")
-            .timeout_connect(2)
-            .timeout_max(5)
-            .on_complete([&](std::string response, unsigned status) {
-                if (status == 200)
-                    coprint_info_body = std::move(response);
-            })
-            .on_error([](std::string, std::string, unsigned) {})
-            .perform_sync();
+        if (fetch_coprint_info) {
+            Http::get(base + "/machine/coprint/info")
+                .timeout_connect(2)
+                .timeout_max(5)
+                .on_complete([&](std::string response, unsigned status) {
+                    if (status == 200)
+                        coprint_info_body = std::move(response);
+                })
+                .on_error([](std::string, std::string, unsigned) {})
+                .perform_sync();
+        }
 
         // Temperatures, fans, files, and identity only while Klippy is ready.
         if (klippy_ready) {
@@ -6629,16 +7004,20 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                             if (print_stats.contains("filename") && print_stats["filename"].is_string()) {
                                 const std::string raw_filename = print_stats["filename"].get<std::string>();
                                 if (!raw_filename.empty()) {
-                                    const std::string metadata_url = base + "/server/files/metadata?filename=" + url_encode_path_preserving_slashes(raw_filename);
-                                    Http::get(metadata_url)
-                                        .timeout_connect(2)
-                                        .timeout_max(4)
-                                        .on_complete([&](std::string response, unsigned status_code) {
-                                            if (status_code == 200)
-                                                metadata_body = std::move(response);
-                                        })
-                                        .on_error([](std::string, std::string, unsigned) {})
-                                        .perform_sync();
+                                    if (!DeviceDashboard::dashboard_should_fetch_metadata(cached_metadata_filename, raw_filename)) {
+                                        metadata_body = cached_metadata_body;
+                                    } else {
+                                        const std::string metadata_url = base + "/server/files/metadata?filename=" + url_encode_path_preserving_slashes(raw_filename);
+                                        Http::get(metadata_url)
+                                            .timeout_connect(2)
+                                            .timeout_max(4)
+                                            .on_complete([&](std::string response, unsigned status_code) {
+                                                if (status_code == 200)
+                                                    metadata_body = std::move(response);
+                                            })
+                                            .on_error([](std::string, std::string, unsigned) {})
+                                            .perform_sync();
+                                    }
                                 }
                             }
                         }
@@ -6656,6 +7035,7 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                 .on_error([](std::string, std::string, unsigned) {})
                 .perform_sync();
 
+            if (fetch_identity) {
             Http::get(base + "/printer/objects/list")
                 .timeout_connect(2)
                 .timeout_max(4)
@@ -6699,9 +7079,10 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
             };
             capture_hostname("/server/info");
             capture_hostname("/printer/info");
+            }
         }
 
-        wxGetApp().CallAfter([this, lifetime, machine_id, body, fan_body, coprint_info_body, objects_list_body, metadata_body, hostname_hint, base, server_info_body]() {
+        wxGetApp().CallAfter([this, lifetime, machine_id, body, fan_body, coprint_info_body, objects_list_body, metadata_body, hostname_hint, base, server_info_body, fetch_identity, fetch_coprint_info]() {
             if (lifetime.expired() || m_destroying)
                 return;
             if (m_moonraker_status_machine_id == machine_id)
@@ -6711,13 +7092,23 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
             if (obj == nullptr || obj->get_dev_id() != machine_id)
                 return;
 
-            {
+            if (fetch_coprint_info && !coprint_info_body.empty()) {
                 m_device_serial = coprint_info_string(coprint_info_body, "serial_number");
                 m_device_os_version = coprint_info_string(coprint_info_body, "os_version");
                 m_device_last_update = coprint_info_string(coprint_info_body, "last_update_time");
                 if (m_update_page != nullptr && m_update_page->IsShownOnScreen())
                     refresh_update_page_from_selected_machine();
                 refresh_printer_info_labels(obj);
+            }
+            if (fetch_identity) {
+                if (!objects_list_body.empty())
+                    m_objects_list_body = objects_list_body;
+                if (!hostname_hint.empty())
+                    m_hostname_hint = hostname_hint;
+                m_identity_fetched = true;
+            }
+            if (!metadata_body.empty()) {
+                m_metadata_body = metadata_body;
             }
 
             const bool moonraker_reachable = !server_info_body.empty();
@@ -6727,28 +7118,37 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
                 if (LinkHealth *health = link_health_for(obj))
                     health->http_fail(now_ms);
             } else {
-                const std::string parsed_klippy = parse_klippy_state(server_info_body);
-                if (LinkHealth *health = link_health_for(obj))
+                std::string parsed_klippy = parse_klippy_state(server_info_body);
+                if (LinkHealth *health = link_health_for(obj)) {
+                    if (health->ws_connected() && !obj->klippy_state.empty())
+                        parsed_klippy = obj->klippy_state;
                     health->http_ok(parsed_klippy, now_ms);
+                }
                 if (!parsed_klippy.empty() || !server_info_body.empty())
                     m_klippy_state = parsed_klippy;
             }
             hub.apply(obj);
+            apply_klippy_from_machine(obj);
             sync_klippy_from_link_health(obj, m_klippy_state, m_has_active_printer_connection);
 
+            const bool ws_connected = link_health_for(obj) != nullptr && link_health_for(obj)->ws_connected();
             if (!moonraker_reachable) {
-                m_has_moonraker_status = false;
-                m_has_moonraker_print_status = false;
-                m_moonraker_print_job = DeviceDashboard::PrintJobState();
+                if (!ws_connected && !m_last_dashboard_telemetry.got_any) {
+                    m_has_moonraker_status = false;
+                    m_has_moonraker_print_status = false;
+                    m_moonraker_print_job = DeviceDashboard::PrintJobState();
+                }
             } else if (klippy_is_ready(m_klippy_state)) {
                 m_has_active_printer_connection = true;
             } else {
                 // Host is reachable; Klippy error/shutdown/disconnect is a warning,
                 // not a lost LAN connection. Keep polling until it recovers.
-                m_has_moonraker_status = false;
-                m_has_moonraker_print_status = false;
                 m_has_active_printer_connection = false;
-                m_moonraker_print_job = DeviceDashboard::PrintJobState();
+                if (!m_last_dashboard_telemetry.got_any) {
+                    m_has_moonraker_status = false;
+                    m_has_moonraker_print_status = false;
+                    m_moonraker_print_job = DeviceDashboard::PrintJobState();
+                }
             }
 
             if (!moonraker_reachable || !klippy_is_ready(m_klippy_state)) {
@@ -6897,6 +7297,17 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
 
             const DeviceDashboard::DashboardTelemetry telemetry =
                 DeviceDashboard::dashboard_telemetry_from_moonraker_objects(status, fan_status);
+            m_http_dashboard_telemetry = telemetry;
+            m_has_http_dashboard_telemetry = telemetry.got_any;
+            if (!metadata_body.empty() && !telemetry.file_name.empty()) {
+                m_metadata_filename = telemetry.file_name;
+                m_metadata_body = metadata_body;
+            }
+            if (link_health_for(obj) != nullptr && link_health_for(obj)->ws_connected()) {
+                apply_selected_dashboard_telemetry(obj);
+                finish_status_snapshot();
+                return;
+            }
 
             for (int i = 0; i < 4; ++i) {
                 if (!telemetry.nozzles[i].available)
@@ -7038,6 +7449,9 @@ void PrinterWebView::refresh_moonraker_status_from_selected_machine()
             }
 
             m_has_moonraker_status = got_any;
+            if (got_any)
+                m_last_dashboard_telemetry = telemetry;
+            apply_selected_dashboard_telemetry(obj);
             // Moonraker verisi geldi — sadece sıcaklık panelini güncelle
             // (refresh_layer_info_from_selected_machine() çağırmıyoruz;
             //  o fonksiyon içinde yeni bir Moonraker fetch başlatır → sonsuz döngü)
@@ -8985,6 +9399,8 @@ void PrinterWebView::handle_dashboard_command(const DeviceDashboard::DeviceComma
 
 void PrinterWebView::refresh_dashboard_panels(MachineObject *obj)
 {
+    apply_klippy_from_machine(obj);
+    apply_selected_dashboard_telemetry(obj);
     auto dashboard_state = DeviceDashboard::DashboardStateAdapter::from_machine(obj);
     if (m_moonraker_available_tool_count > 0)
         dashboard_state.movement.available_tool_count = m_moonraker_available_tool_count;
@@ -9034,8 +9450,7 @@ void PrinterWebView::refresh_dashboard_panels(MachineObject *obj)
         }
     }
 
-    // Moonraker WebSocket verileri MachineObject içinde değil, PrinterWebView'ın
-    // kendi m_moonraker_* alanlarında tutuluyor — DashboardStateAdapter çıktısının üzerine yaz.
+    // Apply the single selected telemetry source (WebSocket or HTTP fallback).
     if (m_has_moonraker_status && klippy_is_ready(m_klippy_state)) {
         dashboard_state.bed.temperature.available = true;
         dashboard_state.bed.temperature.current   = m_moonraker_bed_current;
@@ -9480,6 +9895,7 @@ void PrinterWebView::refresh_layer_info_from_selected_machine()
         }
         abort_preview_thumbnail();
         reset_dashboard_snapshot();
+        reset_dashboard_telemetry_sources();
     }
     const bool printer_connected = klippy_is_ready(m_klippy_state);
     const bool session_ready = printer_connected && is_dashboard_snapshot_ready();
@@ -9487,6 +9903,7 @@ void PrinterWebView::refresh_layer_info_from_selected_machine()
     const bool has_active_job = session_ready && m_dashboard_state_store.state().print_job.has_active_job;
 
     sample_selected_websocket(obj);
+    apply_klippy_from_machine(obj);
     sync_klippy_from_link_health(obj, m_klippy_state, m_has_active_printer_connection);
     update_sidebar_connect_attempt_state();
     refresh_moonraker_status_from_selected_machine();
