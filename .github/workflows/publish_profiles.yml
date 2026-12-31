@@ -42,7 +42,7 @@ jobs:
           MIN_APP_VERSION: ${{ inputs.min_app_version }}
         run: |
           chmod +x scripts/make_profile_ota.sh
-          ./scripts/make_profile_ota.sh build/profile_ota
+          ./scripts/make_profile_ota.sh
 
       - name: Publish to slicer-update worker
         env:
