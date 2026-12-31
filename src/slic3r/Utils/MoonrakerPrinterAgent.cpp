@@ -6,6 +6,7 @@
 #include "Http.hpp"
 #include "IPrinterAgent.hpp"
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r_version.h"
 #include "NetworkAgentFactory.hpp"
 #include "bambu_networking.hpp"
 #include "libslic3r/Config.hpp"
@@ -2536,9 +2537,9 @@ void MoonrakerPrinterAgent::run_status_stream(std::string dev_id, std::string ba
             identify["jsonrpc"]               = "2.0";
             identify["method"]                = "server.connection.identify";
             identify["params"]["client_name"] = "CoPrintSlicer";
-            identify["params"]["version"]     = MoonrakerPrinterAgent_VERSION;
+            identify["params"]["version"]     = SoftFever_VERSION;
             identify["params"]["type"]        = "agent";
-            identify["params"]["url"]         = "https://github.com/SoftFever/CoPrintSlicer";
+            identify["params"]["url"]         = "https://github.com/coprint/CoPrintSlicer";
             identify["id"]                    = 0;
             const std::string identify_payload = identify.dump();
             if (const auto ec = run([&](auto&& handler) { ws.async_write(net::buffer(identify_payload), handler); })) {
