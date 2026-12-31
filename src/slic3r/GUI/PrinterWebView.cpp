@@ -3041,13 +3041,13 @@ bool PrinterWebView::finish_add_moonraker_printer(const BBLocalMachine &machine,
 
     auto *dev_manager = wxGetApp().getDeviceManager();
     if (dev_manager == nullptr) {
-        wxMessageBox("Device manager hazir degil.", "IP Adresi ile Baglan", wxOK | wxICON_ERROR, this);
+        wxMessageBox(_L("The printer service is not ready yet. Try again in a few seconds."), _L("Add Printer"), wxOK | wxICON_ERROR, this);
         return false;
     }
 
     auto *agent = wxGetApp().getAgent();
     if (agent == nullptr) {
-        wxMessageBox("Network agent hazir degil.", "IP Adresi ile Baglan", wxOK | wxICON_ERROR, this);
+        wxMessageBox(_L("The printer service is not ready yet. Try again in a few seconds."), _L("Add Printer"), wxOK | wxICON_ERROR, this);
         return false;
     }
 
@@ -3058,7 +3058,7 @@ bool PrinterWebView::finish_add_moonraker_printer(const BBLocalMachine &machine,
         auto moonraker_agent = NetworkAgentFactory::create_printer_agent_by_id(
             "moonraker", agent->get_cloud_agent(), Slic3r::data_dir());
         if (moonraker_agent == nullptr) {
-            wxMessageBox("Moonraker network agent baslatilamadi.", "IP Adresi ile Baglan", wxOK | wxICON_ERROR, this);
+            wxMessageBox(_L("Could not start the printer connection."), _L("Add Printer"), wxOK | wxICON_ERROR, this);
             return false;
         }
         agent->set_printer_agent(moonraker_agent);
@@ -3104,7 +3104,7 @@ bool PrinterWebView::finish_add_moonraker_printer(const BBLocalMachine &machine,
 
     MachineObject *obj = dev_manager->insert_local_device(machine_to_add, "lan", "free", "", "", true);
     if (obj == nullptr) {
-        wxMessageBox("Yazici yerel cihaz listesine eklenemedi.", "IP Adresi ile Baglan", wxOK | wxICON_ERROR, this);
+        wxMessageBox(_L("Could not add the printer to the device list."), _L("Add Printer"), wxOK | wxICON_ERROR, this);
         return false;
     }
 
@@ -3117,7 +3117,7 @@ bool PrinterWebView::finish_add_moonraker_printer(const BBLocalMachine &machine,
 
     obj->local_use_ssl = use_ssl;
     if (!dev_manager->set_selected_machine(machine_to_add.dev_id)) {
-        wxMessageBox("Yazici secilemedi.", "IP Adresi ile Baglan", wxOK | wxICON_ERROR, this);
+        wxMessageBox(_L("The printer was added but could not be selected."), _L("Add Printer"), wxOK | wxICON_ERROR, this);
         return false;
     }
     m_has_active_printer_connection = true;
@@ -3943,37 +3943,6 @@ void PrinterWebView::show_add_printer_dialog()
 
     AddPrinterDialog dlg(this, this);
     dlg.ShowModal();
-}
-
-void PrinterWebView::prompt_ip_connect()
-{
-    wxTextEntryDialog ip_dialog(this, "Yazicinin IP adresini veya Moonraker adresini girin.", "IP Adresi ile Baglan");
-    if (ip_dialog.ShowModal() != wxID_OK)
-        return;
-
-    wxString ip_value = ip_dialog.GetValue();
-    ip_value.Trim(true);
-    ip_value.Trim(false);
-    if (ip_value.empty()) {
-        wxMessageBox("IP adresi bos olamaz.", "IP Adresi ile Baglan", wxOK | wxICON_WARNING, this);
-        return;
-    }
-
-    std::string host = into_u8(ip_value);
-    const bool has_scheme = host.rfind("http://", 0) == 0 || host.rfind("https://", 0) == 0;
-    const std::string normalized_host = MachineObject::dev_id_from_address(host);
-    std::string dev_ip = normalized_host;
-    if (!has_scheme && normalized_host.find(':') == std::string::npos)
-        dev_ip += ":7125";
-    const std::string dev_id = dev_ip;
-
-    BBLocalMachine machine;
-    machine.dev_id = dev_id;
-    machine.dev_ip = dev_ip;
-    machine.dev_name = friendly_host_from_address(dev_ip);
-    machine.printer_type = "Moonraker";
-
-    finish_add_moonraker_printer(machine, host.rfind("https://", 0) == 0);
 }
 
 void PrinterWebView::rebuild_printers_popup()

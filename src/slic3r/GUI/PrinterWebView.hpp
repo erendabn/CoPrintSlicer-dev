@@ -93,7 +93,6 @@ public:
     };
     void set_device_session_ui_handler(std::function<void(DeviceSessionUi, const wxString &, const wxString &)> handler);
     void acknowledge_device_connect_failure();
-    void prompt_ip_connect();
     void reset_placeholder_selections();
     void rebuild_printers_popup();
     void rebuild_sidebar_printer_list();
