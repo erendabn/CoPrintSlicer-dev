@@ -59,7 +59,8 @@ using namespace nlohmann;
 namespace Slic3r {
 
 static const std::string VERSION_CHECK_URL = "https://api.github.com/repos/coprint/CoPrintSlicer/releases";
-static const std::string PROFILE_UPDATE_URL = "https://api.github.com/repos/coprint/coprintslicer-profiles/releases/tags";
+// Placeholder until the profile manifest host is chosen. Override with orca_updater_url for tests.
+static const std::string PROFILE_UPDATE_URL = "https://slicer-update.coprint.workers.dev/profiles/version.json";
 
 constexpr const char* CONFIG_ORCA_UPDATER_URL = "orca_updater_url";
 

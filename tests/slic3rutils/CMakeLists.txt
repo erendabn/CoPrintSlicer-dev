@@ -22,6 +22,7 @@ add_executable(${_TEST_NAME}_tests
     test_printer_liveness_poll.cpp
     test_printer_identity.cpp
     test_update_check.cpp
+    test_profile_ota.cpp
     test_device_manager_integration.cpp
     test_web_media_controller.cpp
     test_part_plate.cpp

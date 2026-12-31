@@ -54,6 +54,7 @@
 #include "slic3r/GUI/format.hpp"
 #include "slic3r/GUI/NotificationManager.hpp"
 #include "slic3r/Utils/Http.hpp"
+#include "slic3r/Utils/ProfileOTA.hpp"
 #include "slic3r/Utils/bambu_networking.hpp"
 #include "slic3r/Config/Version.hpp"
 #include "slic3r/GUI/MarkdownTip.hpp"
@@ -264,6 +265,7 @@ struct PresetUpdater::priv
     // sync_vendor_config()/check_new_vendors() instead of written beside the cache.
     std::unordered_map<std::string, std::string> vendor_changelogs;
     mutable std::mutex vendor_changelogs_mutex;
+    bool ota_force { false };
     std::vector<std::thread> vendor_check_threads;
     std::atomic<bool> vendor_check_cancel{false};
 
@@ -667,256 +669,176 @@ void PresetUpdater::priv::sync_resources(std::string http_url, std::map<std::str
     }
 }
 
-void PresetUpdater::priv::sync_config()
+static void apply_profile_ota_tls(Http& http)
 {
-    auto cache_profile_path        = cache_path;
-    auto cache_profile_update_file = cache_path / "profiles_update.json";
-    std::string asset_name;
-    if (fs::exists(cache_profile_update_file)) {
-        try {
-            boost::nowide::ifstream f(cache_profile_update_file.string());
-            json                    data = json::parse(f);
-            if (data.contains("name"))
-                asset_name = data["name"].get<std::string>();
-            f.close();
-        } catch (const std::exception& ex) {
-            BOOST_LOG_TRIVIAL(error) << "[Orca Updater]: failed to read profiles_update.json when sync_config: " << ex.what() << std::endl;
-        } catch (...) {
-            // catch any other errors (that we have no information about)
-            BOOST_LOG_TRIVIAL(error) << "[Orca Updater]: unknown failure when reading profiles_update.json in sync_config" << std::endl;
+    http.tls_verify(true);
+    if (!Http::ca_file_supported())
+        return;
+    const std::string system_store = Http::tls_system_cert_store();
+    if (!system_store.empty() && fs::exists(system_store)) {
+        http.ca_file(system_store);
+        return;
+    }
+#ifdef __APPLE__
+    if (fs::exists("/etc/ssl/cert.pem"))
+        http.ca_file("/etc/ssl/cert.pem");
+#elif defined(__linux__)
+    static const char* bundles[] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/ca-bundle.pem"
+    };
+    for (const char* bundle : bundles) {
+        if (fs::exists(bundle)) {
+            http.ca_file(bundle);
+            return;
         }
     }
+#endif
+}
+
+void PresetUpdater::priv::sync_config()
+{
+    if (!enabled_config_update)
+        return;
+
     AppConfig *app_config = GUI::wxGetApp().app_config;
+    const std::string manifest_url = app_config->profile_update_url();
+    if (manifest_url.empty())
+        return;
 
-    auto profile_update_url = app_config->profile_update_url() + "/" + SoftFever_VERSION;
-    // parse the assets section and get the latest asset by comparing the name
-
-    Http::get(profile_update_url)
-        .on_error([cache_profile_path, cache_profile_update_file](std::string body, std::string error, unsigned http_status) {
-            // Orca: we check the response body to see if it's "Not Found", if so, it means for the current Orca version we don't have OTA
-            // updates, we can delete the cache file
-            if (!body.empty()) {
-                try {
-                    json j = json::parse(body);
-                    if (j.contains("message") && j["message"].get<std::string>() == "Not Found") {
-                        // The current Orca version does not have any OTA updates, delete the cache file
-                        if (fs::exists(cache_profile_path / "profiles"))
-                            fs::remove_all(cache_profile_path / "profiles");
-                        if (fs::exists(cache_profile_update_file))
-                            fs::remove(cache_profile_update_file);
-                    }
-                } catch (...) {}
-            }
-            BOOST_LOG_TRIVIAL(info) << format("Error getting: `%1%`: HTTP %2%, %3%", "sync_config_orca", http_status, error);
-        })
+    std::string manifest_body;
+    unsigned manifest_status = 0;
+    bool manifest_ok = false;
+    Http manifest_http = Http::get(manifest_url);
+    apply_profile_ota_tls(manifest_http);
+    manifest_http
         .timeout_connect(5)
-        .on_complete([this, asset_name, cache_profile_path, cache_profile_update_file](std::string body, unsigned http_status) {
-            // Http response OK
-            if (http_status != 200)
-                return;
-            try {
-                json j = json::parse(body);
-
-                struct update
-                {
-                    std::string url;
-                    std::string name;
-                    int         ver = -9999;
-                } latest_update;
-
-                if (!(j.contains("message") && j["message"].get<std::string>() == "Not Found")) {
-                    json assets = j.at("assets");
-                    if (assets.is_array()) {
-                        for (auto asset : assets) {
-                            std::string name          = asset["name"].get<std::string>();
-                            int         versionNumber = -1;
-                            std::regex  regexPattern("coprintslicer-profiles_ota_.*\\.([0-9]+)\\.zip$");
-                            std::smatch matches;
-                            if (std::regex_search(name, matches, regexPattern) && matches.size() > 1) {
-                                versionNumber = std::stoi(matches[1].str());
-                            }
-                            if (versionNumber > 0 && versionNumber > latest_update.ver) {
-                                latest_update.url  = asset["browser_download_url"].get<std::string>();
-                                latest_update.name = name;
-                                latest_update.ver  = versionNumber;
-                            }
-                        }
-                    }
-                }
-
-                if (cancel)
-                    return;
-
-                if (latest_update.ver > 0) {
-                    if (latest_update.name == asset_name)
-                        return;
-                    if (fs::exists(cache_profile_path / "profiles"))
-                        fs::remove_all(cache_profile_path / "profiles");
-                    fs::create_directories(cache_profile_path / "profiles");
-                    // download the file
-                    std::string download_url  = latest_update.url;
-                    std::string download_file = (cache_path / (latest_update.name + TMP_EXTENSION)).string();
-                    if (!get_file(download_url, download_file)) {
-                        return;
-                    }
-
-                    // extract the file downloaded
-                    BOOST_LOG_TRIVIAL(info) << "[Orca Updater]start to unzip the downloaded file " << download_file;
-                    if (!extract_file(download_file, cache_profile_path)) {
-                        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater]extract downloaded file"
-                                                   << " failed, path: " << download_file;
-                        return;
-                    }
-                    BOOST_LOG_TRIVIAL(info) << "[Orca Updater]finished unzip the downloaded file " << download_file;
-                    boost::nowide::ofstream f(cache_profile_update_file.string());
-                    json                    data;
-                    data["name"] = latest_update.name;
-                    f << data << std::endl;
-                    f.close();
-                } else {
-                    // The current Orca version does not have any OTA updates, delete the cache file
-                    if (fs::exists(cache_profile_path / "profiles"))
-                        fs::remove_all(cache_profile_path / "profiles");
-                    if (fs::exists(cache_profile_update_file))
-                        fs::remove(cache_profile_update_file);
-                }
-
-            } catch (...) {}
+        .timeout_max(30)
+        .on_progress([this](Http::Progress, bool& cancel_http) {
+            if (cancel)
+                cancel_http = true;
+        })
+        .on_error([&](std::string body, std::string error, unsigned http_status) {
+            (void) body;
+            BOOST_LOG_TRIVIAL(info) << "[Orca Updater] profile manifest request failed: HTTP "
+                                    << http_status << " " << error;
+        })
+        .on_complete([&](std::string body, unsigned http_status) {
+            manifest_status = http_status;
+            manifest_body = std::move(body);
+            manifest_ok = http_status == 200;
         })
         .perform_sync();
+
+    if (cancel)
+        return;
+    if (!manifest_ok) {
+        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] profile manifest unavailable, status " << manifest_status;
+        return;
+    }
+
+    ProfileOtaManifest manifest;
+    std::string parse_error;
+    if (!parse_profile_ota_manifest(manifest_body, manifest, parse_error)) {
+        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] profile manifest parse failed: " << parse_error;
+        return;
+    }
+
+    const Semver installed = installed_vendor_version(manifest.vendor);
+    const ProfileOtaDecision decision = evaluate_profile_ota(manifest, installed.to_string(), SoftFever_VERSION);
+    if (decision == ProfileOtaDecision::AppTooOld) {
+        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] profile update requires app " << manifest.min_app_version
+                                << ", running " << SoftFever_VERSION;
+        return;
+    }
+    if (decision != ProfileOtaDecision::Download) {
+        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] no newer profile package for " << manifest.vendor
+                                << ", installed " << installed.to_string()
+                                << ", remote " << manifest.profile_version;
+        return;
+    }
+
+    fs::create_directories(cache_path);
+    const fs::path zip_tmp = cache_path / "profiles.zip.tmp";
+    const fs::path zip_path = cache_path / "profiles.zip";
+    boost::system::error_code ec;
+    fs::remove(zip_tmp, ec);
+    fs::remove(zip_path, ec);
+
+    bool download_ok = false;
+    Http zip_http = Http::get(manifest.file_url);
+    apply_profile_ota_tls(zip_http);
+    zip_http
+        .timeout_connect(5)
+        .timeout_max(120)
+        .on_progress([this](Http::Progress, bool& cancel_http) {
+            if (cancel)
+                cancel_http = true;
+        })
+        .on_error([&](std::string body, std::string error, unsigned http_status) {
+            (void) body;
+            BOOST_LOG_TRIVIAL(info) << "[Orca Updater] profile zip download failed: HTTP "
+                                    << http_status << " " << error;
+        })
+        .on_complete([&](std::string body, unsigned http_status) {
+            if (http_status != 200)
+                return;
+            boost::nowide::ofstream out(zip_tmp.string(), std::ios::binary | std::ios::trunc);
+            if (!out)
+                return;
+            out.write(body.data(), static_cast<std::streamsize>(body.size()));
+            out.close();
+            download_ok = static_cast<bool>(out);
+        })
+        .perform_sync();
+
+    if (cancel || !download_ok) {
+        fs::remove(zip_tmp, ec);
+        return;
+    }
+
+    std::string verify_error;
+    if (!profile_ota_file_matches(zip_tmp.string(), manifest.file_size, manifest.file_sha256, verify_error)) {
+        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] profile zip rejected: " << verify_error;
+        fs::remove(zip_tmp, ec);
+        return;
+    }
+    fs::rename(zip_tmp, zip_path, ec);
+    if (ec) {
+        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] cannot store profile zip: " << ec.message();
+        fs::remove(zip_tmp, ec);
+        return;
+    }
+
+    if (fs::exists(cache_path / "profiles"))
+        fs::remove_all(cache_path / "profiles");
+    fs::create_directories(cache_path / "profiles");
+    if (!extract_file(zip_path, cache_path)) {
+        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] profile zip extract failed";
+        fs::remove(zip_path, ec);
+        fs::remove_all(cache_path / "profiles", ec);
+        return;
+    }
+    fs::remove(zip_path, ec);
+
+    {
+        std::lock_guard<std::mutex> lock(vendor_changelogs_mutex);
+        vendor_changelogs[manifest.vendor] = manifest.changelog;
+        ota_force = manifest.force;
+    }
+
+    GUI::wxGetApp().CallAfter([] {
+        GUI::wxGetApp().check_config_updates_from_updater();
+    });
 }
 
 
 void PresetUpdater::priv::sync_vendor_config(const std::string& vendor_id)
 {
-    if (!enabled_config_update) return;
-
-    BOOST_LOG_TRIVIAL(info) << "[Orca Updater] checking vendor update for " << vendor_id;
-
-    auto check_cancel = [this](Http::Progress, bool &cancel_http) {
-        if (cancel || vendor_check_cancel) cancel_http = true;
-    };
-
-    AppConfig *app_config = GUI::wxGetApp().app_config;
-    const std::string profile_url = app_config->profile_update_url();
-    // CoPrint profile zips come from the GitHub release feed handled by sync_config().
-    if (profile_url.find("github.com") != std::string::npos)
-        return;
-    std::string url = profile_url
-        + "?vendor=" + Http::url_encode(vendor_id)
-        + "&orca_version=" + Http::url_encode(SoftFever_VERSION);
-
-    std::string online_version_str; // this represents the PROFILE VERSION, not ORCA VERSION
-    std::string download_url_str;
-    std::string changelog;
-
-    BOOST_LOG_TRIVIAL(info) << "[Orca Updater] fetching vendor update status from " << url;
-
-    Http::get(url)
-        .timeout_connect(5)
-        .on_progress(check_cancel)
-        .on_error([&vendor_id](std::string body, std::string error, unsigned http_status) {
-            BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] vendor check HTTP error for "
-                                       << vendor_id << ": " << error;
-        })
-        .on_complete([&](std::string body, unsigned http_status) {
-            if (http_status != 200) return;
-            try {
-                json j = json::parse(body);
-                BOOST_LOG_TRIVIAL(info) << "[Orca Updater] url: " << url << " returned:" << body;
-
-                if (j.contains("vendor_version") && j.contains("download_url")) {
-                    online_version_str = j["vendor_version"].get<std::string>();
-                    download_url_str = j["download_url"].get<std::string>();
-                    changelog        = j.value("changelog", std::string());
-                }
-            } catch (const std::exception& e) {
-                BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] vendor check JSON parse failed: " << e.what();
-            }
-        })
-        .perform_sync();
-
-    if (cancel || vendor_check_cancel) return;
-    if (online_version_str.empty() || download_url_str.empty()) {
-        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] no update available for vendor " << vendor_id;
-        return;
-    }
-
-    if (cancel || vendor_check_cancel) return;
-
-    // Clear only this vendor's cached data
-    auto cache_profile_path = cache_path / "profiles";
-    fs::create_directories(cache_profile_path);
-    boost::system::error_code ec;
-    fs::remove_all(cache_profile_path / vendor_id, ec);
-    fs::remove(cache_profile_path / (vendor_id + ".json"), ec);
-    // Orca: the OPC cache is the vendor's whole installation in one file; clear it too.
-    fs::remove(cache_profile_path / (vendor_id + ".opc"), ec);
-    // Best-effort cleanup of the legacy on-disk changelog written by older builds
-    // (changelogs are now kept in memory - see vendor_changelogs).
-    fs::remove(cache_profile_path / (vendor_id + ".changelog"), ec);
-
-    // Download the zip
-    BOOST_LOG_TRIVIAL(info) << "[Orca Updater] downloading update for " << vendor_id
-                            << " version " << online_version_str;
-    fs::path download_file = cache_path / (vendor_id + TMP_EXTENSION);
-    bool download_ok = false;
-
-    Http::get(download_url_str)
-        .timeout_connect(5)
-        .on_progress(check_cancel)
-        .on_error([&vendor_id](std::string body, std::string error, unsigned http_status) {
-            BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] download failed for " << vendor_id << ": " << error;
-        })
-        .on_complete([&](std::string body, unsigned http_status) {
-            if (http_status != 200) return;
-            fs::fstream file(download_file, std::ios::out | std::ios::binary | std::ios::trunc);
-            if (!file.good()) return;
-            file.write(body.c_str(), body.size());
-            file.close();
-            if (file.good())
-                download_ok = true;
-        })
-        .perform_sync();
-
-    if (!download_ok || cancel || vendor_check_cancel) return;
-
-    // Extract vendor profile bundles under ota/profiles. The downloaded zip contains
-    // either the vendor json/folder or the vendor cache at its root.
-    BOOST_LOG_TRIVIAL(info) << "[Orca Updater] extracting update for " << vendor_id;
-    if (!extract_file(download_file, cache_profile_path)) {
-        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] extraction failed for " << vendor_id;
-        return;
-    }
-    fs::remove(download_file, ec);
-
-    if (cancel || vendor_check_cancel) return;
-
-    const fs::path cached_vendor_json = cache_profile_path / (vendor_id + ".json");
-    const fs::path cached_vendor_folder = cache_profile_path / vendor_id;
-
-    const fs::path cached_vendor_opc = cache_profile_path / (vendor_id + ".opc");
-
-    bool is_json_update = fs::is_regular_file(cached_vendor_json) && fs::is_directory(cached_vendor_folder) && !fs::is_empty(cached_vendor_folder);
-    bool is_opc_update = fs::is_regular_file(cached_vendor_opc);
-    if (!is_json_update && !is_opc_update) {
-        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] rejected update for " << vendor_id
-                                   << ": expected " << vendor_id << ".json and a non-empty "
-                                   << vendor_id << " directory, or OPC update format.";
-        fs::remove_all(cached_vendor_folder, ec);
-        fs::remove(cached_vendor_json, ec);
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(vendor_changelogs_mutex);
-        vendor_changelogs[vendor_id] = std::move(changelog);
-    }
-
-    BOOST_LOG_TRIVIAL(info) << "[Orca Updater] vendor " << vendor_id << " update cached, notifying UI";
-    GUI::wxGetApp().CallAfter([] {
-        GUI::wxGetApp().check_config_updates_from_updater();
-    });
+    // CoPrint profile packages come from the manifest handled by sync_config().
+    (void) vendor_id;
 }
 
 
@@ -1383,6 +1305,8 @@ Updates PresetUpdater::priv::get_config_updates(const Semver &old_slic3r_version
 				description = key_values[BBL_JSON_KEY_DESCRIPTION];
 				if (key_values.find(BBL_JSON_KEY_FORCE_UPDATE) != key_values.end())
 					force_update = (key_values[BBL_JSON_KEY_FORCE_UPDATE] == "1")?true:false;
+				if (ota_force)
+					force_update = true;
 				auto config_version = Semver::parse(key_values[BBL_JSON_KEY_VERSION]);
 				if (config_version)
 					cache_ver = *config_version;
@@ -1590,285 +1514,9 @@ void PresetUpdater::check_vendor_update(const std::string& vendor_id)
 void PresetUpdater::priv::check_new_vendors(const std::set<std::string>& system_vendors,
                                              std::function<void(std::vector<std::string>, bool)> callback)
 {
-    vendor_check_threads.emplace_back([this, system_vendors, callback]() {
-        AppConfig* app_config = GUI::wxGetApp().app_config;
-        std::string url       = app_config->profile_update_url() + "/new?orcaslicer_version=" + Http::url_encode(SoftFever_VERSION);
-
-        auto check_cancel = [this](Http::Progress, bool& cancel_http) {
-            if (cancel || vendor_check_cancel)
-                cancel_http = true;
-        };
-
-        json request_body = json::object();
-        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] checking new vendors for:";
-        for (const auto& vendor_id : system_vendors) {
-            // Orca: installed_vendor_version() reads whichever form the vendor is
-            // installed as - the .json profile or the .opc preset cache stamp -
-            // so a cache-only vendor is not reported as version 0.0.0 and then
-            // endlessly re-offered by the server.
-            Semver installed_ver = installed_vendor_version(vendor_id);
-            request_body[vendor_id] = installed_ver.to_string();
-            BOOST_LOG_TRIVIAL(info) << vendor_id << " (installed version " << installed_ver.to_string() << ")";
-        }
-        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] new vendor check request url: " << url;
-        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] new vendor check request body: " << request_body.dump(2);
-
-        json response_json;
-        bool got_response = false;
-
-        auto post = Http::post(url);
-
-        post.timeout_connect(5);
-        post.on_progress(check_cancel);
-        post.header("Content-Type", "application/json");
-        post.on_error([](std::string body, std::string error, unsigned http_status) {
-                BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] new vendor check HTTP error: " << error;
-            })
-            .on_complete([&response_json, &got_response](std::string body, unsigned http_status) {
-                if (http_status != 200)
-                    return;
-                try {
-                    json j = json::parse(body);
-                    if (j.is_object()) {
-                        response_json = std::move(j);
-                        got_response  = true;
-                    }
-                } catch (const std::exception& e) {
-                    BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] new vendor check JSON parse failed: " << e.what();
-                }
-            });
-
-        post.set_post_body(request_body.dump());
-        post.perform_sync();
-
-        if (cancel || vendor_check_cancel)
-            return;
-
-        if (!got_response) {
-            GUI::wxGetApp().CallAfter([callback]() { callback({}, false); });
-            return;
-        }
-
-        // Collect candidates before touching the filesystem or network again.
-        struct NewVendorCandidate
-        {
-            std::string vendor_id;
-            Semver      version;
-            std::string download_url;
-            std::string changelog;
-        };
-        std::vector<NewVendorCandidate> candidates;
-        for (auto it = response_json.begin(); it != response_json.end(); ++it) {
-            const json& entry = it.value();
-            if (!entry.is_object())
-                continue;
-            std::string download_url_str = entry.value("download_url", std::string());
-            if (download_url_str.empty())
-                continue;
-
-            NewVendorCandidate candidate;
-            candidate.vendor_id     = it.key();
-            auto parsed_ver         = Semver::parse(entry.value("version", std::string()));
-            candidate.version       = parsed_ver ? *parsed_ver : Semver();
-            candidate.download_url  = std::move(download_url_str);
-            candidate.changelog     = entry.value("changelog", std::string());
-            candidates.push_back(std::move(candidate));
-        }
-
-        if (candidates.empty()) {
-            GUI::wxGetApp().CallAfter([callback]() { callback({}, false); });
-            return;
-        }
-
-        // Orca: the confirmation dialog must run on the UI thread; if confirmed, the actual
-        // download/install work is dispatched back onto a new background thread from there,
-        // same as check_vendor_update() does for a single vendor.
-        GUI::wxGetApp().CallAfter([this, candidates, callback]() {
-            std::vector<GUI::MsgUpdateConfig::Update> updates_msg;
-            for (const auto& candidate : candidates)
-                updates_msg.emplace_back(candidate.vendor_id, candidate.version, std::string(), candidate.changelog);
-
-            GUI::MsgUpdateConfig dlg(updates_msg);
-            if (dlg.ShowModal() != wxID_OK) {
-                BOOST_LOG_TRIVIAL(info) << "[Orca Updater] user declined installing new vendors";
-                callback({}, true);
-                return;
-            }
-
-            // Orca: the actual download runs on a background thread below (so it doesn't block the
-            // UI), but that also means nothing visibly happens for the several seconds it can take
-            // (longer still if a retry kicks in) — push a notification so it's clear work is
-            // ongoing rather than looking hung.
-            {
-                std::string vendor_list;
-                for (const auto& candidate : candidates) {
-                    if (!vendor_list.empty())
-                        vendor_list += ", ";
-                    vendor_list += candidate.vendor_id;
-                }
-                GUI::wxGetApp().plater()->get_notification_manager()->push_notification(GUI::format(
-                    // TRN %1% is a comma-separated list of vendor names.
-                    _L_PLURAL("Downloading new vendor profile: %1%...", "Downloading new vendor profiles: %1%...", candidates.size()),
-                    vendor_list));
-            }
-
-            vendor_check_threads.emplace_back([this, candidates, callback]() {
-                auto check_cancel = [this](Http::Progress, bool& cancel_http) {
-                    if (cancel || vendor_check_cancel)
-                        cancel_http = true;
-                };
-
-                std::vector<std::string> new_vendor_ids;
-                std::vector<std::string> failed_vendor_ids;
-                auto                     cache_profile_path = cache_path / "profiles";
-                fs::create_directories(cache_profile_path);
-                boost::system::error_code ec;
-
-                for (const auto& candidate : candidates) {
-                    if (cancel || vendor_check_cancel)
-                        break;
-
-                    const std::string& vendor_id        = candidate.vendor_id;
-                    const std::string& download_url_str = candidate.download_url;
-                    std::string        changelog         = candidate.changelog;
-
-                    BOOST_LOG_TRIVIAL(info) << "[Orca Updater] downloading new vendor " << vendor_id << " version " << candidate.version.to_string();
-
-                    // Clear only this vendor's cached data, same as sync_vendor_config().
-                    fs::remove_all(cache_profile_path / vendor_id, ec);
-                    fs::remove(cache_profile_path / (vendor_id + ".json"), ec);
-
-                    fs::path download_file = cache_path / (vendor_id + TMP_EXTENSION);
-                    bool     download_ok   = false;
-
-                    // Orca: same retry pattern as Plater.cpp's project download — a single-shot
-                    // 5s connect timeout against GitHub's redirect chain is prone to transient
-                    // failures (DNS/connect hiccups) that succeed a moment later, so retry a few
-                    // times before giving up rather than failing the whole vendor on one blip.
-                    int        retry_count = 0;
-                    const int  max_retries = 3;
-                    bool       keep_trying = true;
-                    while (keep_trying && retry_count < max_retries) {
-                        retry_count++;
-                        Http::get(download_url_str)
-                            .timeout_connect(5)
-                            .on_progress(check_cancel)
-                            .on_error([&vendor_id, &retry_count](std::string body, std::string error, unsigned http_status) {
-                                BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] download failed for new vendor " << vendor_id
-                                                           << " (attempt " << retry_count << "/" << max_retries << "): " << error;
-                            })
-                            .on_complete([&](std::string body, unsigned http_status) {
-                                if (http_status != 200)
-                                    return;
-                                fs::fstream file(download_file, std::ios::out | std::ios::binary | std::ios::trunc);
-                                if (!file.good())
-                                    return;
-                                file.write(body.c_str(), body.size());
-                                file.close();
-                                if (file.good())
-                                    download_ok = true;
-                            })
-                            .perform_sync();
-
-                        keep_trying = !download_ok && !(cancel || vendor_check_cancel);
-                    }
-
-                    if (!download_ok || cancel || vendor_check_cancel) {
-                        if (!download_ok)
-                            failed_vendor_ids.push_back(vendor_id);
-                        continue;
-                    }
-
-                    BOOST_LOG_TRIVIAL(info) << "[Orca Updater] extracting new vendor " << vendor_id;
-                    if (!extract_file(download_file, cache_profile_path)) {
-                        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] extraction failed for new vendor " << vendor_id;
-                        fs::remove(download_file, ec);
-                        failed_vendor_ids.push_back(vendor_id);
-                        continue;
-                    }
-                    fs::remove(download_file, ec);
-
-                    const fs::path cached_vendor_json   = cache_profile_path / (vendor_id + ".json");
-                    const fs::path cached_vendor_folder = cache_profile_path / vendor_id;
-                    if (!fs::is_regular_file(cached_vendor_json) || !fs::is_directory(cached_vendor_folder) ||
-                        fs::is_empty(cached_vendor_folder)) {
-                        BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] rejected new vendor " << vendor_id << ": expected " << vendor_id
-                                                   << ".json and a non-empty " << vendor_id << " directory";
-                        fs::remove_all(cached_vendor_folder, ec);
-                        fs::remove(cached_vendor_json, ec);
-                        failed_vendor_ids.push_back(vendor_id);
-                        continue;
-                    }
-
-                    {
-                        std::lock_guard<std::mutex> lock(vendor_changelogs_mutex);
-                        vendor_changelogs[vendor_id] = std::move(changelog);
-                    }
-
-                    new_vendor_ids.push_back(vendor_id);
-                }
-
-                if (!new_vendor_ids.empty()) {
-                    // Orca: the user already confirmed via the dialog above, so install right away
-                    // instead of routing through check_config_updates_from_updater(), which only
-                    // queues a passive notification (meant for the silent background per-vendor
-                    // check) requiring yet another click + confirmation before anything is copied
-                    // into data_dir()/system.
-                    GUI::wxGetApp().CallAfter([this, new_vendor_ids] {
-                        AppConfig* app_config = GUI::wxGetApp().app_config;
-
-                        // Only install the vendors just confirmed; leave any other unrelated
-                        // pending cached update (from a background sync_vendor_config()) alone,
-                        // still gated behind its own notification/confirmation. The confirmed
-                        // ids are passed in because a new vendor is not enabled yet and would
-                        // otherwise be filtered out of the ordinary update scan.
-                        std::set<std::string> confirmed(new_vendor_ids.begin(), new_vendor_ids.end());
-                        Updates    updates    = get_config_updates(app_config->orig_version(), confirmed);
-                        Updates                filtered;
-                        for (auto& update : updates.updates)
-                            if (confirmed.count(update.vendor))
-                                filtered.updates.push_back(std::move(update));
-
-                        if (filtered.updates.empty()) {
-                            BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] new vendors cached but no updates detected";
-                            return;
-                        }
-
-                        if (!perform_updates(std::move(filtered)) || !reload_configs_update_gui()) {
-                            BOOST_LOG_TRIVIAL(warning) << "[Orca Updater] failed to install new vendors";
-                            return;
-                        }
-
-                        BOOST_LOG_TRIVIAL(info) << "[Orca Updater] new vendors installed";
-                        for (const auto& vendor_id : new_vendor_ids) {
-                            Semver cur_ver = GUI::wxGetApp().preset_bundle->get_vendor_profile_version(vendor_id);
-                            GUI::wxGetApp().plater()->get_notification_manager()->push_notification(
-                                GUI::NotificationType::PresetUpdateFinished,
-                                GUI::NotificationManager::NotificationLevel::ImportantNotificationLevel,
-                                Slic3r::format(_u8L("Configuration package: %1% updated to %2%"), vendor_id, cur_ver.to_string()));
-                        }
-                    });
-                }
-
-                if (!failed_vendor_ids.empty()) {
-                    GUI::wxGetApp().CallAfter([failed_vendor_ids] {
-                        std::string vendor_list;
-                        for (const auto& vendor_id : failed_vendor_ids) {
-                            if (!vendor_list.empty())
-                                vendor_list += ", ";
-                            vendor_list += vendor_id;
-                        }
-                        GUI::wxGetApp().plater()->get_notification_manager()->push_notification(GUI::format(
-                            // TRN %1% is a comma-separated list of vendor names.
-                            _L_PLURAL("Failed to download vendor profile: %1%", "Failed to download vendor profiles: %1%", failed_vendor_ids.size()),
-                            vendor_list));
-                    });
-                }
-
-                GUI::wxGetApp().CallAfter([callback, new_vendor_ids]() { callback(new_vendor_ids, false); });
-            });
-        });
-    });
+    // The profile manifest has no new-vendor endpoint.
+    (void) system_vendors;
+    GUI::wxGetApp().CallAfter([callback]() { callback({}, false); });
 }
 
 void PresetUpdater::check_new_vendors(const std::set<std::string>& system_vendors,
