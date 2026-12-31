@@ -1,0 +1,79 @@
+name: Publish profiles
+
+on:
+  workflow_dispatch:
+    inputs:
+      changelog:
+        description: "Changelog shown to users"
+        required: true
+        type: string
+      min_app_version:
+        description: "Minimum app version"
+        required: true
+        default: "2.0.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-profiles
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check publish token
+        env:
+          PUBLISH_TOKEN: ${{ secrets.PROFILE_PUBLISH_TOKEN }}
+        run: |
+          if [ -z "${PUBLISH_TOKEN}" ]; then
+            echo "::error::PROFILE_PUBLISH_TOKEN secret is not set in this repository"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build profile package
+        env:
+          CHANGELOG: ${{ inputs.changelog }}
+          MIN_APP_VERSION: ${{ inputs.min_app_version }}
+        run: |
+          chmod +x scripts/make_profile_ota.sh
+          ./scripts/make_profile_ota.sh build/profile_ota
+
+      - name: Publish to slicer-update worker
+        env:
+          PUBLISH_TOKEN: ${{ secrets.PROFILE_PUBLISH_TOKEN }}
+        run: |
+          set -euo pipefail
+          M=build/profile_ota/version.json
+          VERSION=$(python3 -c 'import json;print(json.load(open("'"$M"'"))["profile_version"])')
+          SHA=$(python3 -c 'import json;print(json.load(open("'"$M"'"))["file_sha256"])')
+          MINAPP=$(python3 -c 'import json;print(json.load(open("'"$M"'"))["min_app_version"])')
+          FORCE=$(python3 -c 'import json;print(str(json.load(open("'"$M"'"))["force"]).lower())')
+          CHANGELOG=$(python3 -c 'import json;print(json.load(open("'"$M"'"))["changelog"])')
+          ZIP="build/profile_ota/coprint-profiles-${VERSION}.zip"
+          test -f "$ZIP"
+
+          CODE=$(curl -sS -o response.txt -w "%{http_code}" \
+            -H "Authorization: Bearer ${PUBLISH_TOKEN}" \
+            --form-string "profile_version=${VERSION}" \
+            --form-string "min_app_version=${MINAPP}" \
+            --form-string "file_sha256=${SHA}" \
+            --form-string "force=${FORCE}" \
+            --form-string "changelog=${CHANGELOG}" \
+            -F "zip=@${ZIP};type=application/zip" \
+            https://slicer-update.coprint.workers.dev/admin/profiles)
+
+          cat response.txt; echo
+          if [ "$CODE" = "200" ]; then
+            echo "::notice::Published profiles ${VERSION}"
+          elif [ "$CODE" = "409" ]; then
+            echo "::notice::Profiles ${VERSION} not newer than live version, nothing published"
+          else
+            echo "::error::Publish failed with HTTP ${CODE}"
+            exit 1
+          fi
