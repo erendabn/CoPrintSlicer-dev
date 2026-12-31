@@ -114,6 +114,9 @@ jobs:
           || '[{"arch":"","os":"ubuntu-24.04"},{"arch":"aarch64","os":"ubuntu-24.04-arm"}]') }}
     # Don't run scheduled builds on forks:
     if: ${{ !cancelled() && (github.event_name != 'schedule' || github.repository == 'CoPrintSlicer/CoPrintSlicer') }}
+    permissions:
+      actions: write
+      contents: write
     uses: ./.github/workflows/build_check_cache.yml
     with:
       os: ${{ matrix.os }}
@@ -156,6 +159,9 @@ jobs:
           - x86_64
     # Don't run scheduled builds on forks:
     if: ${{ !cancelled() && (github.event_name != 'schedule' || github.repository == 'CoPrintSlicer/CoPrintSlicer') }}
+    permissions:
+      actions: write
+      contents: write
     uses: ./.github/workflows/build_check_cache.yml
     with:
       os: ${{ vars.SELF_HOSTED && 'orca-macos-arm64' || 'macos-15' }}
